@@ -1,0 +1,821 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Foggia Valley · Recipe Datapack Maker</title>
+<style>
+:root{
+  --bg:#17191c; --panel:#1f2226; --panel2:#262a2f; --line:#33383f; --text:#e6e8eb; --dim:#9aa1aa; --faint:#6b727c;
+  --accent:#6fbf73; --accent2:#4e9a52; --warn:#e0a84a; --bad:#e06a5f; --blue:#6aa8e0;
+  --slot:#8b8b8b; --slotdark:#373737; --slotlight:#ffffff;
+}
+*{box-sizing:border-box}
+html,body{height:100%;margin:0}
+body{background:var(--bg);color:var(--text);font:14px/1.4 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;display:flex;flex-direction:column}
+button,input,select,textarea{font:inherit;color:inherit}
+button{background:var(--panel2);border:1px solid var(--line);border-radius:6px;padding:5px 10px;cursor:pointer}
+button:hover{border-color:#4a515a;background:#2c3137}
+button.primary{background:var(--accent2);border-color:var(--accent);color:#fff;font-weight:600}
+button.primary:hover{background:var(--accent)}
+button.small{padding:2px 7px;font-size:12px}
+button.danger:hover{border-color:var(--bad);color:var(--bad)}
+input,select,textarea{background:#121417;border:1px solid var(--line);border-radius:6px;padding:5px 8px;outline:none}
+input:focus,select:focus,textarea:focus{border-color:var(--blue)}
+input[type=number]{width:70px}
+label{color:var(--dim);font-size:12px}
+header{display:flex;align-items:center;gap:12px;padding:8px 14px;border-bottom:1px solid var(--line);background:var(--panel);flex-wrap:wrap}
+header h1{font-size:16px;margin:0 8px 0 0;white-space:nowrap}
+header h1 span{color:var(--accent)}
+header .field{display:flex;flex-direction:column;gap:1px}
+header .grow{flex:1}
+main{flex:1;display:grid;grid-template-columns:360px 1fr 300px;min-height:0}
+aside,section{min-height:0;display:flex;flex-direction:column;border-right:1px solid var(--line)}
+aside.right{border-right:0;border-left:0}
+.tabs{display:flex;border-bottom:1px solid var(--line)}
+.tabs button{flex:1;border:0;border-radius:0;background:transparent;padding:9px;color:var(--dim);border-bottom:2px solid transparent}
+.tabs button.on{color:var(--text);border-bottom-color:var(--accent)}
+.pane{display:none;flex-direction:column;min-height:0;flex:1}
+.pane.on{display:flex}
+.search{padding:8px;display:flex;gap:6px;border-bottom:1px solid var(--line)}
+.search input{flex:1;min-width:0}
+.search select{max-width:130px}
+.hint{color:var(--faint);font-size:12px;padding:6px 10px}
+.scroll{overflow:auto;flex:1;min-height:0}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,40px);gap:2px;padding:8px}
+.cell{width:40px;height:40px;display:flex;align-items:center;justify-content:center;border-radius:4px;cursor:pointer;position:relative}
+.cell:hover{background:#2f343a}
+.ic{display:inline-block;width:var(--s);height:var(--s);background-image:var(--atlas);background-size:calc(var(--cols) * var(--s)) auto;image-rendering:pixelated;flex:none}
+.noic{display:inline-flex;align-items:center;justify-content:center;width:var(--s);height:var(--s);background:#3a3f46;color:var(--dim);font-size:11px;border-radius:3px;flex:none}
+.tagbadge{position:absolute;left:1px;top:-1px;font-weight:800;font-size:12px;color:var(--warn);text-shadow:0 0 2px #000,0 0 2px #000}
+.taglist{display:flex;flex-wrap:wrap;gap:4px;padding:0 8px 8px}
+.chip{display:inline-flex;align-items:center;gap:4px;background:#2a2f35;border:1px solid var(--line);border-radius:12px;padding:2px 8px 2px 4px;font-size:12px;cursor:pointer;max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.chip:hover{border-color:var(--warn)}
+.subhead{font-size:11px;text-transform:uppercase;letter-spacing:.06em;color:var(--faint);padding:8px 10px 4px}
+.rlist .row{display:flex;align-items:center;gap:8px;padding:5px 8px;border-bottom:1px solid #24282d;cursor:pointer}
+.rlist .row:hover{background:#252a2f}
+.rlist .meta{flex:1;min-width:0}
+.rlist .meta b{display:block;font-weight:500;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.rlist .meta small{display:block;color:var(--faint);font-size:11px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.rlist .acts{display:flex;gap:4px;opacity:.55}
+.rlist .row:hover .acts{opacity:1}
+.badge{font-size:10px;padding:1px 6px;border-radius:8px;background:#2f353c;color:var(--dim);white-space:nowrap}
+.badge.new{background:#24402a;color:#9fe0a3}
+.badge.override{background:#3e3420;color:#f0c77a}
+.badge.remove{background:#45231f;color:#f29a90}
+/* editor */
+.edhead{display:flex;flex-wrap:wrap;gap:10px;align-items:flex-end;padding:10px 14px;border-bottom:1px solid var(--line);background:var(--panel)}
+.edhead .field{display:flex;flex-direction:column;gap:2px}
+.edhead #ed-id{width:300px}
+.edbody{flex:1;overflow:auto;padding:18px 18px 30px}
+.card{background:#c6c6c6;border:3px solid;border-color:#fff #555 #555 #fff;border-radius:4px;padding:14px 16px;display:inline-block;color:#3f3f3f;box-shadow:0 0 0 2px #000}
+.card h3{margin:0 0 10px;font-size:13px;color:#404040;font-weight:700}
+.row-flex{display:flex;align-items:center;gap:18px;flex-wrap:wrap}
+.col{display:flex;flex-direction:column;gap:6px;align-items:flex-start}
+.slots3{display:grid;grid-template-columns:repeat(3,40px);gap:0}
+.slotsN{display:flex;flex-wrap:wrap;gap:0;max-width:360px}
+.slot{width:40px;height:40px;background:var(--slot);border:2px solid;border-color:var(--slotdark) var(--slotlight) var(--slotlight) var(--slotdark);display:flex;align-items:center;justify-content:center;position:relative;cursor:pointer}
+.slot.big{width:56px;height:56px}
+.slot:hover{background:#a0a0a0}
+.slot.active{outline:3px solid #f5d142;outline-offset:-3px;z-index:1}
+.slot.drop{background:#b9d9b0}
+.slot .cnt{position:absolute;right:2px;bottom:0;color:#fff;font-weight:700;font-size:13px;text-shadow:2px 2px 0 #3f3f3f}
+.slot .ch{position:absolute;left:2px;top:0;color:#ffe680;font-size:10px;font-weight:700;text-shadow:1px 1px 0 #3f3f3f}
+.arrow{font-size:30px;color:#8b8b8b;line-height:1;padding:0 4px}
+.flame{font-size:22px}
+.card .lbl{font-size:11px;color:#555;font-weight:600}
+.card input,.card select{background:#8b8b8b;color:#fff;border:2px solid;border-color:#373737 #fff #fff #373737;border-radius:0;padding:3px 5px}
+.card input::placeholder{color:#ddd}
+.card button{background:#d8d8d8;color:#333;border:2px solid;border-color:#fff #555 #555 #fff;border-radius:0;padding:2px 8px}
+.card button:hover{background:#e8e8e8}
+.mini{display:flex;gap:4px;align-items:center}
+.mini input{width:56px}
+.fluidrow{display:flex;gap:6px;align-items:center;margin-top:4px}
+.fluidrow input.f{width:220px}
+.opts{display:flex;gap:16px;flex-wrap:wrap;margin-top:14px;align-items:flex-end}
+.opts .field{display:flex;flex-direction:column;gap:2px}
+.help{color:var(--dim);font-size:12px;margin:12px 0 0;max-width:720px}
+.help kbd{background:#2a2f35;border:1px solid var(--line);border-bottom-width:2px;border-radius:4px;padding:0 4px;font-size:11px}
+.jsonwrap{margin-top:18px}
+.jsonwrap .bar{display:flex;align-items:center;gap:8px;margin-bottom:6px}
+.jsonwrap .bar span{color:var(--dim);font-size:12px;flex:1}
+pre.json,textarea.json{width:100%;max-width:900px;background:#101214;border:1px solid var(--line);border-radius:8px;padding:10px 12px;font:12px/1.45 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;color:#cfd6de;margin:0;white-space:pre;overflow:auto}
+textarea.json{min-height:360px;resize:vertical}
+.orig{margin-top:18px}
+/* pack list */
+.packhead{padding:10px;border-bottom:1px solid var(--line);display:flex;gap:6px;flex-wrap:wrap}
+.empty{color:var(--faint);padding:20px 14px;font-size:13px}
+.toast{position:fixed;bottom:18px;left:50%;transform:translateX(-50%);background:#2b3036;border:1px solid var(--line);padding:8px 14px;border-radius:8px;box-shadow:0 6px 20px #0008;opacity:0;transition:opacity .2s;pointer-events:none;z-index:9}
+.toast.on{opacity:1}
+.toast.err{border-color:var(--bad);color:#ffb7ae}
+details.guide{padding:8px 12px;border-top:1px solid var(--line);color:var(--dim);font-size:12px}
+details.guide summary{cursor:pointer;color:var(--text)}
+details.guide code{background:#2a2f35;padding:0 4px;border-radius:3px}
+</style>
+</head>
+<body>
+<header>
+  <h1><span>⛏</span> Foggia Valley · Recipe Datapack Maker</h1>
+  <div class="field"><label>Pack name</label><input id="pk-name" size="16"></div>
+  <div class="field"><label>Namespace (for new recipes)</label><input id="pk-ns" size="12"></div>
+  <div class="field grow"><label>Description</label><input id="pk-desc" style="width:100%"></div>
+  <input type="file" id="imp-file" accept=".zip" hidden>
+  <button id="btn-import" title="Open a datapack zip made with this tool (or any datapack) to keep editing it">Open datapack…</button>
+  <button id="btn-export" class="primary">Download datapack .zip</button>
+</header>
+<main>
+  <aside>
+    <div class="tabs"><button data-tab="items" class="on">Items &amp; tags</button><button data-tab="recipes">Existing recipes</button></div>
+    <div class="pane on" id="pane-items">
+      <div class="search"><input id="q-items" placeholder="Search items… (e.g. iron, @create, #ingots)"><select id="q-mod"></select></div>
+      <div class="hint">Click an item to put it in the yellow slot. <b>Shift-click</b> to see recipes that make it. Drag onto any slot works too.</div>
+      <div class="scroll" id="items-out"></div>
+    </div>
+    <div class="pane" id="pane-recipes">
+      <div class="search"><input id="q-rec" placeholder="Search by result, id or mod…"><select id="q-rtype"></select></div>
+      <div class="search" style="padding-top:0"><label style="display:flex;gap:6px;align-items:center"><input type="radio" name="rmode" value="out" checked> makes it</label><label style="display:flex;gap:6px;align-items:center"><input type="radio" name="rmode" value="in"> uses it</label></div>
+      <div class="scroll rlist" id="rec-out"></div>
+    </div>
+  </aside>
+  <section>
+    <div class="edhead">
+      <div class="field"><label>Recipe type</label><select id="ed-type"></select></div>
+      <div class="field"><label>Recipe id</label><input id="ed-id" placeholder="namespace:path (auto)"></div>
+      <div class="field"><label>&nbsp;</label><span id="ed-mode"></span></div>
+      <div style="flex:1"></div>
+      <button id="ed-new">New recipe</button>
+      <button id="ed-save" class="primary">Save to pack</button>
+    </div>
+    <div class="edbody" id="ed-body"></div>
+  </section>
+  <aside class="right">
+    <div class="tabs"><button class="on" style="cursor:default">Your datapack <span id="pk-count"></span></button></div>
+    <div class="packhead"><button id="pk-clear" class="small danger">Clear all</button></div>
+    <div class="scroll rlist" id="pack-out"></div>
+    <details class="guide">
+      <summary>How to install the datapack</summary>
+      <p>1. Download the .zip with the green button.</p>
+      <p>2. Put it (still zipped) in <code>saves/&lt;world&gt;/datapacks/</code>, or on the server in <code>world/datapacks/</code>.</p>
+      <p>3. Run <code>/reload</code> (or restart). JEI updates after the reload.</p>
+      <p>Overrides reuse the original recipe id, so the datapack replaces that mod's recipe. Removed recipes are written with a <code>forge:false</code> condition, which Forge skips.</p>
+      <p>Your work is saved in this browser automatically. To move it, download the zip and use “Open datapack…”.</p>
+    </details>
+  </aside>
+</main>
+<div class="toast" id="toast"></div>
+<datalist id="dl-fluids"></datalist>
+<datalist id="dl-types"></datalist>
+<script id="pack-data" type="application/json">__DATA__</script>
+<script id="atlas-src" type="text/plain">__ATLAS__</script>
+<script>
+'use strict';
+const D = JSON.parse(document.getElementById('pack-data').textContent);
+// Turn the multi-MB data: URI into a short blob: URL once. Putting the data URI itself in --atlas made
+// every icon re-resolve/parse megabytes of text on each render, which is what made search lag.
+{
+  const src = document.getElementById('atlas-src'), b64 = src.textContent.trim().replace(/^data:image\/png;base64,/, '');
+  const bin = atob(b64), bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+  document.documentElement.style.setProperty('--atlas', `url(${URL.createObjectURL(new Blob([bytes], {type: 'image/png'}))})`);
+  src.remove();
+}
+document.documentElement.style.setProperty('--cols', D.cols);
+const $ = s => document.querySelector(s);
+const esc = s => String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const clone = o => o == null ? o : JSON.parse(JSON.stringify(o));
+
+/* ---------------- data ---------------- */
+const IT = new Map();
+for (const [id, name, ic] of D.items) IT.set(id, {id, name, ic, low: (name + ' ' + id).toLowerCase()});
+const nameOf = id => IT.get(id)?.name || id;
+const REC = D.recipes;
+const RTYPES = {};
+for (const r of Object.values(REC)) RTYPES[r.type] = (RTYPES[r.type] || 0) + 1;
+
+function outputsOf(r) {
+  const out = [];
+  const add = x => {
+    if (!x) return;
+    if (typeof x === 'string') out.push(x);
+    else if (Array.isArray(x)) x.forEach(add);
+    else if (typeof x === 'object') { if (typeof x.item === 'string') out.push(x.item); else if (typeof x.id === 'string') out.push(x.id); else if (x.result) add(x.result); }
+  };
+  add(r.result); add(r.results); add(r.output); add(r.outputs);
+  return out;
+}
+const RIDX = Object.entries(REC).map(([id, r]) => {
+  const outs = outputsOf(r);
+  const s = JSON.stringify(r);
+  return {id, r, outs, outLow: (id + ' ' + outs.map(o => o + ' ' + nameOf(o)).join(' ')).toLowerCase(), raw: s.toLowerCase()};
+});
+
+const FLUIDS = new Set(['minecraft:water', 'minecraft:lava', 'minecraft:milk']);
+(function scanFluids(o) {
+  if (Array.isArray(o)) o.forEach(scanFluids);
+  else if (o && typeof o === 'object') {
+    if (typeof o.fluid === 'string') FLUIDS.add(o.fluid);
+    if (typeof o.fluidTag === 'string') FLUIDS.add('#' + o.fluidTag);
+    Object.values(o).forEach(scanFluids);
+  }
+})(Object.values(REC));
+$('#dl-fluids').innerHTML = [...FLUIDS].sort().map(f => `<option value="${esc(f)}">`).join('');
+$('#dl-types').innerHTML = Object.keys(RTYPES).sort().map(t => `<option value="${esc(t)}">`).join('');
+
+/* ---------------- icons ---------------- */
+function icon(id, s = 32) {
+  const it = IT.get(id);
+  if (!it || it.ic < 0) return `<span class="noic" style="--s:${s}px">?</span>`;
+  const x = it.ic % D.cols, y = Math.floor(it.ic / D.cols);
+  return `<span class="ic" style="--s:${s}px;background-position:calc(-${x} * var(--s)) calc(-${y} * var(--s))"></span>`;
+}
+const tagIconCache = new Map();
+function tagIcon(tag) {
+  if (tagIconCache.has(tag)) return tagIconCache.get(tag);
+  const [ns, path] = tag.split(':');
+  const p = path.split('/');
+  const sing = w => w.replace(/ies$/, 'y').replace(/(ch|sh|x)es$/, '$1').replace(/s$/, '');
+  const last = p[p.length - 1], prev = p[p.length - 2];
+  const tries = [];
+  if (prev) tries.push(`${last}_${sing(prev)}`, `${sing(prev)}_${last}`);
+  tries.push(last, sing(last), `oak_${sing(last)}`);
+  let found = null;
+  for (const t of tries) { for (const n of ['minecraft', ns]) if (IT.has(`${n}:${t}`)) { found = `${n}:${t}`; break; } if (found) break; }
+  if (!found) { const end = '_' + sing(last); for (const id of IT.keys()) if (id.endsWith(end) || id.endsWith(':' + sing(last))) { found = id; break; } }
+  tagIconCache.set(tag, found);
+  return found;
+}
+// describe an ingredient JSON for display
+function ingInfo(ing) {
+  if (!ing) return null;
+  if (Array.isArray(ing)) { const all = ing.map(ingInfo), f = all.find(i => i && (i.item || i.tag)) || all.find(Boolean); return f ? {...f, title: 'Any of: ' + ing.map(i => ingInfo(i)?.label || JSON.stringify(i)).join(', ')} : {label: JSON.stringify(ing)}; }
+  if (ing.item) return {item: ing.item, label: nameOf(ing.item) + ' (' + ing.item + ')'};
+  if (ing.tag) return {tag: ing.tag, item: tagIcon(ing.tag), label: 'Tag #' + ing.tag};
+  return {label: JSON.stringify(ing)};
+}
+function ingHTML(ing, s = 32) {
+  const inf = ingInfo(ing);
+  if (!inf) return '';
+  if (!inf.item && !inf.tag) return `<span class="noic" style="--s:${s}px">{}</span>`;
+  return (inf.item ? icon(inf.item, s) : `<span class="noic" style="--s:${s}px">#</span>`) + (inf.tag || Array.isArray(ing) ? `<span class="tagbadge">${Array.isArray(ing) ? '*' : '#'}</span>` : '');
+}
+
+/* ---------------- toast ---------------- */
+let toastT;
+function toast(msg, err) { const t = $('#toast'); t.textContent = msg; t.className = 'toast on' + (err ? ' err' : ''); clearTimeout(toastT); toastT = setTimeout(() => t.className = 'toast', 2600); }
+
+/* ---------------- pack state ---------------- */
+const LS = 'foggia-datapack-maker-v1';
+let pack = JSON.parse(localStorage.getItem(LS) || 'null') || {name: 'foggia_recipes', ns: 'foggia', desc: 'Custom recipes for Foggia Valley', entries: []};
+const savePack = () => localStorage.setItem(LS, JSON.stringify(pack));
+const modeOf = e => e.remove ? 'remove' : (REC[e.id] ? 'override' : 'new');
+for (const k of ['name', 'ns', 'desc']) {
+  const el = $('#pk-' + k); el.value = pack[k];
+  el.addEventListener('input', () => { pack[k] = el.value.trim(); savePack(); });
+}
+
+/* ---------------- forms ---------------- */
+const nul = n => Array(n).fill(null);
+const isFluidIng = o => o && !Array.isArray(o) && typeof o === 'object' && ('fluid' in o || 'fluidTag' in o);
+const resItem = r => typeof r === 'string' ? {item: r, count: 1} : (r && r.item ? {item: r.item, count: r.count || 1, chance: r.chance, nbt: r.nbt} : null);
+const resJSON = (r, forceObj) => { const o = {item: r.item}; if (r.count > 1) o.count = r.count; if (r.chance != null && r.chance !== '' && r.chance < 1) o.chance = +r.chance; if (r.nbt) o.nbt = r.nbt; return o; };
+const need = (v, msg) => { if (!v) throw new Error(msg); return v; };
+const omit = (o, keys) => { const c = {...o}; for (const k of keys) delete c[k]; return c; };
+
+const COOK = {'minecraft:smelting': ['Furnace', 200], 'minecraft:blasting': ['Blast furnace', 100], 'minecraft:smoking': ['Smoker', 100], 'minecraft:campfire_cooking': ['Campfire', 600]};
+const CREATE = {milling: 'Millstone', crushing: 'Crushing wheels', pressing: 'Press', mixing: 'Mixer (basin)', compacting: 'Compactor (basin)', splashing: 'Bulk washing', haunting: 'Bulk haunting', cutting: 'Mechanical saw', deploying: 'Deployer', filling: 'Spout filling', emptying: 'Item drain', sandpaper_polishing: 'Sandpaper polishing', item_application: 'Item application (right-click)'};
+
+const FORMS = {};
+FORMS['minecraft:crafting_shaped'] = {
+  label: 'Crafting table (shaped)', group: 'Vanilla',
+  blank: () => ({grid: nul(9), result: null}),
+  from(j) {
+    const pat = j.pattern || []; if (pat.length > 3 || pat.some(r => r.length > 3)) return null;
+    const grid = nul(9);
+    pat.forEach((row, y) => [...row].forEach((ch, x) => { if (ch !== ' ') grid[y * 3 + x] = clone(j.key?.[ch]) ?? null; }));
+    return {grid, result: resItem(j.result), extra: omit(j, ['type', 'pattern', 'key', 'result'])};
+  },
+  to(f) {
+    need(f.result?.item, 'Pick a result item');
+    const cells = f.grid.map((v, i) => v ? i : -1).filter(i => i >= 0);
+    need(cells.length, 'Put at least one ingredient in the grid');
+    const xs = cells.map(i => i % 3), ys = cells.map(i => Math.floor(i / 3));
+    const x0 = Math.min(...xs), x1 = Math.max(...xs), y0 = Math.min(...ys), y1 = Math.max(...ys);
+    const key = {}, letterOf = new Map(), used = new Set();
+    const pickLetter = ing => {
+      const inf = ingInfo(ing);
+      const base = ((inf.tag || inf.item || 'x').split(':').pop().split('/').pop()[0] || 'X').toUpperCase();
+      if (/[A-Z]/.test(base) && !used.has(base)) return base;
+      for (const c of 'ABCDEFGHIJKLMNOPQRSTUVWXYZ') if (!used.has(c)) return c;
+    };
+    const pattern = [];
+    for (let y = y0; y <= y1; y++) {
+      let row = '';
+      for (let x = x0; x <= x1; x++) {
+        const ing = f.grid[y * 3 + x];
+        if (!ing) { row += ' '; continue; }
+        const k = JSON.stringify(ing);
+        if (!letterOf.has(k)) { const L = pickLetter(ing); used.add(L); letterOf.set(k, L); key[L] = ing; }
+        row += letterOf.get(k);
+      }
+      pattern.push(row);
+    }
+    return {...f.extra, type: 'minecraft:crafting_shaped', pattern, key, result: resJSON(f.result)};
+  },
+  render(f) {
+    return `<div class="card"><h3>Crafting</h3><div class="row-flex">
+      <div class="slots3">${f.grid.map((_, i) => slot(() => f.grid[i], v => f.grid[i] = v)).join('')}</div>
+      <span class="arrow">➜</span>${resultSlot(f, 'result', true)}</div></div>`;
+  }
+};
+FORMS['minecraft:crafting_shapeless'] = {
+  label: 'Crafting table (shapeless)', group: 'Vanilla',
+  blank: () => ({ings: nul(9), result: null}),
+  from(j) { if ((j.ingredients || []).length > 9) return null; const ings = nul(9); j.ingredients.forEach((g, i) => ings[i] = clone(g)); return {ings, result: resItem(j.result), extra: omit(j, ['type', 'ingredients', 'result'])}; },
+  to(f) {
+    need(f.result?.item, 'Pick a result item');
+    const ingredients = need(f.ings.filter(Boolean).length && f.ings.filter(Boolean), 'Add at least one ingredient');
+    return {...f.extra, type: 'minecraft:crafting_shapeless', ingredients, result: resJSON(f.result)};
+  },
+  render(f) {
+    return `<div class="card"><h3>Crafting (any arrangement)</h3><div class="row-flex">
+      <div class="slots3">${f.ings.map((_, i) => slot(() => f.ings[i], v => f.ings[i] = v)).join('')}</div>
+      <span class="arrow">➜</span>${resultSlot(f, 'result', true)}</div></div>`;
+  }
+};
+for (const [type, [label, time]] of Object.entries(COOK)) FORMS[type] = {
+  label, group: 'Vanilla',
+  blank: () => ({ing: null, result: null, xp: 0.1, time}),
+  from: j => ({ing: clone(j.ingredient), result: resItem(j.result), xp: j.experience ?? 0, time: j.cookingtime ?? time, extra: omit(j, ['type', 'ingredient', 'result', 'experience', 'cookingtime'])}),
+  to(f) {
+    need(f.ing, 'Pick an input'); need(f.result?.item, 'Pick a result item');
+    return {...f.extra, type, ingredient: f.ing, result: f.result.count > 1 ? {item: f.result.item, count: f.result.count} : f.result.item, experience: +f.xp || 0, cookingtime: +f.time || time};
+  },
+  render(f) {
+    return `<div class="card"><h3>${esc(label)}</h3><div class="row-flex">
+      <div class="col">${slot(() => f.ing, v => f.ing = v)}<span class="flame">🔥</span></div>
+      <span class="arrow">➜</span>${resultSlot(f, 'result', true)}</div>
+      <div class="opts">${num('Cooking time (ticks, 20 = 1s)', 'time', f.time)}${num('Experience', 'xp', f.xp, 0.05)}</div></div>`;
+  }
+};
+FORMS['minecraft:stonecutting'] = {
+  label: 'Stonecutter', group: 'Vanilla',
+  blank: () => ({ing: null, result: null}),
+  from: j => ({ing: clone(j.ingredient), result: {item: typeof j.result === 'string' ? j.result : j.result?.item, count: j.count || 1}, extra: omit(j, ['type', 'ingredient', 'result', 'count'])}),
+  to(f) { need(f.ing, 'Pick an input'); need(f.result?.item, 'Pick a result item'); return {...f.extra, type: 'minecraft:stonecutting', ingredient: f.ing, result: f.result.item, count: +f.result.count || 1}; },
+  render: f => `<div class="card"><h3>Stonecutter</h3><div class="row-flex">${slot(() => f.ing, v => f.ing = v)}<span class="arrow">➜</span>${resultSlot(f, 'result', true)}</div></div>`
+};
+FORMS['minecraft:smithing_transform'] = {
+  label: 'Smithing table', group: 'Vanilla',
+  blank: () => ({template: null, base: null, addition: null, result: null}),
+  from: j => ({template: clone(j.template), base: clone(j.base), addition: clone(j.addition), result: resItem(j.result), extra: omit(j, ['type', 'template', 'base', 'addition', 'result'])}),
+  to(f) {
+    need(f.template && f.base && f.addition, 'Fill template, base and addition'); need(f.result?.item, 'Pick a result item');
+    return {...f.extra, type: 'minecraft:smithing_transform', template: f.template, base: f.base, addition: f.addition, result: resJSON(f.result)};
+  },
+  render: f => `<div class="card"><h3>Smithing (template · base · addition)</h3><div class="row-flex"><div style="display:flex">
+    ${slot(() => f.template, v => f.template = v)}${slot(() => f.base, v => f.base = v)}${slot(() => f.addition, v => f.addition = v)}</div>
+    <span class="arrow">➜</span>${resultSlot(f, 'result', false)}</div>
+    <p class="help" style="color:#555">The base item's enchantments and name carry over to the result.</p></div>`
+};
+for (const [k, label] of Object.entries(CREATE)) {
+  const type = 'create:' + k, heat = k === 'mixing' || k === 'compacting';
+  FORMS[type] = {
+    label: 'Create · ' + label, group: 'Create',
+    blank: () => ({ings: nul(9), fluids: [], results: nul(4), fresults: [], time: '', heat: ''}),
+    from(j) {
+      const items = (j.ingredients || []).filter(i => !isFluidIng(i)), fl = (j.ingredients || []).filter(isFluidIng);
+      const ri = (j.results || []).filter(r => !r.fluid), rf = (j.results || []).filter(r => r.fluid);
+      if (items.length > 9 || ri.length > 4) return null;
+      const ings = nul(9); items.forEach((g, i) => ings[i] = clone(g));
+      const results = nul(4); ri.forEach((r, i) => results[i] = resItem(r));
+      return {ings, results, fluids: fl.map(f => ({id: f.fluidTag ? '#' + f.fluidTag : f.fluid, amount: f.amount, nbt: f.nbt})),
+        fresults: rf.map(f => ({id: f.fluid, amount: f.amount})), time: j.processingTime ?? '', heat: j.heatRequirement || '',
+        extra: omit(j, ['type', 'ingredients', 'results', 'processingTime', 'heatRequirement'])};
+    },
+    to(f) {
+      const ingredients = f.ings.filter(Boolean).map(clone);
+      for (const fl of f.fluids) if (fl.id) ingredients.push(fl.id.startsWith('#') ? {fluidTag: fl.id.slice(1), amount: +fl.amount || 1000} : {fluid: fl.id, amount: +fl.amount || 1000, ...(fl.nbt ? {nbt: fl.nbt} : {})});
+      need(ingredients.length, 'Add at least one ingredient');
+      const results = f.results.filter(r => r?.item).map(r => resJSON(r));
+      for (const fr of f.fresults) if (fr.id) results.push({fluid: fr.id.replace(/^#/, ''), amount: +fr.amount || 1000});
+      need(results.length, 'Add at least one result');
+      const o = {...f.extra, type, ingredients, results};
+      if (f.time !== '' && f.time != null) o.processingTime = +f.time;
+      if (heat && f.heat) o.heatRequirement = f.heat;
+      return o;
+    },
+    render(f) {
+      return `<div class="card"><h3>${esc(label)}</h3><div class="row-flex">
+        <div class="col"><span class="lbl">Item ingredients</span><div class="slots3">${f.ings.map((_, i) => slot(() => f.ings[i], v => f.ings[i] = v)).join('')}</div></div>
+        <span class="arrow">➜</span>
+        <div class="col"><span class="lbl">Results (count · chance 0–1)</span>${f.results.map((_, i) => `<div class="mini">${slot(() => f.results[i], v => f.results[i] = v ? {...(f.results[i] || {count: 1}), item: v.item} : null, 'res')}
+          ${f.results[i] ? `<input type="number" min="1" max="64" data-bind="results.${i}.count" value="${f.results[i].count || 1}" title="Count"><input type="number" min="0" max="1" step="0.05" data-bind="results.${i}.chance" value="${f.results[i].chance ?? ''}" placeholder="1" title="Chance (empty = always)">` : ''}</div>`).join('')}</div>
+        </div>
+        <div class="opts"><div><span class="lbl">Fluid ingredients</span>${f.fluids.map((fl, i) => fluidRow('fluids', i, fl)).join('')}<div style="margin-top:4px"><button data-act="addfluid" data-k="fluids">+ fluid in</button></div></div>
+        <div><span class="lbl">Fluid results</span>${f.fresults.map((fl, i) => fluidRow('fresults', i, fl)).join('')}<div style="margin-top:4px"><button data-act="addfluid" data-k="fresults">+ fluid out</button></div></div></div>
+        <div class="opts">${num('Processing time (ticks, empty = default)', 'time', f.time)}
+        ${heat ? `<div class="field"><span class="lbl">Heat</span><select data-bind="heat"><option value="">None</option><option value="heated" ${f.heat === 'heated' ? 'selected' : ''}>Heated (blaze burner)</option><option value="superheated" ${f.heat === 'superheated' ? 'selected' : ''}>Superheated</option></select></div>` : ''}</div>
+        <p class="help" style="color:#555">Fluid ids: start with # for a fluid tag (e.g. #forge:milk). 1000 = one bucket.</p></div>`;
+    }
+  };
+}
+const FD_TOOLS = {Knife: {tag: 'forge:tools/knives'}, Axe: {tag: 'minecraft:axes'}, Pickaxe: {tag: 'minecraft:pickaxes'}, Shovel: {tag: 'minecraft:shovels'}, Shears: {tag: 'forge:shears'}};
+FORMS['farmersdelight:cutting'] = {
+  label: "Farmer's Delight · Cutting board", group: "Farmer's Delight",
+  blank: () => ({ing: null, tool: clone(FD_TOOLS.Knife), results: nul(4)}),
+  from(j) {
+    const rs = j.result || []; if (rs.length > 4 || (j.ingredients || []).length !== 1) return null;
+    const results = nul(4); rs.forEach((r, i) => results[i] = resItem(r));
+    return {ing: clone(j.ingredients[0]), tool: clone(j.tool), results, extra: omit(j, ['type', 'ingredients', 'tool', 'result'])};
+  },
+  to(f) {
+    need(f.ing, 'Pick an input'); need(f.tool, 'Pick a tool');
+    const result = need(f.results.filter(r => r?.item).length && f.results.filter(r => r?.item).map(r => resJSON(r)), 'Add at least one result');
+    return {...f.extra, type: 'farmersdelight:cutting', ingredients: [f.ing], tool: f.tool, result};
+  },
+  render: f => `<div class="card"><h3>Cutting board</h3><div class="row-flex">
+    <div class="col"><span class="lbl">Input</span>${slot(() => f.ing, v => f.ing = v)}<span class="lbl">Tool</span>${slot(() => f.tool, v => f.tool = v)}
+    <div class="mini">${Object.keys(FD_TOOLS).map(t => `<button data-act="fdtool" data-t="${t}">${t}</button>`).join('')}</div></div>
+    <span class="arrow">➜</span>
+    <div class="col"><span class="lbl">Results (count · chance)</span>${f.results.map((_, i) => `<div class="mini">${slot(() => f.results[i], v => f.results[i] = v ? {...(f.results[i] || {count: 1}), item: v.item} : null, 'res')}
+      ${f.results[i] ? `<input type="number" min="1" max="64" data-bind="results.${i}.count" value="${f.results[i].count || 1}"><input type="number" min="0" max="1" step="0.05" data-bind="results.${i}.chance" value="${f.results[i].chance ?? ''}" placeholder="1">` : ''}</div>`).join('')}</div></div></div>`
+};
+FORMS['farmersdelight:cooking'] = {
+  label: "Farmer's Delight · Cooking pot", group: "Farmer's Delight",
+  blank: () => ({ings: nul(6), result: null, container: null, xp: 1, time: 200, tab: 'meals'}),
+  from(j) {
+    if ((j.ingredients || []).length > 6) return null;
+    const ings = nul(6); j.ingredients.forEach((g, i) => ings[i] = clone(g));
+    return {ings, result: resItem(j.result), container: clone(j.container) || null, xp: j.experience ?? 0, time: j.cookingtime ?? 200, tab: j.recipe_book_tab || 'meals',
+      extra: omit(j, ['type', 'ingredients', 'result', 'container', 'experience', 'cookingtime', 'recipe_book_tab'])};
+  },
+  to(f) {
+    need(f.result?.item, 'Pick a result item');
+    const ingredients = need(f.ings.filter(Boolean).length && f.ings.filter(Boolean), 'Add at least one ingredient');
+    const o = {...f.extra, type: 'farmersdelight:cooking', ingredients, result: resJSON(f.result), experience: +f.xp || 0, cookingtime: +f.time || 200, recipe_book_tab: f.tab};
+    if (f.container) o.container = f.container;
+    return o;
+  },
+  render: f => `<div class="card"><h3>Cooking pot</h3><div class="row-flex">
+    <div style="display:grid;grid-template-columns:repeat(3,40px)">${f.ings.map((_, i) => slot(() => f.ings[i], v => f.ings[i] = v)).join('')}</div>
+    <div class="col"><span class="lbl">Container (bowl…)</span>${slot(() => f.container, v => f.container = v && v.item ? {item: v.item} : v)}</div>
+    <span class="arrow">➜</span>${resultSlot(f, 'result', true)}</div>
+    <div class="opts">${num('Cooking time (ticks)', 'time', f.time)}${num('Experience', 'xp', f.xp, 0.1)}
+    <div class="field"><span class="lbl">Recipe book tab</span><select data-bind="tab">${['meals', 'drinks', 'misc'].map(t => `<option ${f.tab === t ? 'selected' : ''}>${t}</option>`).join('')}</select></div></div></div>`
+};
+const RAW = 'raw';
+
+/* ---------------- editor state ---------------- */
+let E;             // {type, id, idAuto, form, raw (string|null), packIdx (index in pack or -1)}
+let slots = [], activeIdx = 0;
+function newEditor(type = 'minecraft:crafting_shaped') {
+  E = {type, id: '', idAuto: true, form: FORMS[type] ? FORMS[type].blank() : null, raw: FORMS[type] ? null : rawTemplate(type), packIdx: -1};
+  activeIdx = 0; renderEditor();
+}
+function rawTemplate(type) {
+  const ex = RIDX.find(x => x.r.type === type);
+  return JSON.stringify(ex ? ex.r : {type: type || 'modid:recipe_type'}, null, 2);
+}
+function loadJSON(id, json, packIdx = -1) {
+  const type = json.type || RAW;
+  const F = FORMS[type];
+  const form = F ? F.from(clone(json)) : null;
+  E = {type: F && form ? type : RAW, id, idAuto: false, form, raw: F && form ? null : JSON.stringify(json, null, 2), packIdx};
+  activeIdx = 0; renderEditor();
+}
+function currentJSON() {
+  if (E.raw != null) return JSON.parse(E.raw);
+  return FORMS[E.type].to(E.form);
+}
+function firstResult() {
+  const f = E.form; if (!f) return null;
+  return f.result?.item || f.results?.find(r => r?.item)?.item || null;
+}
+function autoId() {
+  if (!E.idAuto) return;
+  const r = firstResult(); if (!r) { E.id = ''; return; }
+  const path = r.split(':')[1];
+  const suffix = E.type === 'minecraft:crafting_shaped' || E.type === 'minecraft:crafting_shapeless' ? '' : '_from_' + E.type.split(':')[1].replace('crafting_', '').replace('_cooking', '');
+  let id = `${pack.ns || 'foggia'}:${path}${suffix}`, n = 2;
+  while (pack.entries.some((e, i) => e.id === id && i !== E.packIdx) || REC[id]) id = `${pack.ns || 'foggia'}:${path}${suffix}_${n++}`;
+  E.id = id;
+}
+
+/* slot helpers used by renders */
+function slot(get, set, kind = 'ing', big) {
+  const i = slots.length; slots.push({get, set, kind});
+  const v = get();
+  const inf = kind === 'res' ? (v?.item ? {label: nameOf(v.item) + ' (' + v.item + ')'} : null) : ingInfo(v);
+  const inner = kind === 'res' ? (v?.item ? icon(v.item, big ? 48 : 32) + (v.count > 1 ? `<span class="cnt">${v.count}</span>` : '') + (v.chance != null && v.chance !== '' && v.chance < 1 ? `<span class="ch">${Math.round(v.chance * 100)}%</span>` : '') : '') : ingHTML(v);
+  return `<div class="slot ${big ? 'big' : ''} ${i === activeIdx ? 'active' : ''}" data-slot="${i}" title="${esc(inf ? (inf.title || inf.label) + '\nRight-click to clear' : 'Empty: click, then pick an item')}">${inner}</div>`;
+}
+function resultSlot(f, key, withCount) {
+  const s = slot(() => f[key], v => f[key] = v ? {...(f[key] || {count: 1}), item: v.item} : null, 'res', true);
+  return `<div class="col">${s}${withCount && f[key] ? `<div class="mini"><span class="lbl">Count</span><input type="number" min="1" max="64" data-bind="${key}.count" value="${f[key].count || 1}"></div>` : ''}</div>`;
+}
+function num(label, key, v, step = 1) { return `<div class="field"><span class="lbl">${esc(label)}</span><input type="number" step="${step}" data-bind="${key}" value="${esc(v ?? '')}"></div>`; }
+function fluidRow(k, i, fl) {
+  return `<div class="fluidrow"><input class="f" list="dl-fluids" placeholder="minecraft:water" data-bind="${k}.${i}.id" value="${esc(fl.id || '')}"><input type="number" min="1" data-bind="${k}.${i}.amount" value="${esc(fl.amount ?? 1000)}" title="mB"><span class="lbl">mB</span><button data-act="delfluid" data-k="${k}" data-i="${i}">✕</button></div>`;
+}
+
+function renderTypeSelect() {
+  const groups = {};
+  for (const [t, F] of Object.entries(FORMS)) (groups[F.group] ||= []).push(`<option value="${t}">${esc(F.label)}</option>`);
+  $('#ed-type').innerHTML = Object.entries(groups).map(([g, o]) => `<optgroup label="${esc(g)}">${o.join('')}</optgroup>`).join('') +
+    `<optgroup label="Anything else"><option value="${RAW}">Other type (edit JSON)…</option></optgroup>`;
+}
+function renderEditor() {
+  slots = [];
+  autoId();
+  $('#ed-type').value = E.type;
+  $('#ed-id').value = E.id;
+  const mode = REC[E.id] ? 'override' : 'new';
+  $('#ed-mode').innerHTML = E.id ? `<span class="badge ${mode}" title="${mode === 'override' ? 'Same id as a recipe from a mod: saving replaces that recipe' : 'Adds a brand-new recipe'}">${mode === 'override' ? 'Replaces existing recipe' : 'New recipe'}</span>` : '';
+  $('#ed-save').textContent = E.packIdx >= 0 ? 'Update in pack' : 'Save to pack';
+  let html = '';
+  if (E.raw == null) {
+    html += FORMS[E.type].render(E.form);
+    html += `<p class="help">Click a slot (yellow outline), then click items on the left; the selection moves to the next slot. <kbd>Right-click</kbd> a slot to clear it. Tags (orange #) accept any item in that tag.</p>`;
+    html += `<div class="jsonwrap"><div class="bar"><span>Generated JSON</span><button class="small" data-act="tojson">Edit as JSON</button></div><pre class="json" id="ed-preview"></pre></div>`;
+  } else {
+    html += `<div class="field" style="display:flex;gap:8px;align-items:center;margin-bottom:8px">${E.type === RAW ? '' : ''}<span class="lbl">Recipe JSON. Clicking an item or tag on the left inserts its id at the cursor.</span>
+      ${FORMS[safeType()] ? `<button class="small" data-act="toform">Back to visual editor</button>` : ''}
+      <span class="lbl">Template from type:</span><input list="dl-types" id="raw-type" placeholder="e.g. create:sequenced_assembly" style="width:260px"><button class="small" data-act="tpl">Load example</button></div>
+      <textarea class="json" id="ed-raw" spellcheck="false">${esc(E.raw)}</textarea><div class="help" id="raw-err"></div>`;
+  }
+  if (REC[E.id]) html += `<details class="orig"><summary class="lbl" style="cursor:pointer">Original recipe from the mod</summary><pre class="json">${esc(JSON.stringify(REC[E.id], null, 2))}</pre></details>`;
+  $('#ed-body').innerHTML = html;
+  updatePreview();
+}
+function safeType() { try { return JSON.parse(E.raw).type; } catch { return null; } }
+function updatePreview() {
+  const p = $('#ed-preview');
+  if (p) { try { p.textContent = JSON.stringify(currentJSON(), null, 2); p.style.color = ''; } catch (e) { p.textContent = '// ' + e.message; p.style.color = 'var(--faint)'; } }
+  const r = $('#raw-err');
+  if (r) { try { JSON.parse(E.raw); r.textContent = ''; } catch (e) { r.textContent = '⚠ ' + e.message; r.style.color = 'var(--bad)'; } }
+}
+function getPath(o, p) { return p.split('.').reduce((a, k) => a?.[k], o); }
+function setPath(o, p, v) { const ks = p.split('.'); const last = ks.pop(); const t = ks.reduce((a, k) => a[k] ??= {}, o); t[last] = v; }
+
+/* editor events */
+$('#ed-type').addEventListener('change', e => {
+  const t = e.target.value;
+  if (t === RAW) { E = {type: RAW, id: E.id, idAuto: E.idAuto, form: null, raw: E.raw ?? (() => { try { return JSON.stringify(currentJSON(), null, 2); } catch { return rawTemplate(''); } })(), packIdx: E.packIdx}; }
+  else { const keepId = E.idAuto ? '' : E.id; E = {type: t, id: keepId, idAuto: E.idAuto, form: FORMS[t].blank(), raw: null, packIdx: E.packIdx}; }
+  activeIdx = 0; renderEditor();
+});
+$('#ed-id').addEventListener('input', e => { E.id = e.target.value.trim(); E.idAuto = !E.id; const m = REC[E.id] ? 'override' : 'new'; $('#ed-mode').innerHTML = E.id ? `<span class="badge ${m}">${m === 'override' ? 'Replaces existing recipe' : 'New recipe'}</span>` : ''; });
+$('#ed-new').addEventListener('click', () => newEditor(E.type === RAW ? 'minecraft:crafting_shaped' : E.type));
+const body = $('#ed-body');
+body.addEventListener('click', e => {
+  const s = e.target.closest('.slot');
+  if (s) { activeIdx = +s.dataset.slot; body.querySelectorAll('.slot.active').forEach(x => x.classList.remove('active')); s.classList.add('active'); return; }
+  const b = e.target.closest('[data-act]'); if (!b) return;
+  const act = b.dataset.act, f = E.form;
+  if (act === 'addfluid') { f[b.dataset.k].push({id: '', amount: 1000}); renderEditor(); }
+  if (act === 'delfluid') { f[b.dataset.k].splice(+b.dataset.i, 1); renderEditor(); }
+  if (act === 'fdtool') { f.tool = clone(FD_TOOLS[b.dataset.t]); renderEditor(); }
+  if (act === 'tojson') { try { E.raw = JSON.stringify(currentJSON(), null, 2); } catch { E.raw = rawTemplate(E.type); } E.type = RAW; renderEditor(); }
+  if (act === 'toform') { try { const j = JSON.parse(E.raw); const form = FORMS[j.type]?.from(j); if (!form) throw new Error('This recipe is too complex for the visual editor'); E.type = j.type; E.form = form; E.raw = null; activeIdx = 0; renderEditor(); } catch (err) { toast(err.message, true); } }
+  if (act === 'tpl') { const t = $('#raw-type').value.trim(); if (!t) return toast('Type a recipe type first', true); if (FORMS[t]) { E.type = t; E.form = FORMS[t].blank(); E.raw = null; } else E.raw = rawTemplate(t); renderEditor(); }
+});
+body.addEventListener('contextmenu', e => {
+  const s = e.target.closest('.slot'); if (!s) return;
+  e.preventDefault(); slots[+s.dataset.slot].set(null); activeIdx = +s.dataset.slot; renderEditor();
+});
+body.addEventListener('input', e => {
+  const t = e.target;
+  if (t.id === 'ed-raw') { E.raw = t.value; updatePreview(); return; }
+  if (!t.dataset.bind) return;
+  const v = t.type === 'number' ? (t.value === '' ? '' : +t.value) : t.value;
+  setPath(E.form, t.dataset.bind, v);
+  updatePreview();
+});
+body.addEventListener('change', e => { if (e.target.dataset.bind && /(count|chance)$/.test(e.target.dataset.bind)) refreshSlots(); });
+function refreshSlots() { // re-render slot badges without losing input focus
+  const keep = document.activeElement?.dataset?.bind;
+  renderEditor();
+  if (keep) body.querySelector(`[data-bind="${keep}"]`)?.focus();
+}
+// drag & drop
+body.addEventListener('dragover', e => { const s = e.target.closest('.slot'); if (s) { e.preventDefault(); s.classList.add('drop'); } });
+body.addEventListener('dragleave', e => { e.target.closest('.slot')?.classList.remove('drop'); });
+body.addEventListener('drop', e => {
+  const s = e.target.closest('.slot'); if (!s) return; e.preventDefault();
+  try { activeIdx = +s.dataset.slot; pick(JSON.parse(e.dataTransfer.getData('application/x-ing')), false); } catch {}
+});
+
+function pick(ing, advance = true) {
+  if (E.raw != null) { // insert id into the JSON text
+    const ta = $('#ed-raw'); const txt = ing.item || ing.tag; const a = ta.selectionStart, b = ta.selectionEnd;
+    ta.setRangeText(txt, a, b, 'end'); ta.focus(); E.raw = ta.value; updatePreview(); return;
+  }
+  const s = slots[activeIdx]; if (!s) return;
+  if (s.kind === 'res' && !ing.item) return toast('A result must be an item, not a tag', true);
+  s.set(ing);
+  if (advance && activeIdx < slots.length - 1) {
+    // advance to the next empty slot of the same kind, otherwise just the next one
+    let n = -1;
+    for (let i = activeIdx + 1; i < slots.length; i++) if (slots[i].kind === s.kind && !slots[i].get()) { n = i; break; }
+    activeIdx = n >= 0 ? n : activeIdx;
+  }
+  renderEditor();
+}
+
+$('#ed-save').addEventListener('click', () => {
+  let json;
+  try { json = currentJSON(); } catch (e) { return toast(e.message, true); }
+  if (!json.type) return toast('The JSON needs a "type"', true);
+  if (E.raw != null && E.idAuto && !E.id) { const o = outputsOf(json)[0]; E.idAuto = false; E.id = `${pack.ns}:${o ? o.split(':')[1] : 'recipe'}`; }
+  if (!/^[a-z0-9_.-]+:[a-z0-9_.\/-]+$/.test(E.id)) return toast('Recipe id must look like namespace:path (lowercase, digits, _ . - /)', true);
+  const dup = pack.entries.findIndex((x, i) => x.id === E.id && i !== E.packIdx);
+  if (dup >= 0 && !confirm(`Your pack already has ${E.id}. Replace it?`)) return;
+  const entry = {id: E.id, json};
+  if (dup >= 0) { pack.entries.splice(dup, 1); if (E.packIdx > dup) E.packIdx--; }
+  if (E.packIdx >= 0) pack.entries[E.packIdx] = entry;
+  else { pack.entries.push(entry); E.packIdx = pack.entries.length - 1; }
+  E.idAuto = false;
+  savePack(); renderPack(); renderEditor();
+  toast((REC[E.id] ? 'Saved override of ' : 'Saved ') + E.id);
+});
+
+/* ---------------- item browser ---------------- */
+const modSel = $('#q-mod');
+const modCounts = {};
+for (const id of IT.keys()) { const n = id.split(':')[0]; modCounts[n] = (modCounts[n] || 0) + 1; }
+modSel.innerHTML = `<option value="">All mods</option>` + Object.keys(modCounts).sort((a, b) => (D.mods[a] || a).localeCompare(D.mods[b] || b)).map(m => `<option value="${m}">${esc(D.mods[m] || m)} (${modCounts[m]})</option>`).join('');
+let itemT;
+function renderItems() {
+  const q = $('#q-items').value.trim().toLowerCase();
+  let mod = modSel.value;
+  const toks = [];
+  let tagQ = null;
+  for (const t of q.split(/\s+/).filter(Boolean)) { if (t.startsWith('@')) mod = mod || t.slice(1); else if (t.startsWith('#')) tagQ = t.slice(1); else toks.push(t); }
+  const res = []; let total = 0;
+  if (tagQ === null) for (const it of IT.values()) {
+    if (mod && !it.id.startsWith(mod + ':') && !(D.mods[it.id.split(':')[0]] || '').toLowerCase().includes(mod)) continue;
+    if (toks.every(t => it.low.includes(t))) { total++; if (res.length < 600) res.push(it); }
+  }
+  const tq = tagQ ?? (toks.length ? toks.join(' ') : null);
+  const tags = tq != null ? D.tags.filter(t => t.includes(tq) && (!mod || t.startsWith(mod + ':') || tagQ !== null)).slice(0, 80) : [];
+  let h = '';
+  if (tags.length) h += `<div class="subhead">Tags (any item in the tag)</div><div class="taglist">${tags.map(t => { const i = tagIcon(t); return `<span class="chip" draggable="true" data-tag="${esc(t)}" title="Tag #${esc(t)}">${i ? icon(i, 16) : ''}#${esc(t)}</span>`; }).join('')}</div>`;
+  if (tagQ === null) {
+    h += `<div class="subhead">Items · ${total.toLocaleString()}${total > res.length ? ` (showing ${res.length}, refine the search)` : ''}</div>`;
+    h += `<div class="grid">${res.map(it => `<div class="cell" draggable="true" data-item="${esc(it.id)}" title="${esc(it.name)}\n${esc(it.id)}">${icon(it.id)}</div>`).join('')}</div>`;
+  }
+  $('#items-out').innerHTML = h;
+}
+$('#q-items').addEventListener('input', () => { clearTimeout(itemT); itemT = setTimeout(renderItems, 90); });
+modSel.addEventListener('change', renderItems);
+const itemsOut = $('#items-out');
+itemsOut.addEventListener('click', e => {
+  const c = e.target.closest('[data-item],[data-tag]'); if (!c) return;
+  if (c.dataset.item && e.shiftKey) { showTab('recipes'); $('#q-rec').value = c.dataset.item; document.querySelector('input[name=rmode][value=out]').checked = true; renderRecipes(); return; }
+  pick(c.dataset.item ? {item: c.dataset.item} : {tag: c.dataset.tag});
+});
+itemsOut.addEventListener('dragstart', e => {
+  const c = e.target.closest('[data-item],[data-tag]'); if (!c) return;
+  e.dataTransfer.setData('application/x-ing', JSON.stringify(c.dataset.item ? {item: c.dataset.item} : {tag: c.dataset.tag}));
+});
+
+/* ---------------- existing recipes ---------------- */
+$('#q-rtype').innerHTML = `<option value="">All types</option>` + Object.entries(RTYPES).sort((a, b) => b[1] - a[1]).map(([t, n]) => `<option value="${esc(t)}">${esc(t)} (${n})</option>`).join('');
+let recT;
+function shortType(t) { return FORMS[t]?.label || t; }
+function recipeRow(id, r, acts, mode) {
+  const out = outputsOf(r)[0];
+  return `<div class="row" data-id="${esc(id)}">${out ? icon(out) : `<span class="noic" style="--s:32px">?</span>`}
+    <div class="meta"><b>${esc(out ? nameOf(out) : id)}${mode ? ` <span class="badge ${mode}">${mode}</span>` : ''}</b><small>${esc(id)} · ${esc(shortType(r.type))}</small></div><div class="acts">${acts}</div></div>`;
+}
+function renderRecipes() {
+  const q = $('#q-rec').value.trim().toLowerCase(), ty = $('#q-rtype').value;
+  const uses = document.querySelector('input[name=rmode]:checked').value === 'in';
+  const toks = q.split(/\s+/).filter(Boolean);
+  const res = []; let total = 0;
+  for (const x of RIDX) {
+    if (ty && x.r.type !== ty) continue;
+    const hay = uses ? x.raw : x.outLow;
+    if (toks.every(t => hay.includes(t))) { total++; if (res.length < 300) res.push(x); }
+  }
+  $('#rec-out').innerHTML = `<div class="hint">${total.toLocaleString()} recipes${total > res.length ? ` (showing ${res.length})` : ''}. Click one to edit it; saving keeps its id so it replaces the original.</div>` +
+    res.map(x => recipeRow(x.id, x.r, `<button class="small" data-act="copy" title="Use as a starting point for a new recipe">Copy</button><button class="small danger" data-act="remove" title="Disable this recipe in the game">Remove</button>`)).join('');
+}
+$('#q-rec').addEventListener('input', () => { clearTimeout(recT); recT = setTimeout(renderRecipes, 120); });
+$('#q-rtype').addEventListener('change', renderRecipes);
+document.querySelectorAll('input[name=rmode]').forEach(r => r.addEventListener('change', renderRecipes));
+$('#rec-out').addEventListener('click', e => {
+  const row = e.target.closest('.row'); if (!row) return;
+  const id = row.dataset.id, r = REC[id], act = e.target.closest('[data-act]')?.dataset.act;
+  if (act === 'remove') {
+    const i = pack.entries.findIndex(x => x.id === id);
+    const entry = {id, remove: true, json: {type: r.type, conditions: [{type: 'forge:false'}]}};
+    if (i >= 0) pack.entries[i] = entry; else pack.entries.push(entry);
+    savePack(); renderPack(); toast('Removal of ' + id + ' added to the pack'); return;
+  }
+  if (act === 'copy') { loadJSON('', clone(r)); E.idAuto = true; renderEditor(); toast('Copied, now change it and save'); return; }
+  const pi = pack.entries.findIndex(x => x.id === id && !x.remove);
+  loadJSON(id, clone(pi >= 0 ? pack.entries[pi].json : r), pi);
+});
+
+/* ---------------- pack list ---------------- */
+function renderPack() {
+  $('#pk-count').textContent = pack.entries.length ? `(${pack.entries.length})` : '';
+  if (!pack.entries.length) { $('#pack-out').innerHTML = `<div class="empty">Nothing yet. Build a recipe in the middle and press <b>Save to pack</b>, or open “Existing recipes” to edit or remove one from a mod.</div>`; return; }
+  $('#pack-out').innerHTML = pack.entries.map((e, i) => recipeRow(e.id, e.remove ? REC[e.id] || e.json : e.json, `<button class="small danger" data-act="del" data-i="${i}" title="Take this out of the pack">✕</button>`, modeOf(e)).replace('class="row"', `class="row" data-i="${i}"`)).join('');
+}
+$('#pack-out').addEventListener('click', e => {
+  const row = e.target.closest('.row'); if (!row) return;
+  const i = +row.dataset.i, entry = pack.entries[i];
+  if (e.target.closest('[data-act=del]')) {
+    pack.entries.splice(i, 1); if (E.packIdx === i) E.packIdx = -1; else if (E.packIdx > i) E.packIdx--;
+    savePack(); renderPack(); renderEditor(); return;
+  }
+  if (entry.remove) { toast('This entry disables ' + entry.id + '. Delete it (✕) to bring the recipe back.'); return; }
+  loadJSON(entry.id, clone(entry.json), i);
+});
+$('#pk-clear').addEventListener('click', () => { if (pack.entries.length && confirm('Remove every recipe from your datapack?')) { pack.entries = []; E.packIdx = -1; savePack(); renderPack(); renderEditor(); } });
+
+/* ---------------- zip write / read ---------------- */
+const CRC = (() => { const t = new Uint32Array(256); for (let n = 0; n < 256; n++) { let c = n; for (let k = 0; k < 8; k++) c = c & 1 ? 0xEDB88320 ^ (c >>> 1) : c >>> 1; t[n] = c >>> 0; } return t; })();
+const crc32 = b => { let c = 0xFFFFFFFF; for (let i = 0; i < b.length; i++) c = CRC[(c ^ b[i]) & 0xFF] ^ (c >>> 8); return (c ^ 0xFFFFFFFF) >>> 0; };
+function makeZip(files) {
+  const enc = new TextEncoder(), parts = [], cent = []; let off = 0;
+  for (const f of files) {
+    const name = enc.encode(f.name), data = typeof f.data === 'string' ? enc.encode(f.data) : f.data, crc = crc32(data);
+    const h = new DataView(new ArrayBuffer(30));
+    h.setUint32(0, 0x04034b50, true); h.setUint16(4, 20, true); h.setUint16(6, 0x0800, true); h.setUint16(8, 0, true);
+    h.setUint16(10, 0, true); h.setUint16(12, 0x5921, true); h.setUint32(14, crc, true); h.setUint32(18, data.length, true); h.setUint32(22, data.length, true);
+    h.setUint16(26, name.length, true); h.setUint16(28, 0, true);
+    parts.push(new Uint8Array(h.buffer), name, data);
+    const c = new DataView(new ArrayBuffer(46));
+    c.setUint32(0, 0x02014b50, true); c.setUint16(4, 20, true); c.setUint16(6, 20, true); c.setUint16(8, 0x0800, true); c.setUint16(10, 0, true);
+    c.setUint16(12, 0, true); c.setUint16(14, 0x5921, true); c.setUint32(16, crc, true); c.setUint32(20, data.length, true); c.setUint32(24, data.length, true);
+    c.setUint16(28, name.length, true); c.setUint32(42, off, true);
+    cent.push(new Uint8Array(c.buffer), name);
+    off += 30 + name.length + data.length;
+  }
+  const csize = cent.reduce((a, b) => a + b.length, 0);
+  const e = new DataView(new ArrayBuffer(22));
+  e.setUint32(0, 0x06054b50, true); e.setUint16(8, files.length, true); e.setUint16(10, files.length, true); e.setUint32(12, csize, true); e.setUint32(16, off, true);
+  return new Blob([...parts, ...cent, new Uint8Array(e.buffer)], {type: 'application/zip'});
+}
+async function readZip(buf) {
+  const dv = new DataView(buf), u8 = new Uint8Array(buf), dec = new TextDecoder();
+  let eo = -1; for (let i = buf.byteLength - 22; i >= Math.max(0, buf.byteLength - 70000); i--) if (dv.getUint32(i, true) === 0x06054b50) { eo = i; break; }
+  if (eo < 0) throw new Error('Not a zip file');
+  const n = dv.getUint16(eo + 10, true); let p = dv.getUint32(eo + 16, true); const out = {};
+  for (let k = 0; k < n; k++) {
+    const method = dv.getUint16(p + 10, true), csz = dv.getUint32(p + 20, true), nl = dv.getUint16(p + 28, true), xl = dv.getUint16(p + 30, true), cl = dv.getUint16(p + 32, true), lo = dv.getUint32(p + 42, true);
+    const name = dec.decode(u8.subarray(p + 46, p + 46 + nl)); p += 46 + nl + xl + cl;
+    if (name.endsWith('/')) continue;
+    const start = lo + 30 + dv.getUint16(lo + 26, true) + dv.getUint16(lo + 28, true);
+    let data = u8.subarray(start, start + csz);
+    if (method === 8) data = new Uint8Array(await new Response(new Blob([data]).stream().pipeThrough(new DecompressionStream('deflate-raw'))).arrayBuffer());
+    else if (method !== 0) continue;
+    out[name] = dec.decode(data);
+  }
+  return out;
+}
+$('#btn-export').addEventListener('click', () => {
+  if (!pack.entries.length) return toast('Your datapack is empty', true);
+  const files = [{name: 'pack.mcmeta', data: JSON.stringify({pack: {pack_format: D.packFormat, description: pack.desc || 'Custom recipes'}}, null, 2)}];
+  for (const e of pack.entries) { const [ns, path] = e.id.split(':'); files.push({name: `data/${ns}/recipes/${path}.json`, data: JSON.stringify(e.json, null, 2)}); }
+  const a = document.createElement('a'); a.href = URL.createObjectURL(makeZip(files));
+  a.download = (pack.name || 'datapack').replace(/[^\w.-]+/g, '_') + '.zip'; a.click(); setTimeout(() => URL.revokeObjectURL(a.href), 5000);
+  toast(`Downloaded ${a.download} with ${pack.entries.length} recipe file(s)`);
+});
+$('#btn-import').addEventListener('click', () => $('#imp-file').click());
+$('#imp-file').addEventListener('change', async e => {
+  const f = e.target.files[0]; e.target.value = ''; if (!f) return;
+  try {
+    const files = await readZip(await f.arrayBuffer());
+    const entries = [];
+    for (const [name, txt] of Object.entries(files)) {
+      const m = name.match(/^data\/([^/]+)\/recipes\/(.+)\.json$/); if (!m) continue;
+      const json = JSON.parse(txt), id = `${m[1]}:${m[2]}`;
+      const remove = Array.isArray(json.conditions) && json.conditions.some(c => c.type === 'forge:false');
+      entries.push(remove ? {id, remove: true, json} : {id, json});
+    }
+    if (!entries.length) throw new Error('No recipes found in that zip');
+    if (pack.entries.length && !confirm(`Replace the ${pack.entries.length} recipe(s) you have now with the ${entries.length} in ${f.name}?`)) return;
+    pack.entries = entries;
+    pack.name = f.name.replace(/\.zip$/i, '');
+    try { pack.desc = JSON.parse(files['pack.mcmeta']).pack.description || pack.desc; } catch {}
+    const nsCount = {}; entries.filter(x => !REC[x.id]).forEach(x => { const n = x.id.split(':')[0]; nsCount[n] = (nsCount[n] || 0) + 1; });
+    const ns = Object.entries(nsCount).sort((a, b) => b[1] - a[1])[0]; if (ns) pack.ns = ns[0];
+    for (const k of ['name', 'ns', 'desc']) $('#pk-' + k).value = pack[k];
+    savePack(); renderPack(); newEditor(); toast(`Opened ${entries.length} recipe(s) from ${f.name}`);
+  } catch (err) { toast(err.message, true); }
+});
+
+/* ---------------- tabs & boot ---------------- */
+function showTab(t) {
+  document.querySelectorAll('aside:first-child .tabs button').forEach(b => b.classList.toggle('on', b.dataset.tab === t));
+  $('#pane-items').classList.toggle('on', t === 'items'); $('#pane-recipes').classList.toggle('on', t === 'recipes');
+}
+document.querySelectorAll('aside:first-child .tabs button').forEach(b => b.addEventListener('click', () => { showTab(b.dataset.tab); if (b.dataset.tab === 'recipes' && !$('#rec-out').innerHTML) renderRecipes(); }));
+renderTypeSelect(); renderItems(); renderPack(); newEditor();
+</script>
+</body>
+</html>

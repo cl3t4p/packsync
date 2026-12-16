@@ -1,0 +1,131 @@
+package packsync;
+
+import java.io.IOException;
+import java.net.URI;
+import java.net.URISyntaxException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.time.Instant;
+import java.time.temporal.ChronoUnit;
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.stream.Stream;
+
+/** Command line: sync a folder by hand, or generate a manifest on the server side. */
+public final class Main {
+    public static final String VERSION = "1.0.0";
+
+    private Main() {}
+
+    public static void main(String[] args) throws Exception {
+        if (args.length == 0 && !java.awt.GraphicsEnvironment.isHeadless()) {
+            InstallerGui.open(); // double-clicked
+            return;
+        }
+        if (args.length == 0 || args[0].equals("-h") || args[0].equals("--help")) {
+            usage();
+            return;
+        }
+        switch (args[0]) {
+            case "install": Installer.cli(args); break;
+            case "gui": InstallerGui.open(); break;
+            case "sync": sync(args); break;
+            case "generate": generate(args); break;
+            case "hash":
+                for (int i = 1; i < args.length; i++) System.out.println(Sync.sha256(Path.of(args[i])) + "  " + args[i]);
+                break;
+            default:
+                usage();
+                System.exit(2);
+        }
+    }
+
+    private static void usage() {
+        System.out.println(String.join("\n",
+                "packsync " + VERSION,
+                "",
+                "In the Minecraft Launcher (Installations > Edit > More options > JVM arguments) add:",
+                "  -javaagent:packsync.jar=https://your.server/pack/manifest.json",
+                "",
+                "Double-click packsync.jar (or run it with no arguments) to open the installer.",
+                "",
+                "Commands:",
+                "  install [server-url] [options]      set up a pack in the vanilla Minecraft Launcher (or Prism with --prism)",
+                "      --prism  --pack <name>  --variant <name>  --memory <GB>  --minecraft-dir <dir>  --game-dir <dir>  --no-sync",
+                "      --zip <file>   (offline builds) the mods zip, default: the one named in installer.properties",
+                "  sync <manifest-url> [game-dir]      sync a folder now (default: current dir)",
+                "  generate <root> [options]           write <root>/manifest.json from files under <root>",
+                "      --include <dir>   folder under root to publish (repeatable, default: mods)",
+                "      --clean <dir>     clients delete *.jar in this folder not in the manifest (repeatable)",
+                "      --base-url <url>  write absolute download URLs (default: relative to the manifest)",
+                "      -o <file>         output file (default: <root>/manifest.json)",
+                "  hash <file>...                      print SHA-256"));
+    }
+
+    private static void sync(String[] args) throws Exception {
+        if (args.length < 2) { usage(); System.exit(2); }
+        Path dir = Path.of(args.length > 2 ? args[2] : ".");
+        Sync.Result r = new Sync(URI.create(args[1]), dir, new Sync.Listener() {
+            @Override public void status(String text) { }
+        }).run();
+        System.exit(r.failures.isEmpty() ? 0 : 1);
+    }
+
+    private static void generate(String[] args) throws IOException, URISyntaxException {
+        if (args.length < 2) { usage(); System.exit(2); }
+        Path root = Path.of(args[1]).toAbsolutePath().normalize();
+        List<String> include = new ArrayList<>();
+        List<Object> clean = new ArrayList<>();
+        String baseUrl = null;
+        Path out = root.resolve("manifest.json");
+        for (int i = 2; i < args.length; i++) {
+            String a = args[i];
+            if (i + 1 >= args.length) throw new IllegalArgumentException("missing value for " + a);
+            String v = args[++i];
+            switch (a) {
+                case "--include": include.add(v); break;
+                case "--clean": clean.add(v); break;
+                case "--base-url": baseUrl = v.endsWith("/") ? v : v + "/"; break;
+                case "-o": out = Path.of(v); break;
+                default: throw new IllegalArgumentException("unknown option " + a);
+            }
+        }
+        if (include.isEmpty()) include.add("mods");
+
+        List<Object> files = new ArrayList<>();
+        for (String inc : include) {
+            Path dir = root.resolve(inc).normalize();
+            if (!dir.startsWith(root) || !Files.isDirectory(dir)) {
+                System.err.println("skipping missing folder " + dir);
+                continue;
+            }
+            List<Path> list;
+            try (Stream<Path> s = Files.walk(dir)) {
+                list = s.filter(Files::isRegularFile)
+                        .filter(p -> !p.getFileName().toString().startsWith("."))
+                        .filter(p -> !p.getFileName().toString().endsWith(".packsync-part"))
+                        .sorted().toList();
+            }
+            for (Path p : list) {
+                String rel = root.relativize(p).toString().replace('\\', '/');
+                Map<String, Object> e = new LinkedHashMap<>();
+                e.put("path", rel);
+                e.put("sha256", Sync.sha256(p));
+                e.put("size", Files.size(p));
+                if (baseUrl != null) e.put("url", baseUrl + new URI(null, null, rel, null).getRawPath());
+                files.add(e);
+                System.out.println(e.get("sha256") + "  " + rel);
+            }
+        }
+
+        Map<String, Object> m = new LinkedHashMap<>();
+        m.put("generated", Instant.now().truncatedTo(ChronoUnit.SECONDS).toString());
+        m.put("files", files);
+        if (!clean.isEmpty()) m.put("clean", clean);
+        Files.writeString(out, Json.write(m), StandardCharsets.UTF_8);
+        System.out.println("Wrote " + out + " (" + files.size() + " files)");
+    }
+}

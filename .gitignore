@@ -1,0 +1,13 @@
+# build output
+build/
+*.jar
+*.class
+__pycache__/
+tools/recipe-editor/*-recipe-editor.html
+
+# your own installer config, packs and server data
+installer.properties
+*.zip
+*.mrpack
+testserver/data/
+testserver/packs-src/

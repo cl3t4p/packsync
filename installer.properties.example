@@ -1,0 +1,35 @@
+# Installer defaults, baked into packsync.jar by build.sh / build.bat.
+# Copy this file to installer.properties and edit it. Every line is optional: delete one to keep the normal behaviour.
+
+# The pack server (players won't have to type it).
+server=https://packs.example.com
+
+# The pack to install, as named on the server (its pack.json "name").
+pack=friends-1.20.1
+
+# true = the installer only offers this pack and hides the Server and Pack fields.
+lock=true
+
+# Variant picked by default (players can still change it). Leave out to pick one by the PC's RAM.
+variant=normal
+
+# Name of the installation / Prism instance. {variant} and {pack} are replaced.
+name=Friends 1.20.1 ({variant})
+
+# Default RAM for the game in GB. Leave out to pick by the PC's RAM.
+memory=6
+
+# Launcher preselected in the installer: prism or vanilla. Leave out to auto-detect.
+launcher=prism
+
+# PNG for the installation / instance and the installer window, relative to this folder. Square, e.g. 128x128.
+icon=icon.png
+
+# Installer window title.
+title=Friends 1.20.1 installer
+
+# Offline install, before a server exists: unpack this zip (next to the installer jar) into the game folder instead
+# of syncing. Needs minecraft= and loader=. No -javaagent is added, so mods don't auto-update. Leave out normally.
+#offline=mods.zip
+#minecraft=1.20.1
+#loader=forge 47.4.28
