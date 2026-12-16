@@ -5,7 +5,7 @@ downloads the mods that are missing or changed and removes the ones that left th
 
 - Vanilla, Fabric, Quilt, Forge and NeoForge, Minecraft 1.18+
 - Linux and Windows, Java 17+
-- One jar, no dependencies
+- One self-contained jar (no runtime dependencies for players)
 
 ## How it works
 
@@ -38,6 +38,8 @@ Minecraft Launcher or Prism Launcher, and press **Install**. If the pack is alre
 | `-Dpacksync.required=true` | Don't start the game if the sync fails |
 | `-Dpacksync.ui=false` | No progress window |
 | `-Dpacksync.gameDir=<dir>` | Override the detected game directory |
+| `-Dpacksync.keys=<file>` | Override baked-in signing public key bundle (`packsync-keys.json`) |
+| `-Dpacksync.insecureDev=true` | Allow non-loopback `http://` URLs (development only) |
 
 The log is in `.packsync/packsync.log` inside the game directory.
 
@@ -75,18 +77,11 @@ java -jar packsync.jar hash <file>...                                      # pri
 
 ## Build
 
-Needs a JDK 17+. Run `./build.sh` on Linux or `build.bat` on Windows to create `packsync.jar`.
+Needs a JDK 17+ and Maven. Run `./build.sh` on Linux or `build.bat` on Windows to create a self-contained `packsync.jar` (shading & relocating Bouncy Castle for ML-DSA-87 verification). Place `packsync-keys.json` (from `packsync-srv keygen`) in the config folder to bake your pinned public keys into the jar.
 
 To preset the installer's pack, name and icon, copy `installer.properties.example` to `installer.properties` and edit
 it before building.
 
 ## Security
 
-Mods have full access to the player's PC, and whoever controls the manifest chooses the mods. The hashes prove that a
-file matches the manifest, **not that the manifest is genuine**. Always use `https://`, and only install packs from
-people you trust.
-
-## TODO
-
-- [ ] **Signed manifests** (not implemented): the pack owner signs the manifest, and packsync rejects it unless the
-  signature matches a public key the player already has.
+Manifests and `/packs/index.json` are signed with hybrid **Ed25519 + ML-DSA-87 (FIPS 204, NIST Category 5)** signatures verified against public keys pinned inside `packsync.jar`. Both algorithms must verify, `pack`/`variant` scope must match the requested URL, monotonic `revision` numbers prevent rollback attacks, optional `expires` timestamps prevent freeze attacks, and exact declared file sizes are enforced during download. Any security violation aborts launch immediately. Always use `https://` in production and distribute `packsync.jar` (with your pinned public key) out-of-band.

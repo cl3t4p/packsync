@@ -16,7 +16,7 @@ import java.util.stream.Stream;
 
 /** Command line: sync a folder by hand, or generate a manifest on the server side. */
 public final class Main {
-    public static final String VERSION = "1.0.0";
+    public static final String VERSION = "2.0.0";
 
     private Main() {}
 
@@ -34,6 +34,7 @@ public final class Main {
             case "gui": InstallerGui.open(); break;
             case "sync": sync(args); break;
             case "generate": generate(args); break;
+            case "verify": verifyFile(args); break;
             case "hash":
                 for (int i = 1; i < args.length; i++) System.out.println(Sync.sha256(Path.of(args[i])) + "  " + args[i]);
                 break;
@@ -62,7 +63,24 @@ public final class Main {
                 "      --clean <dir>     clients delete *.jar in this folder not in the manifest (repeatable)",
                 "      --base-url <url>  write absolute download URLs (default: relative to the manifest)",
                 "      -o <file>         output file (default: <root>/manifest.json)",
+                "  verify <file> [--index]             verify a signed manifest (or index) using pinned/-Dpacksync.keys",
                 "  hash <file>...                      print SHA-256"));
+    }
+
+
+    private static void verifyFile(String[] args) throws Exception {
+        if (args.length < 2) { usage(); System.exit(2); }
+        boolean isIndex = false;
+        Path file = null;
+        for (int i = 1; i < args.length; i++) {
+            if ("--index".equals(args[i])) isIndex = true;
+            else file = Path.of(args[i]);
+        }
+        if (file == null) { usage(); System.exit(2); }
+        String raw = Files.readString(file, StandardCharsets.UTF_8);
+        String ctx = isIndex ? SignedPayload.CTX_INDEX : SignedPayload.CTX_MANIFEST;
+        SignedPayload.Verified v = SignedPayload.verifyAndParseObject(raw, ctx, SignedPayload.loadTrustedKeys());
+        System.out.println("VERIFIED OK (" + ctx + ", rev " + v.revision + ", key " + v.keyId + ")");
     }
 
     private static void sync(String[] args) throws Exception {

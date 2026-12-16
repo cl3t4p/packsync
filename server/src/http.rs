@@ -1,0 +1,1543 @@
+use crate::builder::{self, DraftPack};
+use crate::search;
+use crate::crypto::{HybridPublicKey, KEYSET_FORMAT, PublicKeyBundle, parse_public_keys_json, save_public_keys, verify_envelope, CTX_INDEX, CTX_MANIFEST};
+use crate::oidc::{
+    AuthIdentity, AuthManager, OIDC_TX_COOKIE, SESSION_COOKIE, constant_time_eq, extract_cookie,
+};
+use crate::publish::{ManifestPayload, read_existing_index, read_existing_manifest};
+use crate::remote::{PublishCommitRequest, apply_commit_request, apply_psbundle, preview_psbundle};
+use crate::storage::{AuditLogEntry, append_audit_log, decode_envelope_payload, fsync_dir, gc_data_report, verify_data_report};
+use crate::validate::{PACK_RE, SHA256_RE, VARIANT_RE};
+use axum::{
+    Json, Router,
+    body::Body,
+    extract::{DefaultBodyLimit, Path as AxumPath, Query, State},
+    http::{HeaderMap, HeaderValue, Method, Request, StatusCode, header},
+    response::{Html, IntoResponse, Redirect, Response},
+    routing::{delete, get, post, put},
+};
+use futures_util::StreamExt;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::collections::HashMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use tokio::io::AsyncWriteExt;
+use tokio_util::io::ReaderStream;
+
+const ADMIN_UI_HTML: &str = include_str!("admin_ui.html");
+
+pub struct ServeConfig {
+    pub data_dir: PathBuf,
+    pub listen: String,
+    pub auth: Option<Arc<AuthManager>>,
+    pub trusted_keys: Vec<HybridPublicKey>,
+    pub pub_keys_path: Option<PathBuf>,
+}
+
+struct AppState {
+    data_dir: PathBuf,
+    auth: Option<Arc<AuthManager>>,
+    trusted_keys: std::sync::RwLock<Vec<HybridPublicKey>>,
+    pub_keys_path: Option<PathBuf>,
+    mc_versions_cache: std::sync::RwLock<Option<Vec<String>>>,
+}
+
+impl AppState {
+    fn snapshot_keys(&self) -> Vec<HybridPublicKey> {
+        self.trusted_keys.read().map(|g| g.clone()).unwrap_or_default()
+    }
+}
+
+fn json_error(status: StatusCode, msg: impl Into<String>) -> Response {
+    (
+        status,
+        [(header::CONTENT_TYPE, "application/json; charset=utf-8")],
+        Json(json!({ "error": msg.into() })),
+    )
+        .into_response()
+}
+
+fn text_status(status: StatusCode, msg: &'static str) -> Response {
+    (
+        status,
+        [
+            (header::CONTENT_TYPE, "text/plain; charset=utf-8"),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+        ],
+        msg,
+    )
+        .into_response()
+}
+
+async fn serve_static_file(
+    path: PathBuf,
+    content_type: &'static str,
+    cache_control: &'static str,
+    disposition: Option<String>,
+    is_head: bool,
+) -> Response {
+    let Ok(meta) = tokio::fs::metadata(&path).await else {
+        return text_status(StatusCode::NOT_FOUND, "Not Found\n");
+    };
+    if !meta.is_file() {
+        return text_status(StatusCode::NOT_FOUND, "Not Found\n");
+    }
+    let len = meta.len();
+
+    let mut builder = Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, content_type)
+        .header(header::CONTENT_LENGTH, len.to_string())
+        .header(header::CACHE_CONTROL, cache_control)
+        .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff");
+
+    if let Some(d) = disposition {
+        builder = builder.header(header::CONTENT_DISPOSITION, d);
+    }
+
+    if is_head {
+        return builder.body(Body::empty()).unwrap();
+    }
+
+    let Ok(file) = tokio::fs::File::open(&path).await else {
+        return text_status(StatusCode::NOT_FOUND, "Not Found\n");
+    };
+    let stream = ReaderStream::with_capacity(file, 64 * 1024);
+    builder.body(Body::from_stream(stream)).unwrap()
+}
+
+// =============================================================================
+// Public read-only endpoints (HTTP §1 contract)
+// =============================================================================
+
+async fn public_root(State(st): State<Arc<AppState>>, method: Method) -> Response {
+    if method != Method::GET && method != Method::HEAD {
+        return method_not_allowed();
+    }
+    serve_static_file(
+        st.data_dir.join("index.html"),
+        "text/html; charset=utf-8",
+        "no-cache",
+        None,
+        method == Method::HEAD,
+    )
+    .await
+}
+
+async fn public_blob(
+    State(st): State<Arc<AppState>>,
+    AxumPath(sha): AxumPath<String>,
+    method: Method,
+) -> Response {
+    if method != Method::GET && method != Method::HEAD {
+        return method_not_allowed();
+    }
+    if !SHA256_RE.is_match(&sha) {
+        return text_status(StatusCode::NOT_FOUND, "Not Found\n");
+    }
+    serve_static_file(
+        st.data_dir.join("blobs").join(&sha),
+        "application/octet-stream",
+        "public, max-age=31536000, immutable",
+        None,
+        method == Method::HEAD,
+    )
+    .await
+}
+
+async fn public_index_json(State(st): State<Arc<AppState>>, method: Method) -> Response {
+    if method != Method::GET && method != Method::HEAD {
+        return method_not_allowed();
+    }
+    serve_static_file(
+        st.data_dir.join("packs").join("index.json"),
+        "application/json; charset=utf-8",
+        "no-cache",
+        None,
+        method == Method::HEAD,
+    )
+    .await
+}
+
+async fn public_installer_jar(State(st): State<Arc<AppState>>, method: Method) -> Response {
+    if method != Method::GET && method != Method::HEAD {
+        return method_not_allowed();
+    }
+    serve_static_file(
+        st.data_dir.join("packsync-installer.jar"),
+        "application/java-archive",
+        "no-cache",
+        Some("attachment; filename=\"packsync-installer.jar\"".to_string()),
+        method == Method::HEAD,
+    )
+    .await
+}
+
+async fn public_pack_file(
+    State(st): State<Arc<AppState>>,
+    AxumPath((pack, variant, file)): AxumPath<(String, String, String)>,
+    method: Method,
+) -> Response {
+    if method != Method::GET && method != Method::HEAD {
+        return method_not_allowed();
+    }
+    if !PACK_RE.is_match(&pack) || !VARIANT_RE.is_match(&variant) {
+        return text_status(StatusCode::NOT_FOUND, "Not Found\n");
+    }
+    let path = st.data_dir.join("packs").join(&pack).join(&variant).join(&file);
+    let is_head = method == Method::HEAD;
+    match file.as_str() {
+        "manifest.json" => {
+            serve_static_file(path, "application/json; charset=utf-8", "no-cache", None, is_head)
+                .await
+        }
+        "pack.mrpack" => {
+            serve_static_file(
+                path,
+                "application/x-modrinth-modpack+zip",
+                "no-cache",
+                Some(format!("attachment; filename=\"{pack}-{variant}.mrpack\"")),
+                is_head,
+            )
+            .await
+        }
+        "prism.zip" => {
+            serve_static_file(
+                path,
+                "application/zip",
+                "no-cache",
+                Some(format!("attachment; filename=\"{pack}-{variant}-prism.zip\"")),
+                is_head,
+            )
+            .await
+        }
+        _ => text_status(StatusCode::NOT_FOUND, "Not Found\n"),
+    }
+}
+
+async fn method_not_allowed_handler() -> Response { method_not_allowed() }
+
+fn method_not_allowed() -> Response {
+    (
+        StatusCode::METHOD_NOT_ALLOWED,
+        [
+            (header::ALLOW, "GET, HEAD"),
+            (header::CONTENT_TYPE, "text/plain; charset=utf-8"),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+        ],
+        "Method Not Allowed\n",
+    )
+        .into_response()
+}
+
+// =============================================================================
+// Auth helpers (OIDC session cookie + CSRF OR Bearer CLI token)
+// =============================================================================
+
+fn authenticate(
+    st: &AppState,
+    headers: &HeaderMap,
+    require_csrf_for_cookie: bool,
+) -> Result<(Arc<AuthManager>, AuthIdentity), Response> {
+    let Some(ref auth) = st.auth else {
+        return Err(json_error(
+            StatusCode::NOT_FOUND,
+            "Admin UI/OIDC is not enabled on this server",
+        ));
+    };
+
+    // 1. Check Bearer CLI token first
+    if let Some(authz) = headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok())
+        && let Some(tok) = authz.strip_prefix("Bearer ").map(str::trim)
+    {
+        if let Some(ident) = auth.verify_cli_token(tok) {
+            return Ok((Arc::clone(auth), ident));
+        }
+        return Err(json_error(
+            StatusCode::UNAUTHORIZED,
+            "Invalid or expired CLI push token",
+        ));
+    }
+
+    // 2. Check encrypted OIDC session cookie
+    if let Some(cookie_hdr) = headers.get(header::COOKIE).and_then(|v| v.to_str().ok())
+        && let Some(raw_sess) = extract_cookie(cookie_hdr, SESSION_COOKIE)
+        && let Some(sess) = auth.verify_session_cookie(&raw_sess)
+    {
+        if require_csrf_for_cookie {
+            let got = headers
+                .get("x-csrf-token")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("");
+            if !constant_time_eq(got.as_bytes(), sess.csrf_token.as_bytes()) {
+                return Err(json_error(StatusCode::FORBIDDEN, "Missing or invalid CSRF token"));
+            }
+        }
+        return Ok((
+            Arc::clone(auth),
+            AuthIdentity {
+                user: sess.user,
+                email: sess.email,
+                groups: sess.groups,
+                csrf_token: Some(sess.csrf_token),
+                via_cli_token: false,
+            },
+        ));
+    }
+
+    Err(json_error(StatusCode::UNAUTHORIZED, "Authentication required"))
+}
+
+// =============================================================================
+// OIDC routes
+// =============================================================================
+
+async fn auth_login(State(st): State<Arc<AppState>>) -> Response {
+    let Some(ref auth) = st.auth else {
+        return text_status(StatusCode::NOT_FOUND, "OIDC not enabled\n");
+    };
+    let auth_c = Arc::clone(auth);
+    let res = tokio::task::spawn_blocking(move || auth_c.start_login()).await;
+    match res {
+        Ok(Ok((url, tx_cookie))) => {
+            let mut resp = Redirect::temporary(&url).into_response();
+            resp.headers_mut()
+                .append(header::SET_COOKIE, HeaderValue::from_str(&tx_cookie).unwrap());
+            resp
+        }
+        Ok(Err(e)) => (StatusCode::BAD_GATEWAY, format!("OIDC error: {e}\n")).into_response(),
+        Err(_) => text_status(StatusCode::INTERNAL_SERVER_ERROR, "Internal error\n"),
+    }
+}
+
+#[derive(Deserialize)]
+struct CallbackQuery {
+    code: Option<String>,
+    state: Option<String>,
+    error: Option<String>,
+    error_description: Option<String>,
+}
+
+async fn auth_callback(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(q): Query<CallbackQuery>,
+) -> Response {
+    let Some(ref auth) = st.auth else {
+        return text_status(StatusCode::NOT_FOUND, "OIDC not enabled\n");
+    };
+    if let Some(err) = q.error {
+        let desc = q.error_description.unwrap_or_default();
+        return (
+            StatusCode::FORBIDDEN,
+            Html(format!("<h1>Sign-in failed</h1><p>{err}: {desc}</p><p><a href='/auth/login'>Try again</a></p>")),
+        )
+            .into_response();
+    }
+    let (Some(code), Some(state)) = (q.code, q.state) else {
+        return text_status(StatusCode::BAD_REQUEST, "Missing code or state\n");
+    };
+    let Some(tx_cookie) = headers
+        .get(header::COOKIE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|c| extract_cookie(c, OIDC_TX_COOKIE))
+    else {
+        return text_status(StatusCode::BAD_REQUEST, "Missing OIDC transaction cookie\n");
+    };
+
+    let auth_c = Arc::clone(auth);
+    let res = tokio::task::spawn_blocking(move || auth_c.finish_login(&code, &state, &tx_cookie))
+        .await;
+    match res {
+        Ok(Ok(sess)) => {
+            let Ok(sealed) = auth.seal_json(b"packsync-session", &sess) else {
+                return text_status(StatusCode::INTERNAL_SERVER_ERROR, "Session seal failed\n");
+            };
+            let sess_cookie = auth.format_cookie(SESSION_COOKIE, &sealed, 8 * 3600);
+            let clear_tx = auth.format_cookie(OIDC_TX_COOKIE, "", 0);
+            let mut resp = Redirect::temporary("/admin").into_response();
+            resp.headers_mut()
+                .append(header::SET_COOKIE, HeaderValue::from_str(&sess_cookie).unwrap());
+            resp.headers_mut()
+                .append(header::SET_COOKIE, HeaderValue::from_str(&clear_tx).unwrap());
+            resp
+        }
+        Ok(Err(e)) if e.starts_with("FORBIDDEN:") => (
+            StatusCode::FORBIDDEN,
+            Html(format!(
+                "<h1>Access denied</h1><p>{e}</p><p><a href='/'>Return to public catalog</a></p>"
+            )),
+        )
+            .into_response(),
+        Ok(Err(e)) => (
+            StatusCode::UNAUTHORIZED,
+            Html(format!(
+                "<h1>Authentication failed</h1><p>{e}</p><p><a href='/auth/login'>Try again</a></p>"
+            )),
+        )
+            .into_response(),
+        Err(_) => text_status(StatusCode::INTERNAL_SERVER_ERROR, "Internal error\n"),
+    }
+}
+
+async fn auth_logout(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    let (auth, _) = match authenticate(&st, &headers, true) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let clear = auth.format_cookie(SESSION_COOKIE, "", 0);
+    let mut resp = Json(json!({ "ok": true })).into_response();
+    resp.headers_mut()
+        .append(header::SET_COOKIE, HeaderValue::from_str(&clear).unwrap());
+    resp
+}
+
+// =============================================================================
+// Admin UI & API
+// =============================================================================
+
+async fn admin_ui(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    if st.auth.is_none() {
+        return text_status(StatusCode::NOT_FOUND, "Admin UI is not enabled\n");
+    }
+    if authenticate(&st, &headers, false).is_err() {
+        return Redirect::temporary("/auth/login").into_response();
+    }
+    (
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, "text/html; charset=utf-8"),
+            (header::CACHE_CONTROL, "no-store"),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+        ],
+        ADMIN_UI_HTML,
+    )
+        .into_response()
+}
+
+async fn api_me(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    let (auth, ident) = match authenticate(&st, &headers, false) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    Json(json!({
+        "user": ident.user,
+        "email": ident.email,
+        "groups": ident.groups,
+        "csrf_token": ident.csrf_token,
+        "via_cli_token": ident.via_cli_token,
+        "required_group": auth.cfg.required_group,
+        "public_base_url": auth.cfg.public_base_url,
+        "bound_key_id": auth.bound_key_for(&ident.user),
+    }))
+    .into_response()
+}
+
+async fn api_status(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    let (auth, _) = match authenticate(&st, &headers, false) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let data_dir = st.data_dir.clone();
+    let keys = st.snapshot_keys();
+    let bindings = auth.cfg.key_bindings.clone();
+
+    let res = tokio::task::spawn_blocking(move || build_status_json(&data_dir, &keys, &bindings)).await;
+    match res {
+        Ok(val) => Json(val).into_response(),
+        Err(_) => json_error(StatusCode::INTERNAL_SERVER_ERROR, "status failed"),
+    }
+}
+
+fn build_status_json(
+    data_dir: &Path,
+    trusted_keys: &[HybridPublicKey],
+    bindings: &HashMap<String, String>,
+) -> Value {
+    let mut blob_count = 0usize;
+    let mut blob_bytes = 0u64;
+    if let Ok(rd) = fs::read_dir(data_dir.join("blobs")) {
+        for e in rd.flatten() {
+            if let Ok(m) = e.metadata()
+                && m.is_file()
+            {
+                blob_count += 1;
+                blob_bytes += m.len();
+            }
+        }
+    }
+
+    let idx_path = data_dir.join("packs").join("index.json");
+    let idx = read_existing_index(&idx_path);
+    let idx_rev = idx.as_ref().map(|i| i.revision).unwrap_or(0);
+    let idx_signer = decode_envelope_payload(&idx_path)
+        .ok()
+        .and_then(|(env, _)| verify_envelope(&env, CTX_INDEX, trusted_keys).ok())
+        .map(|(_, kid)| kid);
+
+    let mut packs_out = Vec::new();
+    if let Some(ref index) = idx {
+        for p in &index.packs {
+            let mut vars_out = Vec::new();
+            for (vn, vi) in &p.variants {
+                let mf_path = data_dir.join("packs").join(&p.name).join(vn).join("manifest.json");
+                let mf = read_existing_manifest(&mf_path);
+                let signer_kid = decode_envelope_payload(&mf_path)
+                    .ok()
+                    .and_then(|(env, _)| verify_envelope(&env, CTX_MANIFEST, trusted_keys).ok())
+                    .map(|(_, kid)| kid);
+                let signer_label = signer_kid.as_deref().and_then(|kid| {
+                    trusted_keys
+                        .iter()
+                        .find(|k| k.key_id == kid)
+                        .and_then(|k| k.label.clone())
+                });
+                vars_out.push(json!({
+                    "variant": vn,
+                    "url": vi.url,
+                    "files": vi.files,
+                    "bytes": vi.bytes,
+                    "revision": mf.as_ref().map(|m| m.revision).unwrap_or(0),
+                    "generated": mf.as_ref().map(|m| m.generated.clone()),
+                    "expires": mf.as_ref().and_then(|m| m.expires.clone()),
+                    "signer_key_id": signer_kid,
+                    "signer_label": signer_label,
+                }));
+            }
+            packs_out.push(json!({
+                "name": p.name,
+                "minecraft": p.minecraft,
+                "loader": p.loader,
+                "description": p.description,
+                "variants": vars_out,
+            }));
+        }
+    }
+
+    let keys_out: Vec<Value> = trusted_keys
+        .iter()
+        .map(|k| {
+            json!({
+                "key_id": k.key_id,
+                "label": k.label,
+            })
+        })
+        .collect();
+
+    json!({
+        "blob_count": blob_count,
+        "blob_bytes": blob_bytes,
+        "index_revision": idx_rev,
+        "index_signer_key_id": idx_signer,
+        "packs": packs_out,
+        "trusted_keys": keys_out,
+        "key_bindings": bindings,
+    })
+}
+
+async fn api_pack_variant_detail(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath((pack, variant)): AxumPath<(String, String)>,
+) -> Response {
+    if let Err(r) = authenticate(&st, &headers, false) {
+        return r;
+    }
+    if !PACK_RE.is_match(&pack) || !VARIANT_RE.is_match(&variant) {
+        return json_error(StatusCode::BAD_REQUEST, "Invalid pack or variant name");
+    }
+    let mf_path = st
+        .data_dir
+        .join("packs")
+        .join(&pack)
+        .join(&variant)
+        .join("manifest.json");
+    let Ok((env, val)) = decode_envelope_payload(&mf_path) else {
+        return json_error(StatusCode::NOT_FOUND, "Manifest not found");
+    };
+    let Ok(manifest) = serde_json::from_value::<ManifestPayload>(val) else {
+        return json_error(StatusCode::INTERNAL_SERVER_ERROR, "Malformed manifest");
+    };
+    let keys_snap = st.snapshot_keys();
+    let signer_kid = verify_envelope(&env, CTX_MANIFEST, &keys_snap)
+        .map(|(_, k)| k)
+        .ok();
+    let signer_label = signer_kid.as_deref().and_then(|kid| {
+        keys_snap
+            .iter()
+            .find(|k| k.key_id == kid)
+            .and_then(|k| k.label.clone())
+    });
+    Json(json!({
+        "manifest": manifest,
+        "signer_key_id": signer_kid,
+        "signer_label": signer_label,
+    }))
+    .into_response()
+}
+
+#[derive(Deserialize)]
+struct BlobCheckReq {
+    hashes: Vec<String>,
+}
+
+async fn api_blobs_check(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<BlobCheckReq>,
+) -> Response {
+    if let Err(r) = authenticate(&st, &headers, true) {
+        return r;
+    }
+    let blobs_dir = st.data_dir.join("blobs");
+    let mut missing = Vec::new();
+    let mut present = Vec::new();
+    for h in req.hashes {
+        if !SHA256_RE.is_match(&h) {
+            return json_error(StatusCode::BAD_REQUEST, format!("Invalid sha256 '{h}'"));
+        }
+        if blobs_dir.join(&h).is_file() {
+            present.push(h);
+        } else {
+            missing.push(h);
+        }
+    }
+    Json(json!({ "missing": missing, "present": present })).into_response()
+}
+
+async fn api_blob_put(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(sha): AxumPath<String>,
+    req: Request<Body>,
+) -> Response {
+    if let Err(r) = authenticate(&st, &headers, true) {
+        return r;
+    }
+    if !SHA256_RE.is_match(&sha) {
+        return json_error(StatusCode::BAD_REQUEST, "Invalid sha256");
+    }
+    let blobs_dir = st.data_dir.join("blobs");
+    let tmp_dir = st.data_dir.join("tmp");
+    if let Err(e) = tokio::fs::create_dir_all(&blobs_dir).await
+        .and(tokio::fs::create_dir_all(&tmp_dir).await)
+    {
+        return json_error(StatusCode::INTERNAL_SERVER_ERROR, format!("mkdir failed: {e}"));
+    }
+
+    let dest = blobs_dir.join(&sha);
+    if dest.is_file() {
+        return (StatusCode::OK, Json(json!({ "sha256": sha, "status": "exists" }))).into_response();
+    }
+
+    let tmp_name = format!(".upload-{}-{}", sha, crate::oidc::random_b64url(8));
+    let tmp_path = tmp_dir.join(tmp_name);
+    let mut file = match tokio::fs::File::create(&tmp_path).await {
+        Ok(f) => f,
+        Err(e) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, format!("create tmp: {e}")),
+    };
+
+    let mut hasher = Sha256::new();
+    let mut size = 0u64;
+    let mut stream = req.into_body().into_data_stream();
+    while let Some(chunk) = stream.next().await {
+        let bytes = match chunk {
+            Ok(b) => b,
+            Err(e) => {
+                let _ = tokio::fs::remove_file(&tmp_path).await;
+                return json_error(StatusCode::BAD_REQUEST, format!("read stream: {e}"));
+            }
+        };
+        hasher.update(&bytes);
+        size += bytes.len() as u64;
+        if let Err(e) = file.write_all(&bytes).await {
+            let _ = tokio::fs::remove_file(&tmp_path).await;
+            return json_error(StatusCode::INTERNAL_SERVER_ERROR, format!("write tmp: {e}"));
+        }
+    }
+    if let Err(e) = file.sync_all().await {
+        let _ = tokio::fs::remove_file(&tmp_path).await;
+        return json_error(StatusCode::INTERNAL_SERVER_ERROR, format!("fsync tmp: {e}"));
+    }
+    drop(file);
+
+    let got = hex::encode(hasher.finalize());
+    if got != sha {
+        let _ = tokio::fs::remove_file(&tmp_path).await;
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            format!("SHA-256 mismatch: URL said {sha}, uploaded bytes hash to {got}"),
+        );
+    }
+
+    if dest.exists() {
+        let _ = tokio::fs::remove_file(&tmp_path).await;
+    } else if let Err(e) = tokio::fs::rename(&tmp_path, &dest).await {
+        let _ = tokio::fs::remove_file(&tmp_path).await;
+        return json_error(StatusCode::INTERNAL_SERVER_ERROR, format!("rename blob: {e}"));
+    } else {
+        let _ = fsync_dir(&blobs_dir);
+    }
+
+    (StatusCode::CREATED, Json(json!({ "sha256": sha, "size": size }))).into_response()
+}
+
+async fn api_bundle_preview(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    let (auth, ident) = match authenticate(&st, &headers, true) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let data_dir = st.data_dir.clone();
+    let keys = st.snapshot_keys();
+    let bound = auth.bound_key_for(&ident.user).map(ToString::to_string);
+
+    let res = tokio::task::spawn_blocking(move || {
+        preview_psbundle(&body, &data_dir, &keys, bound.as_deref())
+    })
+    .await;
+    match res {
+        Ok(Ok(prev)) => Json(prev).into_response(),
+        Ok(Err(e)) => json_error(StatusCode::BAD_REQUEST, e),
+        Err(_) => json_error(StatusCode::INTERNAL_SERVER_ERROR, "preview panicked"),
+    }
+}
+
+async fn api_bundle_apply(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    let (auth, ident) = match authenticate(&st, &headers, true) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let data_dir = st.data_dir.clone();
+    let keys = st.snapshot_keys();
+    let bound = auth.bound_key_for(&ident.user).map(ToString::to_string);
+    let user = ident.user.clone();
+    let via = if ident.via_cli_token { "cli-token" } else { "oidc-ui" }.to_string();
+
+    let res = tokio::task::spawn_blocking(move || {
+        apply_psbundle(&body, &data_dir, &keys, bound.as_deref(), &user, &via)
+    })
+    .await;
+    match res {
+        Ok(Ok(prev)) => {
+            let _ = auth.with_db(|c| search::rebuild_packs_fts(c, &st.data_dir, &st.snapshot_keys()));
+            Json(prev).into_response()
+        }
+        Ok(Err(e)) => json_error(StatusCode::BAD_REQUEST, e),
+        Err(_) => json_error(StatusCode::INTERNAL_SERVER_ERROR, "apply panicked"),
+    }
+}
+
+async fn api_publish_commit(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<PublishCommitRequest>,
+) -> Response {
+    let (auth, ident) = match authenticate(&st, &headers, true) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let data_dir = st.data_dir.clone();
+    let keys = st.snapshot_keys();
+    let bound = auth.bound_key_for(&ident.user).map(ToString::to_string);
+    let user = ident.user.clone();
+    let via = if ident.via_cli_token { "cli-token" } else { "oidc-ui" }.to_string();
+
+    let res = tokio::task::spawn_blocking(move || {
+        apply_commit_request(req, &data_dir, &keys, bound.as_deref(), &user, &via)
+    })
+    .await;
+    match res {
+        Ok(Ok(prev)) => {
+            let _ = auth.with_db(|c| search::rebuild_packs_fts(c, &st.data_dir, &st.snapshot_keys()));
+            Json(prev).into_response()
+        }
+        Ok(Err(e)) => json_error(StatusCode::BAD_REQUEST, e),
+        Err(_) => json_error(StatusCode::INTERNAL_SERVER_ERROR, "commit panicked"),
+    }
+}
+
+async fn api_verify(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    if let Err(r) = authenticate(&st, &headers, true) {
+        return r;
+    }
+    let data_dir = st.data_dir.clone();
+    let keys = st.snapshot_keys();
+    let res = tokio::task::spawn_blocking(move || verify_data_report(&data_dir, Some(&keys))).await;
+    match res {
+        Ok(Ok(rep)) => Json(rep).into_response(),
+        Ok(Err(e)) => json_error(StatusCode::INTERNAL_SERVER_ERROR, e),
+        Err(_) => json_error(StatusCode::INTERNAL_SERVER_ERROR, "verify panicked"),
+    }
+}
+
+#[derive(Deserialize)]
+struct GcReq {
+    grace_secs: u64,
+    dry_run: bool,
+}
+
+async fn api_gc(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<GcReq>,
+) -> Response {
+    if let Err(r) = authenticate(&st, &headers, true) {
+        return r;
+    }
+    let data_dir = st.data_dir.clone();
+    let res =
+        tokio::task::spawn_blocking(move || gc_data_report(&data_dir, req.grace_secs, req.dry_run))
+            .await;
+    match res {
+        Ok(Ok(rep)) => Json(rep).into_response(),
+        Ok(Err(e)) => json_error(StatusCode::BAD_REQUEST, e),
+        Err(_) => json_error(StatusCode::INTERNAL_SERVER_ERROR, "gc panicked"),
+    }
+}
+
+async fn api_audit(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    if let Err(r) = authenticate(&st, &headers, false) {
+        return r;
+    }
+    let path = st.data_dir.join("publish.log");
+    let raw = tokio::fs::read_to_string(&path).await.unwrap_or_default();
+    let mut entries: Vec<Value> = raw
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .collect();
+    entries.reverse();
+    entries.truncate(100);
+    Json(entries).into_response()
+}
+
+#[derive(Deserialize)]
+struct MintTokenReq {
+    #[serde(default)]
+    label: String,
+    #[serde(default = "default_ttl")]
+    ttl_mins: i64,
+}
+fn default_ttl() -> i64 {
+    15
+}
+
+#[derive(Serialize)]
+struct MintTokenResp {
+    token: String,
+    info: crate::oidc::CliTokenView,
+}
+
+async fn api_tokens_list(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    let (auth, ident) = match authenticate(&st, &headers, false) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    Json(auth.list_cli_tokens(&ident.user)).into_response()
+}
+
+async fn api_tokens_mint(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<MintTokenReq>,
+) -> Response {
+    let (auth, ident) = match authenticate(&st, &headers, true) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    if ident.via_cli_token {
+        return json_error(
+            StatusCode::FORBIDDEN,
+            "CLI tokens cannot mint other CLI tokens; sign in via OIDC in /admin",
+        );
+    }
+    match auth.mint_cli_token(&ident, req.label, req.ttl_mins) {
+        Ok((token, info)) => Json(MintTokenResp { token, info }).into_response(),
+        Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+async fn api_tokens_revoke(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    let (auth, ident) = match authenticate(&st, &headers, true) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    if auth.revoke_cli_token(&ident.user, &id) {
+        Json(json!({ "ok": true })).into_response()
+    } else {
+        json_error(StatusCode::NOT_FOUND, "Token not found")
+    }
+}
+
+
+// =============================================================================
+// Pack Builder & Modrinth Integration API
+// =============================================================================
+
+#[derive(Deserialize)]
+struct ModrinthSearchQuery {
+    #[serde(default)]
+    q: String,
+    #[serde(default)]
+    minecraft: Option<String>,
+    #[serde(default)]
+    loader: Option<String>,
+    #[serde(default = "default_limit")]
+    limit: usize,
+}
+fn default_limit() -> usize { 15 }
+
+async fn api_modrinth_search(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(q): Query<ModrinthSearchQuery>,
+) -> Response {
+    if let Err(r) = authenticate(&st, &headers, false) {
+        return r;
+    }
+    let res = tokio::task::spawn_blocking(move || {
+        builder::modrinth_search(&q.q, q.minecraft.as_deref(), q.loader.as_deref(), q.limit)
+    })
+    .await;
+    match res {
+        Ok(Ok(val)) => Json(val).into_response(),
+        Ok(Err(e)) => json_error(StatusCode::BAD_GATEWAY, e),
+        Err(_) => json_error(StatusCode::INTERNAL_SERVER_ERROR, "modrinth search failed"),
+    }
+}
+
+#[derive(Deserialize)]
+struct ModrinthVersionsQuery {
+    #[serde(default)]
+    minecraft: Option<String>,
+    #[serde(default)]
+    loader: Option<String>,
+}
+
+
+async fn api_modrinth_project(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(project_id): AxumPath<String>,
+) -> Response {
+    if let Err(r) = authenticate(&st, &headers, false) {
+        return r;
+    }
+    let res = tokio::task::spawn_blocking(move || builder::modrinth_project(&project_id)).await;
+    match res {
+        Ok(Ok(val)) => Json(val).into_response(),
+        Ok(Err(e)) => json_error(StatusCode::BAD_GATEWAY, e),
+        Err(_) => json_error(StatusCode::INTERNAL_SERVER_ERROR, "modrinth project failed"),
+    }
+}
+
+async fn api_modrinth_versions(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(project_id): AxumPath<String>,
+    Query(q): Query<ModrinthVersionsQuery>,
+) -> Response {
+    if let Err(r) = authenticate(&st, &headers, false) {
+        return r;
+    }
+    let res = tokio::task::spawn_blocking(move || {
+        builder::modrinth_versions(&project_id, q.minecraft.as_deref(), q.loader.as_deref())
+    })
+    .await;
+    match res {
+        Ok(Ok(val)) => Json(val).into_response(),
+        Ok(Err(e)) => json_error(StatusCode::BAD_GATEWAY, e),
+        Err(_) => json_error(StatusCode::INTERNAL_SERVER_ERROR, "modrinth versions failed"),
+    }
+}
+
+#[derive(Deserialize)]
+struct ModrinthResolveReq {
+    version_id: String,
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    client_side: Option<String>,
+    #[serde(default)]
+    server_side: Option<String>,
+}
+
+
+#[derive(Deserialize)]
+struct ModrinthDepsReq {
+    version_id: String,
+    #[serde(default)]
+    minecraft: Option<String>,
+    #[serde(default)]
+    loader: Option<String>,
+    #[serde(default)]
+    existing_project_ids: Vec<String>,
+    #[serde(default)]
+    existing_paths: Vec<String>,
+}
+
+async fn api_modrinth_deps(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<ModrinthDepsReq>,
+) -> Response {
+    if let Err(r) = authenticate(&st, &headers, true) {
+        return r;
+    }
+    let res = tokio::task::spawn_blocking(move || {
+        builder::modrinth_required_deps(
+            &req.version_id,
+            req.minecraft.as_deref(),
+            req.loader.as_deref(),
+            &req.existing_project_ids,
+            &req.existing_paths,
+        )
+    })
+    .await;
+    match res {
+        Ok(Ok(deps)) => Json(json!({ "dependencies": deps })).into_response(),
+        Ok(Err(e)) => json_error(StatusCode::BAD_REQUEST, e),
+        Err(_) => json_error(StatusCode::INTERNAL_SERVER_ERROR, "modrinth deps failed"),
+    }
+}
+
+async fn api_modrinth_resolve(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<ModrinthResolveReq>,
+) -> Response {
+    if let Err(r) = authenticate(&st, &headers, true) {
+        return r;
+    }
+    let res = tokio::task::spawn_blocking(move || {
+        builder::modrinth_resolve_version(
+            &req.version_id,
+            req.title,
+            req.client_side,
+            req.server_side,
+        )
+    })
+    .await;
+    match res {
+        Ok(Ok(df)) => Json(df).into_response(),
+        Ok(Err(e)) => json_error(StatusCode::BAD_REQUEST, e),
+        Err(_) => json_error(StatusCode::INTERNAL_SERVER_ERROR, "modrinth resolve failed"),
+    }
+}
+
+async fn api_drafts_list(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    let (auth, _) = match authenticate(&st, &headers, false) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    match auth.with_db(builder::list_drafts) {
+        Ok(list) => Json(list).into_response(),
+        Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+async fn api_draft_get(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(name): AxumPath<String>,
+) -> Response {
+    let (auth, _) = match authenticate(&st, &headers, false) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    match auth.with_db(|c| builder::get_draft(c, &name)) {
+        Ok(Some(d)) => Json(d).into_response(),
+        Ok(None) => json_error(StatusCode::NOT_FOUND, "Draft not found"),
+        Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+async fn api_draft_put(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(name): AxumPath<String>,
+    Json(mut draft): Json<DraftPack>,
+) -> Response {
+    let (auth, ident) = match authenticate(&st, &headers, true) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    if draft.name != name {
+        draft.name = name;
+    }
+    match auth.with_db(|c| builder::save_draft(c, &draft, &ident.user)) {
+        Ok(()) => Json(json!({ "ok": true, "draft": draft })).into_response(),
+        Err(e) => json_error(StatusCode::BAD_REQUEST, e),
+    }
+}
+
+async fn api_draft_delete(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(name): AxumPath<String>,
+) -> Response {
+    let (auth, _) = match authenticate(&st, &headers, true) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    match auth.with_db(|c| builder::delete_draft(c, &name)) {
+        Ok(true) => Json(json!({ "ok": true })).into_response(),
+        Ok(false) => json_error(StatusCode::NOT_FOUND, "Draft not found"),
+        Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+async fn api_draft_import(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(pack): AxumPath<String>,
+) -> Response {
+    let (auth, ident) = match authenticate(&st, &headers, true) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let data_dir = st.data_dir.clone();
+    let res = tokio::task::spawn_blocking(move || builder::import_live_pack_to_draft(&data_dir, &pack)).await;
+    match res {
+        Ok(Ok(draft)) => {
+            if let Err(e) = auth.with_db(|c| builder::save_draft(c, &draft, &ident.user)) {
+                return json_error(StatusCode::INTERNAL_SERVER_ERROR, e);
+            }
+            Json(draft).into_response()
+        }
+        Ok(Err(e)) => json_error(StatusCode::BAD_REQUEST, e),
+        Err(_) => json_error(StatusCode::INTERNAL_SERVER_ERROR, "import failed"),
+    }
+}
+
+#[derive(Deserialize)]
+struct DraftUploadQuery {
+    path: String,
+}
+
+async fn api_draft_upload_file(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(q): Query<DraftUploadQuery>,
+    body: axum::body::Bytes,
+) -> Response {
+    if let Err(r) = authenticate(&st, &headers, true) {
+        return r;
+    }
+    let data_dir = st.data_dir.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        builder::ingest_custom_draft_file(&data_dir, &q.path, &body)
+    })
+    .await;
+    match res {
+        Ok(Ok(df)) => Json(df).into_response(),
+        Ok(Err(e)) => json_error(StatusCode::BAD_REQUEST, e),
+        Err(_) => json_error(StatusCode::INTERNAL_SERVER_ERROR, "upload failed"),
+    }
+}
+
+async fn api_draft_export_unsigned(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(name): AxumPath<String>,
+) -> Response {
+    let (auth, ident) = match authenticate(&st, &headers, true) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let draft = match auth.with_db(|c| builder::get_draft(c, &name)) {
+        Ok(Some(d)) => d,
+        Ok(None) => return json_error(StatusCode::NOT_FOUND, "Draft not found"),
+        Err(e) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, e),
+    };
+    let data_dir = st.data_dir.clone();
+    let base_url = auth.cfg.public_base_url.clone();
+    let user = ident.user.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        builder::export_unsigned_from_draft(&draft, &data_dir, &base_url, &user)
+    })
+    .await;
+    match res {
+        Ok(Ok(exp)) => Json(exp).into_response(),
+        Ok(Err(e)) => json_error(StatusCode::BAD_REQUEST, e),
+        Err(_) => json_error(StatusCode::INTERNAL_SERVER_ERROR, "export failed"),
+    }
+}
+
+
+#[derive(Deserialize)]
+struct PackSearchQuery {
+    #[serde(default)]
+    q: String,
+}
+
+async fn api_packs_search(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(q): Query<PackSearchQuery>,
+) -> Response {
+    let (auth, _) = match authenticate(&st, &headers, false) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let data_dir = st.data_dir.clone();
+    let keys = st.snapshot_keys();
+    let query_str = q.q.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        auth.with_db(|c| search::search_packs_fts(c, &data_dir, &keys, &query_str))
+    })
+    .await;
+    match res {
+        Ok(Ok(hits)) => Json(json!({ "query": q.q, "hits": hits })).into_response(),
+        Ok(Err(e)) => json_error(StatusCode::INTERNAL_SERVER_ERROR, e),
+        Err(_) => json_error(StatusCode::INTERNAL_SERVER_ERROR, "search panicked"),
+    }
+}
+
+async fn api_pack_unpublish_unsigned(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(pack): AxumPath<String>,
+) -> Response {
+    let (auth, ident) = match authenticate(&st, &headers, true) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let data_dir = st.data_dir.clone();
+    let base_url = auth.cfg.public_base_url.clone();
+    let user = ident.user.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        builder::export_unsigned_unpublish(&pack, &data_dir, &base_url, &user)
+    })
+    .await;
+    match res {
+        Ok(Ok(exp)) => Json(exp).into_response(),
+        Ok(Err(e)) => json_error(StatusCode::BAD_REQUEST, e),
+        Err(_) => json_error(StatusCode::INTERNAL_SERVER_ERROR, "export unpublish panicked"),
+    }
+}
+
+
+#[derive(Deserialize)]
+struct McVersionsQuery {
+    #[serde(default)]
+    snapshots: bool,
+}
+
+async fn api_versions_minecraft(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(q): Query<McVersionsQuery>,
+) -> Response {
+    if let Err(r) = authenticate(&st, &headers, false) {
+        return r;
+    }
+    if !q.snapshots
+        && let Ok(guard) = st.mc_versions_cache.read()
+        && let Some(ref cached) = *guard
+    {
+        return Json(json!({ "versions": cached, "loaders": builder::ALLOWED_LOADERS })).into_response();
+    }
+    let snaps = q.snapshots;
+    let res = tokio::task::spawn_blocking(move || builder::fetch_minecraft_versions(snaps)).await;
+    match res {
+        Ok(list) => {
+            if !snaps && let Ok(mut guard) = st.mc_versions_cache.write() {
+                *guard = Some(list.clone());
+            }
+            Json(json!({ "versions": list, "loaders": builder::ALLOWED_LOADERS })).into_response()
+        }
+        Err(_) => json_error(StatusCode::INTERNAL_SERVER_ERROR, "failed to load Minecraft versions"),
+    }
+}
+
+#[derive(Deserialize)]
+struct LoaderVersionsQuery {
+    loader: String,
+    #[serde(default)]
+    minecraft: Option<String>,
+}
+
+async fn api_versions_loader(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(q): Query<LoaderVersionsQuery>,
+) -> Response {
+    if let Err(r) = authenticate(&st, &headers, false) {
+        return r;
+    }
+    let ld = q.loader.clone();
+    let mc = q.minecraft.clone();
+    let res = tokio::task::spawn_blocking(move || builder::fetch_loader_versions(&ld, mc.as_deref())).await;
+    match res {
+        Ok(Ok(versions)) => Json(json!({
+            "loader": q.loader,
+            "minecraft": q.minecraft,
+            "versions": versions,
+        }))
+        .into_response(),
+        Ok(Err(e)) => json_error(StatusCode::BAD_REQUEST, e),
+        Err(_) => json_error(StatusCode::INTERNAL_SERVER_ERROR, "failed to load loader versions"),
+    }
+}
+
+
+#[derive(Deserialize)]
+struct AddKeyReq {
+    /// Raw JSON string (either packsync-keys-v1 bundle or single PublicKeyEntry)
+    key_json: String,
+    #[serde(default)]
+    label: Option<String>,
+}
+
+async fn api_keys_add(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<AddKeyReq>,
+) -> Response {
+    let (_auth, ident) = match authenticate(&st, &headers, true) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let Some(ref pub_path) = st.pub_keys_path else {
+        return json_error(StatusCode::BAD_REQUEST, "Server has no PACKSYNC_PUB_KEYS path configured");
+    };
+    let mut parsed = match parse_public_keys_json(&req.key_json) {
+        Ok(v) if !v.is_empty() => v,
+        Ok(_) => return json_error(StatusCode::BAD_REQUEST, "Provided key JSON contains no keys"),
+        Err(e) => return json_error(StatusCode::BAD_REQUEST, e),
+    };
+    if let Some(ref lbl) = req.label
+        && !lbl.trim().is_empty()
+        && parsed.len() == 1
+    {
+        parsed[0].label = Some(lbl.trim().chars().take(64).collect());
+    }
+
+    let mut added_ids = Vec::new();
+    {
+        let Ok(mut guard) = st.trusted_keys.write() else {
+            return json_error(StatusCode::INTERNAL_SERVER_ERROR, "keys lock poisoned");
+        };
+        let mut next = guard.clone();
+        for k in parsed {
+            if next.iter().any(|existing| existing.key_id == k.key_id) {
+                return json_error(
+                    StatusCode::CONFLICT,
+                    format!("Key '{}' is already in packsync-keys.json", k.key_id),
+                );
+            }
+            added_ids.push(k.key_id.clone());
+            next.push(k);
+        }
+        if let Err(e) = save_public_keys(pub_path, &next) {
+            return json_error(StatusCode::INTERNAL_SERVER_ERROR, format!("Failed to persist keys: {e}"));
+        }
+        *guard = next;
+    }
+
+    let _ = append_audit_log(
+        &st.data_dir,
+        &AuditLogEntry {
+            timestamp: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            user: ident.user,
+            action: "key-add".to_string(),
+            key_ids: added_ids.clone(),
+            details: json!({ "added_keys": added_ids }),
+        },
+    );
+    Json(json!({ "ok": true, "added": added_ids })).into_response()
+}
+
+async fn api_keys_remove(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(key_id): AxumPath<String>,
+) -> Response {
+    let (_auth, ident) = match authenticate(&st, &headers, true) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let Some(ref pub_path) = st.pub_keys_path else {
+        return json_error(StatusCode::BAD_REQUEST, "Server has no PACKSYNC_PUB_KEYS path configured");
+    };
+    {
+        let Ok(mut guard) = st.trusted_keys.write() else {
+            return json_error(StatusCode::INTERNAL_SERVER_ERROR, "keys lock poisoned");
+        };
+        if !guard.iter().any(|k| k.key_id == key_id) {
+            return json_error(StatusCode::NOT_FOUND, format!("Key '{key_id}' not found"));
+        }
+        if guard.len() <= 1 {
+            return json_error(
+                StatusCode::BAD_REQUEST,
+                "Cannot remove the last remaining trusted key (add a replacement key first)",
+            );
+        }
+        let mut next = guard.clone();
+        next.retain(|k| k.key_id != key_id);
+        if let Err(e) = save_public_keys(pub_path, &next) {
+            return json_error(StatusCode::INTERNAL_SERVER_ERROR, format!("Failed to persist keys: {e}"));
+        }
+        *guard = next;
+    }
+
+    let _ = append_audit_log(
+        &st.data_dir,
+        &AuditLogEntry {
+            timestamp: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            user: ident.user,
+            action: "key-remove".to_string(),
+            key_ids: vec![key_id.clone()],
+            details: json!({ "removed_key": key_id }),
+        },
+    );
+    Json(json!({ "ok": true })).into_response()
+}
+
+async fn api_keys_download(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    if let Err(r) = authenticate(&st, &headers, false) {
+        return r;
+    }
+    let bundle = PublicKeyBundle {
+        format: KEYSET_FORMAT.to_string(),
+        keys: st.snapshot_keys().iter().map(HybridPublicKey::to_entry).collect(),
+    };
+    let body = serde_json::to_string_pretty(&bundle).unwrap() + "
+";
+    (
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, "application/json; charset=utf-8"),
+            (header::CONTENT_DISPOSITION, "attachment; filename=\"packsync-keys.json\""),
+            (header::CACHE_CONTROL, "no-store"),
+        ],
+        body,
+    )
+        .into_response()
+}
+
+async fn fallback_handler() -> Response {
+    text_status(StatusCode::NOT_FOUND, "Not Found\n")
+}
+
+pub fn run_serve(cfg: ServeConfig) -> Result<(), String> {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| format!("tokio runtime: {e}"))?;
+
+    rt.block_on(async move {
+        let state = Arc::new(AppState {
+            data_dir: cfg.data_dir.clone(),
+            auth: cfg.auth,
+            trusted_keys: std::sync::RwLock::new(cfg.trusted_keys),
+            pub_keys_path: cfg.pub_keys_path,
+            mc_versions_cache: std::sync::RwLock::new(None),
+        });
+
+        let admin_enabled = state.auth.is_some();
+        if let Some(ref auth) = state.auth {
+            let _ = auth.with_db(|c| search::rebuild_packs_fts(c, &state.data_dir, &state.snapshot_keys()));
+        }
+
+        // Streaming / large-upload routes get no default 2MB body limit
+        let upload_routes = Router::new()
+            .route("/api/admin/blobs/{sha}", put(api_blob_put))
+            .route("/api/admin/bundle/preview", post(api_bundle_preview))
+            .route("/api/admin/bundle/apply", post(api_bundle_apply))
+            .route("/api/admin/drafts/upload", post(api_draft_upload_file))
+            .layer(DefaultBodyLimit::max(2 * 1024 * 1024 * 1024)); // 2 GiB cap
+
+        let app = Router::new()
+            // Public read-only endpoints (HTTP §1)
+            .route("/", get(public_root).head(public_root).fallback(method_not_allowed_handler))
+            .route(
+                "/files/{sha}",
+                get(public_blob).head(public_blob).fallback(method_not_allowed_handler),
+            )
+            .route(
+                "/packs/index.json",
+                get(public_index_json)
+                    .head(public_index_json)
+                    .fallback(method_not_allowed_handler),
+            )
+            .route(
+                "/packsync-installer.jar",
+                get(public_installer_jar)
+                    .head(public_installer_jar)
+                    .fallback(method_not_allowed_handler),
+            )
+            .route(
+                "/packs/{pack}/{variant}/{file}",
+                get(public_pack_file)
+                    .head(public_pack_file)
+                    .fallback(method_not_allowed_handler),
+            )
+            // OIDC Auth
+            .route("/auth/login", get(auth_login))
+            .route("/auth/callback", get(auth_callback))
+            .route("/auth/logout", post(auth_logout))
+            // Admin UI & JSON API
+            .route("/admin", get(admin_ui))
+            .route("/api/admin/me", get(api_me))
+            .route("/api/admin/status", get(api_status))
+            .route("/api/admin/packs/search", get(api_packs_search))
+            .route("/api/admin/packs/{pack}/unpublish-unsigned", post(api_pack_unpublish_unsigned))
+            .route("/api/admin/packs/{pack}/{variant}", get(api_pack_variant_detail))
+            .route("/api/admin/blobs/check", post(api_blobs_check))
+            .route("/api/admin/publish", post(api_publish_commit))
+            .route("/api/admin/verify", post(api_verify))
+            .route("/api/admin/gc", post(api_gc))
+            .route("/api/admin/audit", get(api_audit))
+            .route("/api/admin/tokens", get(api_tokens_list).post(api_tokens_mint))
+            .route("/api/admin/tokens/{id}", delete(api_tokens_revoke))
+            .route("/api/admin/keys", post(api_keys_add))
+            .route("/api/admin/keys/download", get(api_keys_download))
+            .route("/api/admin/keys/{key_id}", delete(api_keys_remove))
+            // Pack Builder & Modrinth
+            .route("/api/admin/versions/minecraft", get(api_versions_minecraft))
+            .route("/api/admin/versions/loader", get(api_versions_loader))
+            .route("/api/admin/modrinth/search", get(api_modrinth_search))
+            .route("/api/admin/modrinth/project/{id}", get(api_modrinth_project))
+            .route("/api/admin/modrinth/project/{id}/versions", get(api_modrinth_versions))
+            .route("/api/admin/modrinth/deps", post(api_modrinth_deps))
+            .route("/api/admin/modrinth/resolve", post(api_modrinth_resolve))
+            .route("/api/admin/drafts", get(api_drafts_list))
+            .route("/api/admin/drafts/import/{pack}", post(api_draft_import))
+            .route("/api/admin/drafts/{name}", get(api_draft_get).put(api_draft_put).delete(api_draft_delete))
+            .route("/api/admin/drafts/{name}/export-unsigned", post(api_draft_export_unsigned))
+            .merge(upload_routes)
+            .fallback(fallback_handler)
+            .with_state(state);
+
+        let listener = tokio::net::TcpListener::bind(&cfg.listen)
+            .await
+            .map_err(|e| format!("bind {}: {e}", cfg.listen))?;
+
+        println!(
+            "Serving {} on http://{}/ (Admin OIDC UI: {})",
+            cfg.data_dir.display(),
+            cfg.listen,
+            if admin_enabled { "ENABLED at /admin" } else { "disabled (read-only static mode)" }
+        );
+        axum::serve(listener, app)
+            .await
+            .map_err(|e| format!("server error: {e}"))
+    })
+}

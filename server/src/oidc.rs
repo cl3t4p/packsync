@@ -1,0 +1,680 @@
+use aes_gcm::{
+    Aes256Gcm, Nonce,
+    aead::{Aead, KeyInit, Payload},
+};
+use base64::{
+    Engine as _,
+    engine::general_purpose::{STANDARD as B64, URL_SAFE_NO_PAD as B64URL},
+};
+use chrono::{Duration, TimeZone, Utc};
+use jsonwebtoken::{Algorithm, DecodingKey, Validation, decode, decode_header, jwk::JwkSet};
+use rand::RngCore;
+use rusqlite::{Connection, OptionalExtension, params};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+use std::collections::HashMap;
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::Duration as StdDuration;
+
+pub const SESSION_COOKIE: &str = "packsync_session";
+pub const OIDC_TX_COOKIE: &str = "packsync_oidc_tx";
+
+#[derive(Debug, Clone)]
+pub struct OidcConfig {
+    pub issuer_url: String,
+    pub client_id: String,
+    pub client_secret: Option<String>,
+    pub required_group: String,
+    pub groups_claim: String,
+    pub public_base_url: String,
+    pub session_key: [u8; 32],
+    pub insecure_dev: bool,
+    /// Optional map: authentik username (lowercase) -> allowed signing key_id
+    pub key_bindings: HashMap<String, String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct DiscoveryDoc {
+    pub issuer: String,
+    pub authorization_endpoint: String,
+    pub token_endpoint: String,
+    pub jwks_uri: String,
+    #[serde(default)]
+    pub userinfo_endpoint: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OidcTxState {
+    pub state: String,
+    pub nonce: String,
+    pub code_verifier: String,
+    pub exp: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SessionData {
+    pub user: String,
+    pub email: Option<String>,
+    pub groups: Vec<String>,
+    pub csrf_token: String,
+    pub exp: i64,
+}
+
+#[derive(Debug, Clone)]
+pub struct AuthIdentity {
+    pub user: String,
+    pub email: Option<String>,
+    pub groups: Vec<String>,
+    pub csrf_token: Option<String>,
+    pub via_cli_token: bool,
+}
+
+#[derive(Debug, Serialize)]
+pub struct CliTokenView {
+    pub id: String,
+    pub user: String,
+    pub label: String,
+    pub created_at: String,
+    pub expires_at: String,
+}
+
+pub struct AuthManager {
+    pub cfg: OidcConfig,
+    discovery: RwLock<Option<DiscoveryDoc>>,
+    jwks: RwLock<Option<JwkSet>>,
+    db: Mutex<Connection>,
+}
+
+impl AuthManager {
+    pub fn new(cfg: OidcConfig, db_path: &Path) -> Result<Arc<Self>, String> {
+        if let Some(parent) = db_path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("create dir {}: {e}", parent.display()))?;
+        }
+        let conn = Connection::open(db_path)
+            .map_err(|e| format!("open token DB {}: {e}", db_path.display()))?;
+        let _ = fs::set_permissions(db_path, fs::Permissions::from_mode(0o600));
+        conn.execute_batch(
+            "PRAGMA journal_mode = WAL;
+             PRAGMA synchronous = FULL;
+             PRAGMA busy_timeout = 5000;
+             CREATE TABLE IF NOT EXISTS cli_tokens (
+                 token_hash  TEXT PRIMARY KEY,
+                 id          TEXT NOT NULL UNIQUE,
+                 user        TEXT NOT NULL,
+                 email       TEXT,
+                 groups_json TEXT NOT NULL,
+                 label       TEXT NOT NULL,
+                 created_at  INTEGER NOT NULL,
+                 expires_at  INTEGER NOT NULL
+             );
+             CREATE INDEX IF NOT EXISTS idx_cli_tokens_user ON cli_tokens(user);
+             CREATE INDEX IF NOT EXISTS idx_cli_tokens_exp  ON cli_tokens(expires_at);",
+        )
+        .map_err(|e| format!("init token DB schema: {e}"))?;
+        crate::builder::init_drafts_table(&conn)?;
+        crate::search::init_fts_tables(&conn)?;
+
+        Ok(Arc::new(Self {
+            cfg,
+            discovery: RwLock::new(None),
+            jwks: RwLock::new(None),
+            db: Mutex::new(conn),
+        }))
+    }
+
+    pub fn derive_session_key(secret: Option<&str>) -> [u8; 32] {
+        if let Some(s) = secret
+            && !s.is_empty()
+        {
+            let mut h = Sha256::new();
+            h.update(b"packsync-session-key-v1\0");
+            h.update(s.as_bytes());
+            return h.finalize().into();
+        }
+        eprintln!("WARNING: SESSION_SECRET not set; using ephemeral random key (sessions reset on restart)");
+        let mut key = [0u8; 32];
+        rand::rngs::OsRng.fill_bytes(&mut key);
+        key
+    }
+
+    pub fn parse_key_bindings(raw: Option<&str>) -> Result<HashMap<String, String>, String> {
+        let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+            return Ok(HashMap::new());
+        };
+        if s.starts_with('{') {
+            let map: HashMap<String, String> = serde_json::from_str(s)
+                .map_err(|e| format!("invalid PACKSYNC_KEY_BINDINGS JSON: {e}"))?;
+            return Ok(map
+                .into_iter()
+                .map(|(k, v)| (k.trim().to_ascii_lowercase(), v.trim().to_ascii_lowercase()))
+                .collect());
+        }
+        let mut out = HashMap::new();
+        for pair in s.split(',') {
+            let pair = pair.trim();
+            if pair.is_empty() {
+                continue;
+            }
+            let Some((u, k)) = pair.split_once('=') else {
+                return Err(format!(
+                    "invalid PACKSYNC_KEY_BINDINGS entry '{pair}' (expected user=key_id)"
+                ));
+            };
+            out.insert(
+                u.trim().to_ascii_lowercase(),
+                k.trim().to_ascii_lowercase(),
+            );
+        }
+        Ok(out)
+    }
+
+    pub fn bound_key_for(&self, user: &str) -> Option<&str> {
+        self.cfg
+            .key_bindings
+            .get(&user.to_ascii_lowercase())
+            .map(String::as_str)
+    }
+
+    pub fn redirect_uri(&self) -> String {
+        format!("{}/auth/callback", self.cfg.public_base_url.trim_end_matches('/'))
+    }
+
+    fn http_agent() -> ureq::Agent {
+        let cfg = ureq::Agent::config_builder()
+            .timeout_global(Some(StdDuration::from_secs(15)))
+            .build();
+        ureq::Agent::new_with_config(cfg)
+    }
+
+    pub fn get_discovery(&self) -> Result<DiscoveryDoc, String> {
+        if let Ok(guard) = self.discovery.read()
+            && let Some(ref doc) = *guard
+        {
+            return Ok(doc.clone());
+        }
+        let base = self.cfg.issuer_url.trim_end_matches('/');
+        let url = format!("{base}/.well-known/openid-configuration");
+        let agent = Self::http_agent();
+        let mut resp = agent
+            .get(&url)
+            .header("Accept", "application/json")
+            .call()
+            .map_err(|e| format!("OIDC discovery failed ({url}): {e}"))?;
+        let doc: DiscoveryDoc = resp
+            .body_mut()
+            .read_json()
+            .map_err(|e| format!("parse OIDC discovery ({url}): {e}"))?;
+        if let Ok(mut guard) = self.discovery.write() {
+            *guard = Some(doc.clone());
+        }
+        Ok(doc)
+    }
+
+    fn fetch_jwks(&self, jwks_uri: &str, force_refresh: bool) -> Result<JwkSet, String> {
+        if !force_refresh
+            && let Ok(guard) = self.jwks.read()
+            && let Some(ref set) = *guard
+        {
+            return Ok(set.clone());
+        }
+        let agent = Self::http_agent();
+        let mut resp = agent
+            .get(jwks_uri)
+            .header("Accept", "application/json")
+            .call()
+            .map_err(|e| format!("fetch JWKS ({jwks_uri}): {e}"))?;
+        let set: JwkSet = resp
+            .body_mut()
+            .read_json()
+            .map_err(|e| format!("parse JWKS ({jwks_uri}): {e}"))?;
+        if let Ok(mut guard) = self.jwks.write() {
+            *guard = Some(set.clone());
+        }
+        Ok(set)
+    }
+
+    pub fn seal_json<T: Serialize>(&self, aad: &[u8], val: &T) -> Result<String, String> {
+        let pt = serde_json::to_vec(val).map_err(|e| format!("serialize cookie: {e}"))?;
+        let mut nonce_bytes = [0u8; 12];
+        rand::rngs::OsRng.fill_bytes(&mut nonce_bytes);
+        let cipher = Aes256Gcm::new_from_slice(&self.cfg.session_key)
+            .map_err(|e| format!("cipher init: {e}"))?;
+        let ct = cipher
+            .encrypt(
+                Nonce::from_slice(&nonce_bytes),
+                Payload { msg: &pt, aad },
+            )
+            .map_err(|e| format!("seal cookie: {e}"))?;
+        let mut combined = Vec::with_capacity(12 + ct.len());
+        combined.extend_from_slice(&nonce_bytes);
+        combined.extend_from_slice(&ct);
+        Ok(B64URL.encode(combined))
+    }
+
+    pub fn open_json<T: for<'de> Deserialize<'de>>(&self, aad: &[u8], token: &str) -> Result<T, String> {
+        let combined = B64URL
+            .decode(token)
+            .map_err(|_| "invalid cookie encoding".to_string())?;
+        if combined.len() < 12 + 16 {
+            return Err("truncated cookie".into());
+        }
+        let (nonce_bytes, ct) = combined.split_at(12);
+        let cipher = Aes256Gcm::new_from_slice(&self.cfg.session_key)
+            .map_err(|e| format!("cipher init: {e}"))?;
+        let pt = cipher
+            .decrypt(
+                Nonce::from_slice(nonce_bytes),
+                Payload { msg: ct, aad },
+            )
+            .map_err(|_| "invalid or expired cookie".to_string())?;
+        serde_json::from_slice(&pt).map_err(|_| "corrupt cookie payload".to_string())
+    }
+
+    pub fn format_cookie(&self, name: &str, value: &str, max_age_secs: i64) -> String {
+        let secure = if self.cfg.insecure_dev { "" } else { "; Secure" };
+        format!(
+            "{name}={value}; Path=/; HttpOnly; SameSite=Lax; Max-Age={max_age_secs}{secure}"
+        )
+    }
+
+    pub fn start_login(&self) -> Result<(String, String), String> {
+        let doc = self.get_discovery()?;
+        let state = random_b64url(24);
+        let nonce = random_b64url(24);
+        let code_verifier = random_b64url(32);
+        let challenge = B64URL.encode(Sha256::digest(code_verifier.as_bytes()));
+
+        let tx = OidcTxState {
+            state: state.clone(),
+            nonce: nonce.clone(),
+            code_verifier,
+            exp: (Utc::now() + Duration::minutes(10)).timestamp(),
+        };
+        let sealed = self.seal_json(b"packsync-oidc-tx", &tx)?;
+        let cookie = self.format_cookie(OIDC_TX_COOKIE, &sealed, 600);
+
+        let mut auth_url = url::Url::parse(&doc.authorization_endpoint)
+            .map_err(|e| format!("bad authorization_endpoint: {e}"))?;
+        auth_url
+            .query_pairs_mut()
+            .append_pair("response_type", "code")
+            .append_pair("client_id", &self.cfg.client_id)
+            .append_pair("redirect_uri", &self.redirect_uri())
+            .append_pair("scope", "openid profile email groups")
+            .append_pair("state", &state)
+            .append_pair("nonce", &nonce)
+            .append_pair("code_challenge", &challenge)
+            .append_pair("code_challenge_method", "S256");
+
+        Ok((auth_url.to_string(), cookie))
+    }
+
+    pub fn finish_login(&self, code: &str, state: &str, tx_cookie: &str) -> Result<SessionData, String> {
+        let tx: OidcTxState = self.open_json(b"packsync-oidc-tx", tx_cookie)?;
+        if Utc::now().timestamp() > tx.exp {
+            return Err("OIDC login transaction expired; please try again".into());
+        }
+        if !constant_time_eq(tx.state.as_bytes(), state.as_bytes()) {
+            return Err("OIDC state mismatch (possible CSRF)".into());
+        }
+
+        let doc = self.get_discovery()?;
+        let agent = Self::http_agent();
+        let redirect = self.redirect_uri();
+        let mut form: Vec<(&str, &str)> = vec![
+            ("grant_type", "authorization_code"),
+            ("code", code),
+            ("redirect_uri", &redirect),
+            ("client_id", &self.cfg.client_id),
+            ("code_verifier", &tx.code_verifier),
+        ];
+        let secret_owned = self.cfg.client_secret.clone();
+        let mut req = agent
+            .post(&doc.token_endpoint)
+            .header("Accept", "application/json");
+        if let Some(ref sec) = secret_owned {
+            let basic = B64.encode(format!("{}:{sec}", self.cfg.client_id));
+            req = req.header("Authorization", &format!("Basic {basic}"));
+            form.push(("client_secret", sec));
+        }
+
+        let mut resp = req
+            .send_form(form)
+            .map_err(|e| format!("OIDC token exchange failed: {e}"))?;
+        let token_json: Value = resp
+            .body_mut()
+            .read_json()
+            .map_err(|e| format!("parse OIDC token response: {e}"))?;
+
+        let id_token = token_json
+            .get("id_token")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "OIDC token response missing id_token".to_string())?;
+        let access_token = token_json.get("access_token").and_then(Value::as_str);
+
+        let claims = self.verify_id_token(&doc, id_token, &tx.nonce)?;
+
+        let mut groups = extract_groups(&claims, &self.cfg.groups_claim);
+        let mut user = claims
+            .get("preferred_username")
+            .and_then(Value::as_str)
+            .or_else(|| claims.get("email").and_then(Value::as_str))
+            .or_else(|| claims.get("sub").and_then(Value::as_str))
+            .unwrap_or("")
+            .to_string();
+        let mut email = claims
+            .get("email")
+            .and_then(Value::as_str)
+            .map(ToString::to_string);
+
+        if groups.is_empty()
+            && let (Some(ui_url), Some(at)) = (&doc.userinfo_endpoint, access_token)
+            && let Ok(mut ui_resp) = agent
+                .get(ui_url)
+                .header("Authorization", &format!("Bearer {at}"))
+                .header("Accept", "application/json")
+                .call()
+            && let Ok(ui_json) = ui_resp.body_mut().read_json::<Value>()
+        {
+            groups = extract_groups(&ui_json, &self.cfg.groups_claim);
+            if user.is_empty()
+                && let Some(u) = ui_json
+                    .get("preferred_username")
+                    .and_then(Value::as_str)
+                    .or_else(|| ui_json.get("email").and_then(Value::as_str))
+                    .or_else(|| ui_json.get("sub").and_then(Value::as_str))
+            {
+                user = u.to_string();
+            }
+            if email.is_none() {
+                email = ui_json
+                    .get("email")
+                    .and_then(Value::as_str)
+                    .map(ToString::to_string);
+            }
+        }
+
+        if user.is_empty() {
+            return Err("OIDC token missing user identity (preferred_username/email/sub)".into());
+        }
+        if !self.cfg.required_group.is_empty()
+            && !groups.iter().any(|g| g == &self.cfg.required_group)
+        {
+            return Err(format!(
+                "FORBIDDEN: user '{user}' is not a member of required Authentik group '{}'",
+                self.cfg.required_group
+            ));
+        }
+
+        Ok(SessionData {
+            user,
+            email,
+            groups,
+            csrf_token: random_b64url(24),
+            exp: (Utc::now() + Duration::hours(8)).timestamp(),
+        })
+    }
+
+    fn verify_id_token(&self, doc: &DiscoveryDoc, id_token: &str, expected_nonce: &str) -> Result<Value, String> {
+        let header = decode_header(id_token).map_err(|e| format!("bad id_token header: {e}"))?;
+        let alg = header.alg;
+        if !matches!(
+            alg,
+            Algorithm::RS256
+                | Algorithm::RS384
+                | Algorithm::RS512
+                | Algorithm::ES256
+                | Algorithm::ES384
+                | Algorithm::PS256
+        ) {
+            return Err(format!("unsupported id_token JWT algorithm: {alg:?}"));
+        }
+
+        let jwk = {
+            let set = self.fetch_jwks(&doc.jwks_uri, false)?;
+            match find_jwk(&set, header.kid.as_deref()) {
+                Some(k) => k,
+                None => {
+                    let refreshed = self.fetch_jwks(&doc.jwks_uri, true)?;
+                    find_jwk(&refreshed, header.kid.as_deref())
+                        .ok_or_else(|| "no matching JWK found for id_token kid".to_string())?
+                }
+            }
+        };
+
+        let dec_key = DecodingKey::from_jwk(&jwk)
+            .map_err(|e| format!("construct decoding key from JWK: {e}"))?;
+        let mut validation = Validation::new(alg);
+        validation.set_audience(&[self.cfg.client_id.as_str()]);
+        let iss_a = doc.issuer.clone();
+        let iss_b = doc.issuer.trim_end_matches('/').to_string();
+        let iss_c = format!("{iss_b}/");
+        validation.set_issuer(&[iss_a, iss_b, iss_c]);
+
+        let token_data = decode::<Value>(id_token, &dec_key, &validation)
+            .map_err(|e| format!("id_token verification failed: {e}"))?;
+        let got_nonce = token_data
+            .claims
+            .get("nonce")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if !constant_time_eq(got_nonce.as_bytes(), expected_nonce.as_bytes()) {
+            return Err("id_token nonce mismatch".into());
+        }
+        Ok(token_data.claims)
+    }
+
+    pub fn verify_session_cookie(&self, raw_cookie: &str) -> Option<SessionData> {
+        let sess: SessionData = self.open_json(b"packsync-session", raw_cookie).ok()?;
+        if Utc::now().timestamp() > sess.exp {
+            return None;
+        }
+        if !self.cfg.required_group.is_empty()
+            && !sess.groups.iter().any(|g| g == &self.cfg.required_group)
+        {
+            return None;
+        }
+        Some(sess)
+    }
+
+    pub fn mint_cli_token(
+        &self,
+        ident: &AuthIdentity,
+        label: String,
+        ttl_mins: i64,
+    ) -> Result<(String, CliTokenView), String> {
+        let clamped = ttl_mins.clamp(5, 60);
+        let raw_token = format!("pst_{}", random_b64url(32));
+        let hash_bytes: [u8; 32] = Sha256::digest(raw_token.as_bytes()).into();
+        let token_hash = hex::encode(hash_bytes);
+        let id = hex::encode(&hash_bytes[..8]);
+        let now = Utc::now();
+        let exp = now + Duration::minutes(clamped);
+        let clean_label: String = if label.trim().is_empty() {
+            "cli-push".into()
+        } else {
+            label.trim().chars().take(64).collect()
+        };
+        let groups_json = serde_json::to_string(&ident.groups)
+            .map_err(|e| format!("serialize groups: {e}"))?;
+
+        let conn = self.db.lock().map_err(|_| "DB lock poisoned".to_string())?;
+        let _ = conn.execute("DELETE FROM cli_tokens WHERE expires_at <= ?1", params![now.timestamp()]);
+        conn.execute(
+            "INSERT INTO cli_tokens (token_hash, id, user, email, groups_json, label, created_at, expires_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                token_hash,
+                id,
+                ident.user,
+                ident.email,
+                groups_json,
+                clean_label,
+                now.timestamp(),
+                exp.timestamp()
+            ],
+        )
+        .map_err(|e| format!("store CLI token: {e}"))?;
+
+        let view = CliTokenView {
+            id,
+            user: ident.user.clone(),
+            label: clean_label,
+            created_at: now.to_rfc3339(),
+            expires_at: exp.to_rfc3339(),
+        };
+        Ok((raw_token, view))
+    }
+
+    pub fn verify_cli_token(&self, bearer: &str) -> Option<AuthIdentity> {
+        let token_hash = hex::encode(Sha256::digest(bearer.as_bytes()));
+        let now_ts = Utc::now().timestamp();
+        let conn = self.db.lock().ok()?;
+        let row: Option<(String, Option<String>, String, i64)> = conn
+            .query_row(
+                "SELECT user, email, groups_json, expires_at FROM cli_tokens WHERE token_hash = ?1",
+                params![token_hash],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .optional()
+            .ok()?;
+        let (user, email, groups_json, expires_at) = row?;
+        if expires_at <= now_ts {
+            let _ = conn.execute("DELETE FROM cli_tokens WHERE token_hash = ?1", params![token_hash]);
+            return None;
+        }
+        let groups: Vec<String> = serde_json::from_str(&groups_json).unwrap_or_default();
+        if !self.cfg.required_group.is_empty()
+            && !groups.iter().any(|g| g == &self.cfg.required_group)
+        {
+            return None;
+        }
+        Some(AuthIdentity {
+            user,
+            email,
+            groups,
+            csrf_token: None,
+            via_cli_token: true,
+        })
+    }
+
+    pub fn list_cli_tokens(&self, for_user: &str) -> Vec<CliTokenView> {
+        let now_ts = Utc::now().timestamp();
+        let Ok(conn) = self.db.lock() else {
+            return Vec::new();
+        };
+        let _ = conn.execute("DELETE FROM cli_tokens WHERE expires_at <= ?1", params![now_ts]);
+        let Ok(mut stmt) = conn.prepare(
+            "SELECT id, user, label, created_at, expires_at
+             FROM cli_tokens
+             WHERE user = ?1 AND expires_at > ?2
+             ORDER BY created_at DESC",
+        ) else {
+            return Vec::new();
+        };
+        let rows = stmt.query_map(params![for_user, now_ts], |r| {
+            let created_ts: i64 = r.get(3)?;
+            let expires_ts: i64 = r.get(4)?;
+            Ok(CliTokenView {
+                id: r.get(0)?,
+                user: r.get(1)?,
+                label: r.get(2)?,
+                created_at: Utc
+                    .timestamp_opt(created_ts, 0)
+                    .single()
+                    .unwrap_or_else(Utc::now)
+                    .to_rfc3339(),
+                expires_at: Utc
+                    .timestamp_opt(expires_ts, 0)
+                    .single()
+                    .unwrap_or_else(Utc::now)
+                    .to_rfc3339(),
+            })
+        });
+        match rows {
+            Ok(iter) => iter.filter_map(Result::ok).collect(),
+            Err(_) => Vec::new(),
+        }
+    }
+
+    pub fn with_db<T, F: FnOnce(&Connection) -> Result<T, String>>(&self, f: F) -> Result<T, String> {
+        let conn = self.db.lock().map_err(|_| "DB lock poisoned".to_string())?;
+        f(&conn)
+    }
+
+    pub fn revoke_cli_token(&self, for_user: &str, id: &str) -> bool {
+        let Ok(conn) = self.db.lock() else {
+            return false;
+        };
+        conn.execute(
+            "DELETE FROM cli_tokens WHERE user = ?1 AND id = ?2",
+            params![for_user, id],
+        )
+        .map(|n| n > 0)
+        .unwrap_or(false)
+    }
+}
+
+fn find_jwk(set: &JwkSet, kid: Option<&str>) -> Option<jsonwebtoken::jwk::Jwk> {
+    if let Some(k) = kid {
+        set.keys
+            .iter()
+            .find(|j| j.common.key_id.as_deref() == Some(k))
+            .cloned()
+    } else if set.keys.len() == 1 {
+        set.keys.first().cloned()
+    } else {
+        set.keys
+            .iter()
+            .find(|j| j.common.public_key_use.as_ref().map(|u| format!("{u:?}") == "Signature").unwrap_or(true))
+            .cloned()
+    }
+}
+
+fn extract_groups(val: &Value, claim: &str) -> Vec<String> {
+    match val.get(claim) {
+        Some(Value::Array(arr)) => arr
+            .iter()
+            .filter_map(Value::as_str)
+            .map(ToString::to_string)
+            .collect(),
+        Some(Value::String(s)) => s.split_whitespace().map(ToString::to_string).collect(),
+        _ => Vec::new(),
+    }
+}
+
+pub fn random_b64url(len: usize) -> String {
+    let mut buf = vec![0u8; len];
+    rand::rngs::OsRng.fill_bytes(&mut buf);
+    B64URL.encode(buf)
+}
+
+pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+pub fn extract_cookie(cookie_header: &str, name: &str) -> Option<String> {
+    for part in cookie_header.split(';') {
+        let part = part.trim();
+        if let Some((k, v)) = part.split_once('=')
+            && k.trim() == name
+        {
+            return Some(v.trim().to_string());
+        }
+    }
+    None
+}

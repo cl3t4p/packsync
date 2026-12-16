@@ -1,0 +1,12 @@
+# packsync Caddyfile (automatic HTTPS) fronting packsync-srv on 127.0.0.1:8080
+packs.nocturn9x.space {
+    header {
+        X-Content-Type-Options "nosniff"
+        Referrer-Policy "no-referrer"
+        -Server
+    }
+
+    reverse_proxy 127.0.0.1:8080 {
+        flush_interval -1
+    }
+}

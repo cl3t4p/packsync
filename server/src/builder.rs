@@ -1,0 +1,1488 @@
+use crate::crypto::{CTX_INDEX, CTX_MANIFEST, HybridKeyPair, sign_envelope};
+use crate::publish::{
+    IndexPackInfo, IndexPayload, IndexVariantInfo, ManifestFileEntry, ManifestPayload, diff_files,
+    iso_now_plus_days, read_existing_index, read_existing_manifest,
+};
+use crate::remote::{
+    BUNDLE_FORMAT, BundleMeta, PublishCommitRequest, SignedManifestCommit,
+};
+use crate::storage::fsync_dir;
+use crate::validate::{
+    PACK_RE, SHA256_RE, VARIANT_RE, check_path, glob_to_regex, validate_public_base_url,
+};
+use chrono::{SecondsFormat, Utc};
+use rusqlite::{Connection, OptionalExtension, params};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use sha2::{Digest, Sha256, Sha512};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fs::{self, File};
+use std::io::{self, Read, Write};
+use std::path::Path;
+use std::time::Duration;
+use zip::write::SimpleFileOptions;
+use zip::{CompressionMethod, ZipWriter};
+
+pub const UNSIGNED_FORMAT: &str = "packsync-unsigned-v1";
+const MODRINTH_API: &str = "https://api.modrinth.com/v2";
+const USER_AGENT: &str = "packsync-srv/2.0.0 (pack-builder)";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DraftFile {
+    pub path: String,
+    pub sha256: String,
+    pub size: u64,
+    /// Explicit HTTPS URL (e.g. Modrinth CDN) or None for local server `/files/<sha256>`
+    #[serde(default)]
+    pub url: Option<String>,
+    /// "modrinth" | "blob" | "external"
+    #[serde(default = "default_source")]
+    pub source: String,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub modrinth_project_id: Option<String>,
+    #[serde(default)]
+    pub modrinth_version_id: Option<String>,
+    /// "client", "server", "*", or None
+    #[serde(default)]
+    pub environment: Option<String>,
+}
+
+fn default_source() -> String {
+    "blob".to_string()
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct DraftVariant {
+    #[serde(default)]
+    pub extends: Option<String>,
+    #[serde(default)]
+    pub exclude: Vec<String>,
+    #[serde(default)]
+    pub overlays: Vec<DraftFile>,
+    #[serde(default)]
+    pub clean: Option<Vec<String>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DraftPack {
+    pub name: String,
+    #[serde(default)]
+    pub minecraft: Option<String>,
+    #[serde(default)]
+    pub loader: Option<String>,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default = "default_clean")]
+    pub clean: Vec<String>,
+    #[serde(default)]
+    pub expires_days: Option<u64>,
+    #[serde(default)]
+    pub files: Vec<DraftFile>,
+    #[serde(default)]
+    pub variants: BTreeMap<String, DraftVariant>,
+}
+
+fn default_clean() -> Vec<String> {
+    vec!["mods".to_string()]
+}
+
+#[derive(Debug, Serialize)]
+pub struct DraftSummary {
+    pub name: String,
+    pub minecraft: Option<String>,
+    pub loader: Option<String>,
+    pub files: usize,
+    pub variants: usize,
+    pub updated_at: i64,
+    pub updated_by: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UnsignedManifestProposal {
+    pub pack: String,
+    pub variant: String,
+    pub payload: ManifestPayload,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UnsignedReleaseProposal {
+    pub format: String,
+    pub action: String, // "publish"
+    pub base_url: String,
+    pub created_by: String,
+    pub created_at: String,
+    pub index_payload: IndexPayload,
+    pub manifests: Vec<UnsignedManifestProposal>,
+    #[serde(default)]
+    pub removed_variants: Vec<(String, String)>,
+    #[serde(default)]
+    pub removed_packs: Vec<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ExportUnsignedResponse {
+    pub filename: String,
+    pub warnings: Vec<String>,
+    pub proposal: UnsignedReleaseProposal,
+}
+
+// =============================================================================
+// SQLite Draft Persistence (shares data/.packsync.db)
+// =============================================================================
+
+pub fn init_drafts_table(conn: &Connection) -> Result<(), String> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS pack_drafts (
+             name        TEXT PRIMARY KEY,
+             config_json TEXT NOT NULL,
+             updated_at  INTEGER NOT NULL,
+             updated_by  TEXT NOT NULL
+         );",
+    )
+    .map_err(|e| format!("init pack_drafts table: {e}"))
+}
+
+pub fn list_drafts(conn: &Connection) -> Result<Vec<DraftSummary>, String> {
+    let mut stmt = conn
+        .prepare("SELECT name, config_json, updated_at, updated_by FROM pack_drafts ORDER BY updated_at DESC")
+        .map_err(|e| format!("prepare list_drafts: {e}"))?;
+    let rows = stmt
+        .query_map([], |r| {
+            let name: String = r.get(0)?;
+            let raw: String = r.get(1)?;
+            let updated_at: i64 = r.get(2)?;
+            let updated_by: String = r.get(3)?;
+            Ok((name, raw, updated_at, updated_by))
+        })
+        .map_err(|e| format!("query list_drafts: {e}"))?;
+
+    let mut out = Vec::new();
+    for row in rows {
+        let (name, raw, updated_at, updated_by) = row.map_err(|e| e.to_string())?;
+        if let Ok(d) = serde_json::from_str::<DraftPack>(&raw) {
+            out.push(DraftSummary {
+                name,
+                minecraft: d.minecraft,
+                loader: d.loader,
+                files: d.files.len(),
+                variants: d.variants.len().max(1),
+                updated_at,
+                updated_by,
+            });
+        }
+    }
+    Ok(out)
+}
+
+pub fn get_draft(conn: &Connection, name: &str) -> Result<Option<DraftPack>, String> {
+    let raw: Option<String> = conn
+        .query_row(
+            "SELECT config_json FROM pack_drafts WHERE name = ?1",
+            params![name],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|e| format!("query draft '{name}': {e}"))?;
+    match raw {
+        Some(s) => serde_json::from_str(&s)
+            .map(Some)
+            .map_err(|e| format!("parse draft '{name}': {e}")),
+        None => Ok(None),
+    }
+}
+
+pub fn save_draft(conn: &Connection, draft: &DraftPack, user: &str) -> Result<(), String> {
+    validate_draft_basic(draft)?;
+    let raw = serde_json::to_string(draft).map_err(|e| format!("serialize draft: {e}"))?;
+    let now = Utc::now().timestamp();
+    conn.execute(
+        "INSERT INTO pack_drafts (name, config_json, updated_at, updated_by)
+         VALUES (?1, ?2, ?3, ?4)
+         ON CONFLICT(name) DO UPDATE SET
+           config_json = excluded.config_json,
+           updated_at  = excluded.updated_at,
+           updated_by  = excluded.updated_by",
+        params![draft.name, raw, now, user],
+    )
+    .map_err(|e| format!("save draft '{}': {e}", draft.name))?;
+    Ok(())
+}
+
+pub fn delete_draft(conn: &Connection, name: &str) -> Result<bool, String> {
+    let n = conn
+        .execute("DELETE FROM pack_drafts WHERE name = ?1", params![name])
+        .map_err(|e| format!("delete draft '{name}': {e}"))?;
+    Ok(n > 0)
+}
+
+fn validate_draft_basic(draft: &DraftPack) -> Result<(), String> {
+    if !PACK_RE.is_match(&draft.name) {
+        return Err(format!("Invalid pack name '{}'", draft.name));
+    }
+    if let Some(ref ld) = draft.loader
+        && !ld.trim().is_empty()
+    {
+        let kind = ld.split_whitespace().next().unwrap_or("").to_ascii_lowercase();
+        if !matches!(kind.as_str(), "fabric" | "forge" | "neoforge" | "quilt" | "vanilla") {
+            return Err(format!(
+                "Unsupported mod loader '{kind}': must be one of fabric, forge, neoforge, quilt, vanilla"
+            ));
+        }
+    }
+    for c in &draft.clean {
+        check_path(c).map_err(|e| format!("Invalid clean folder '{c}': {e}"))?;
+    }
+    let mut seen = HashSet::new();
+    for f in &draft.files {
+        check_path(&f.path).map_err(|e| format!("Invalid file path '{}': {e}", f.path))?;
+        if !SHA256_RE.is_match(&f.sha256) {
+            return Err(format!("Invalid sha256 for '{}'", f.path));
+        }
+        if !seen.insert(f.path.to_ascii_lowercase()) {
+            return Err(format!("Duplicate file path '{}'", f.path));
+        }
+    }
+    for (vn, v) in &draft.variants {
+        if !VARIANT_RE.is_match(vn) {
+            return Err(format!("Invalid variant name '{vn}'"));
+        }
+        for ov in &v.overlays {
+            check_path(&ov.path).map_err(|e| format!("[{vn}] invalid overlay path '{}': {e}", ov.path))?;
+            if !SHA256_RE.is_match(&ov.sha256) {
+                return Err(format!("[{vn}] invalid overlay sha256 for '{}'", ov.path));
+            }
+        }
+        if let Some(ref vc) = v.clean {
+            for c in vc {
+                check_path(c).map_err(|e| format!("[{vn}] invalid clean folder '{c}': {e}"))?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Imports an already-published pack from `data/packs/<pack>/` into a DraftPack for UI editing.
+pub fn import_live_pack_to_draft(data_dir: &Path, pack_name: &str) -> Result<DraftPack, String> {
+    if !PACK_RE.is_match(pack_name) {
+        return Err(format!("Invalid pack name '{pack_name}'"));
+    }
+    let idx = read_existing_index(&data_dir.join("packs/index.json"))
+        .ok_or_else(|| "No published packs/index.json found".to_string())?;
+    let pinfo = idx
+        .packs
+        .iter()
+        .find(|p| p.name == pack_name)
+        .ok_or_else(|| format!("Pack '{pack_name}' is not published"))?;
+
+    let mut manifests: BTreeMap<String, ManifestPayload> = BTreeMap::new();
+    for vn in pinfo.variants.keys() {
+        let mf_path = data_dir.join("packs").join(pack_name).join(vn).join("manifest.json");
+        let mf = read_existing_manifest(&mf_path)
+            .ok_or_else(|| format!("Cannot read manifest for {pack_name}/{vn}"))?;
+        manifests.insert(vn.clone(), mf);
+    }
+
+    // Use `full` (or the largest variant) as the base file list
+    let base_vn = if manifests.contains_key("full") {
+        "full".to_string()
+    } else {
+        manifests
+            .iter()
+            .max_by_key(|(_, m)| m.files.len())
+            .map(|(k, _)| k.clone())
+            .ok_or_else(|| "Pack has no variants".to_string())?
+    };
+
+    let mut base_files_map: BTreeMap<String, DraftFile> = BTreeMap::new();
+    let to_draft_file = |e: &ManifestFileEntry| -> DraftFile {
+        let is_local = e.url.ends_with(&format!("/files/{}", e.sha256));
+        let is_modrinth = e.url.starts_with("https://cdn.modrinth.com/");
+        DraftFile {
+            path: e.path.clone(),
+            sha256: e.sha256.clone(),
+            size: e.size,
+            url: if is_local { None } else { Some(e.url.clone()) },
+            source: if is_local {
+                "blob".into()
+            } else if is_modrinth {
+                "modrinth".into()
+            } else {
+                "external".into()
+            },
+            title: None,
+            modrinth_project_id: None,
+            modrinth_version_id: None,
+            environment: None,
+        }
+    };
+
+    for f in &manifests[&base_vn].files {
+        base_files_map.insert(f.path.to_ascii_lowercase(), to_draft_file(f));
+    }
+
+    let clean = manifests[&base_vn].clean.clone();
+    let mut variants = BTreeMap::new();
+    for (vn, mf) in &manifests {
+        let mf_map: HashMap<String, &ManifestFileEntry> = mf
+            .files
+            .iter()
+            .map(|e| (e.path.to_ascii_lowercase(), e))
+            .collect();
+        let mut exclude = Vec::new();
+        let mut overlays = Vec::new();
+        for (k, bf) in &base_files_map {
+            match mf_map.get(k) {
+                None => exclude.push(bf.path.clone()),
+                Some(entry) if entry.sha256 != bf.sha256 => overlays.push(to_draft_file(entry)),
+                _ => {}
+            }
+        }
+        for (k, entry) in &mf_map {
+            if !base_files_map.contains_key(k) {
+                overlays.push(to_draft_file(entry));
+            }
+        }
+        variants.insert(
+            vn.clone(),
+            DraftVariant {
+                extends: None,
+                exclude,
+                overlays,
+                clean: if mf.clean == clean { None } else { Some(mf.clean.clone()) },
+            },
+        );
+    }
+
+    Ok(DraftPack {
+        name: pinfo.name.clone(),
+        minecraft: pinfo.minecraft.clone(),
+        loader: pinfo.loader.clone(),
+        description: pinfo.description.clone(),
+        clean,
+        expires_days: None,
+        files: base_files_map.into_values().collect(),
+        variants,
+    })
+}
+
+// =============================================================================
+// Modrinth Integration (Search, Versions, Verified CDN SHA-256 Resolve)
+// =============================================================================
+
+fn modrinth_agent() -> ureq::Agent {
+    let cfg = ureq::Agent::config_builder()
+        .timeout_global(Some(Duration::from_secs(60)))
+        .build();
+    ureq::Agent::new_with_config(cfg)
+}
+
+fn loader_slug(loader: Option<&str>) -> Option<String> {
+    let first = loader?.split_whitespace().next()?.to_ascii_lowercase();
+    match first.as_str() {
+        "fabric" | "quilt" | "forge" | "neoforge" => Some(first),
+        _ => None,
+    }
+}
+
+pub fn modrinth_search(
+    query: &str,
+    minecraft: Option<&str>,
+    loader: Option<&str>,
+    limit: usize,
+) -> Result<Value, String> {
+    let mut facets = vec![vec!["project_type:mod".to_string()]];
+    if let Some(mc) = minecraft.map(str::trim).filter(|s| !s.is_empty()) {
+        facets.push(vec![format!("versions:{mc}")]);
+    }
+    if let Some(ld) = loader_slug(loader) {
+        facets.push(vec![format!("categories:{ld}")]);
+    }
+    let facets_json = serde_json::to_string(&facets).unwrap();
+    let mut u = url::Url::parse(&format!("{MODRINTH_API}/search")).unwrap();
+    u.query_pairs_mut()
+        .append_pair("query", query)
+        .append_pair("limit", &limit.clamp(1, 25).to_string())
+        .append_pair("facets", &facets_json);
+
+    let mut resp = modrinth_agent()
+        .get(u.as_str())
+        .header("User-Agent", USER_AGENT)
+        .call()
+        .map_err(|e| format!("Modrinth search failed: {e}"))?;
+    let val: Value = resp
+        .body_mut()
+        .read_json()
+        .map_err(|e| format!("parse Modrinth search: {e}"))?;
+    Ok(val)
+}
+
+
+pub fn modrinth_project(project_id: &str) -> Result<Value, String> {
+    if !project_id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
+        return Err("Invalid Modrinth project ID".into());
+    }
+    let url = format!("{MODRINTH_API}/project/{project_id}");
+    let mut resp = modrinth_agent()
+        .get(&url)
+        .header("User-Agent", USER_AGENT)
+        .call()
+        .map_err(|e| format!("Modrinth project lookup failed: {e}"))?;
+    resp.body_mut()
+        .read_json::<Value>()
+        .map_err(|e| format!("parse Modrinth project: {e}"))
+}
+
+pub fn modrinth_versions(
+    project_id: &str,
+    minecraft: Option<&str>,
+    loader: Option<&str>,
+) -> Result<Value, String> {
+    if !project_id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
+        return Err("Invalid Modrinth project ID".into());
+    }
+    let mut u = url::Url::parse(&format!("{MODRINTH_API}/project/{project_id}/version")).unwrap();
+    if let Some(mc) = minecraft.map(str::trim).filter(|s| !s.is_empty()) {
+        u.query_pairs_mut()
+            .append_pair("game_versions", &serde_json::to_string(&[mc]).unwrap());
+    }
+    if let Some(ld) = loader_slug(loader) {
+        u.query_pairs_mut()
+            .append_pair("loaders", &serde_json::to_string(&[ld]).unwrap());
+    }
+    let mut resp = modrinth_agent()
+        .get(u.as_str())
+        .header("User-Agent", USER_AGENT)
+        .call()
+        .map_err(|e| format!("Modrinth versions failed: {e}"))?;
+    let val: Value = resp
+        .body_mut()
+        .read_json()
+        .map_err(|e| format!("parse Modrinth versions: {e}"))?;
+    Ok(val)
+}
+
+/// Resolves a specific Modrinth version's primary file: streams from Modrinth CDN, verifies Modrinth's
+/// declared SHA-512, computes exact SHA-256 + byte size, and returns a `DraftFile`.
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ResolvedDependency {
+    pub project_id: String,
+    pub title: String,
+    pub slug: Option<String>,
+    pub icon_url: Option<String>,
+    pub client_side: Option<String>,
+    pub server_side: Option<String>,
+    pub version_id: Option<String>,
+    pub version_number: Option<String>,
+    pub already_present: bool,
+}
+
+/// Resolves required Modrinth dependencies for `version_id`, picking the best compatible version
+/// for `(minecraft, loader)` when the dependency only specifies a `project_id`.
+pub fn modrinth_required_deps(
+    version_id: &str,
+    minecraft: Option<&str>,
+    loader: Option<&str>,
+    existing_project_ids: &[String],
+    existing_paths: &[String],
+) -> Result<Vec<ResolvedDependency>, String> {
+    if !version_id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
+        return Err("Invalid Modrinth version ID".into());
+    }
+    let agent = modrinth_agent();
+    let vurl = format!("{MODRINTH_API}/version/{version_id}");
+    let mut resp = agent
+        .get(&vurl)
+        .header("User-Agent", USER_AGENT)
+        .call()
+        .map_err(|e| format!("fetch Modrinth version {version_id}: {e}"))?;
+    let v: Value = resp
+        .body_mut()
+        .read_json()
+        .map_err(|e| format!("parse Modrinth version {version_id}: {e}"))?;
+
+    let existing_pids: HashSet<String> = existing_project_ids.iter().cloned().collect();
+    let existing_paths_lower: Vec<String> = existing_paths
+        .iter()
+        .map(|p| p.to_ascii_lowercase())
+        .collect();
+
+    let deps = v
+        .get("dependencies")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+
+    let mut seen_pids = HashSet::new();
+    let mut out = Vec::new();
+    for dep in deps {
+        if dep.get("dependency_type").and_then(Value::as_str) != Some("required") {
+            continue;
+        }
+        let dep_vid = dep.get("version_id").and_then(Value::as_str).map(ToString::to_string);
+        let mut dep_pid = dep.get("project_id").and_then(Value::as_str).map(ToString::to_string);
+
+        let mut picked_ver_id = dep_vid.clone();
+        let mut picked_ver_num: Option<String> = None;
+
+        // If only version_id was given, fetch it to discover project_id + version_number
+        if let Some(ref vid) = dep_vid
+            && let Ok(mut vr) = agent
+                .get(&format!("{MODRINTH_API}/version/{vid}"))
+                .header("User-Agent", USER_AGENT)
+                .call()
+            && let Ok(vv) = vr.body_mut().read_json::<Value>()
+        {
+            if dep_pid.is_none() {
+                dep_pid = vv.get("project_id").and_then(Value::as_str).map(ToString::to_string);
+            }
+            picked_ver_num = vv.get("version_number").and_then(Value::as_str).map(ToString::to_string);
+        }
+
+        let Some(pid) = dep_pid else {
+            continue;
+        };
+        if !seen_pids.insert(pid.clone()) {
+            continue;
+        }
+
+        let proj = modrinth_project(&pid).ok();
+        let title = proj
+            .as_ref()
+            .and_then(|p| p.get("title").and_then(Value::as_str))
+            .unwrap_or(&pid)
+            .to_string();
+        let slug = proj
+            .as_ref()
+            .and_then(|p| p.get("slug").and_then(Value::as_str))
+            .map(ToString::to_string);
+        let icon_url = proj
+            .as_ref()
+            .and_then(|p| p.get("icon_url").and_then(Value::as_str))
+            .map(ToString::to_string);
+        let client_side = proj
+            .as_ref()
+            .and_then(|p| p.get("client_side").and_then(Value::as_str))
+            .map(ToString::to_string);
+        let server_side = proj
+            .as_ref()
+            .and_then(|p| p.get("server_side").and_then(Value::as_str))
+            .map(ToString::to_string);
+
+        // Check if already in pack (by project_id OR by filename containing slug)
+        let mut already_present = existing_pids.contains(&pid);
+        if !already_present && let Some(ref sl) = slug {
+            let sl_l = sl.to_ascii_lowercase();
+            let sl_u = sl_l.replace('-', "_");
+            already_present = existing_paths_lower.iter().any(|p| {
+                let fname = p.rsplit('/').next().unwrap_or(p);
+                fname.starts_with(&format!("{sl_l}-"))
+                    || fname.starts_with(&format!("{sl_l}_"))
+                    || fname.starts_with(&format!("{sl_u}-"))
+                    || fname.starts_with(&format!("{sl_u}_"))
+            });
+        }
+
+        // If no pinned version_id, pick latest compatible version for (minecraft, loader)
+        if picked_ver_id.is_none()
+            && let Ok(vers) = modrinth_versions(&pid, minecraft, loader)
+            && let Some(first) = vers.as_array().and_then(|a| a.first())
+        {
+            picked_ver_id = first.get("id").and_then(Value::as_str).map(ToString::to_string);
+            picked_ver_num = first
+                .get("version_number")
+                .and_then(Value::as_str)
+                .map(ToString::to_string);
+        }
+
+        out.push(ResolvedDependency {
+            project_id: pid,
+            title,
+            slug,
+            icon_url,
+            client_side,
+            server_side,
+            version_id: picked_ver_id,
+            version_number: picked_ver_num,
+            already_present,
+        });
+    }
+    Ok(out)
+}
+
+pub fn modrinth_resolve_version(
+    version_id: &str,
+    title: Option<String>,
+    client_side: Option<String>,
+    server_side: Option<String>,
+) -> Result<DraftFile, String> {
+    if !version_id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
+        return Err("Invalid Modrinth version ID".into());
+    }
+    let agent = modrinth_agent();
+    let vurl = format!("{MODRINTH_API}/version/{version_id}");
+    let mut resp = agent
+        .get(&vurl)
+        .header("User-Agent", USER_AGENT)
+        .call()
+        .map_err(|e| format!("fetch Modrinth version {version_id}: {e}"))?;
+    let v: Value = resp
+        .body_mut()
+        .read_json()
+        .map_err(|e| format!("parse Modrinth version {version_id}: {e}"))?;
+
+    let project_id = v.get("project_id").and_then(Value::as_str).map(ToString::to_string);
+    let files = v
+        .get("files")
+        .and_then(Value::as_array)
+        .ok_or_else(|| "Modrinth version has no files".to_string())?;
+    let primary = files
+        .iter()
+        .find(|f| f.get("primary").and_then(Value::as_bool).unwrap_or(false))
+        .or_else(|| files.first())
+        .ok_or_else(|| "Modrinth version has empty files array".to_string())?;
+
+    let filename = primary
+        .get("filename")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "Modrinth file missing filename".to_string())?;
+    let cdn_url = primary
+        .get("url")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "Modrinth file missing url".to_string())?;
+    if !cdn_url.starts_with("https://cdn.modrinth.com/") {
+        return Err(format!("Unexpected non-Modrinth CDN URL: {cdn_url}"));
+    }
+    let expected_sha512 = primary
+        .get("hashes")
+        .and_then(|h| h.get("sha512"))
+        .and_then(Value::as_str)
+        .ok_or_else(|| "Modrinth file missing sha512".to_string())?;
+
+    let rel_path = format!("mods/{filename}");
+    check_path(&rel_path).map_err(|e| format!("Modrinth filename '{filename}' invalid: {e}"))?;
+
+    // Stream from Modrinth CDN, verify SHA-512, compute SHA-256 + size
+    let mut dl = agent
+        .get(cdn_url)
+        .header("User-Agent", USER_AGENT)
+        .call()
+        .map_err(|e| format!("download {cdn_url}: {e}"))?;
+    let mut reader = dl.body_mut().as_reader();
+    let mut h256 = Sha256::new();
+    let mut h512 = Sha512::new();
+    let mut buf = [0u8; 64 * 1024];
+    let mut size = 0u64;
+    loop {
+        let n = reader
+            .read(&mut buf)
+            .map_err(|e| format!("read {cdn_url}: {e}"))?;
+        if n == 0 {
+            break;
+        }
+        h256.update(&buf[..n]);
+        h512.update(&buf[..n]);
+        size += n as u64;
+    }
+    let got_sha512 = hex::encode(h512.finalize());
+    if !got_sha512.eq_ignore_ascii_case(expected_sha512) {
+        return Err(format!(
+            "Modrinth CDN SHA-512 mismatch for {filename} (expected {expected_sha512}, got {got_sha512})"
+        ));
+    }
+    let sha256 = hex::encode(h256.finalize());
+
+    let env_tag = match (client_side.as_deref(), server_side.as_deref()) {
+        (Some("required" | "optional"), Some("unsupported")) => Some("client".to_string()),
+        (Some("unsupported"), Some("required" | "optional")) => Some("server".to_string()),
+        (Some(_), Some(_)) => Some("*".to_string()),
+        _ => None,
+    };
+
+    Ok(DraftFile {
+        path: rel_path,
+        sha256,
+        size,
+        url: Some(cdn_url.to_string()),
+        source: "modrinth".to_string(),
+        title,
+        modrinth_project_id: project_id,
+        modrinth_version_id: Some(version_id.to_string()),
+        environment: env_tag,
+    })
+}
+
+/// Stores an uploaded custom file directly into `data/blobs/<sha256>` and returns a `DraftFile`.
+pub fn ingest_custom_draft_file(
+    data_dir: &Path,
+    rel_path: &str,
+    bytes: &[u8],
+) -> Result<DraftFile, String> {
+    check_path(rel_path).map_err(|e| format!("Invalid path '{rel_path}': {e}"))?;
+    let blobs_dir = data_dir.join("blobs");
+    let tmp_dir = data_dir.join("tmp");
+    fs::create_dir_all(&blobs_dir).map_err(|e| format!("mkdir blobs: {e}"))?;
+    fs::create_dir_all(&tmp_dir).map_err(|e| format!("mkdir tmp: {e}"))?;
+
+    let sha256 = hex::encode(Sha256::digest(bytes));
+    let dest = blobs_dir.join(&sha256);
+    if !dest.exists() {
+        let mut tmp = tempfile::Builder::new()
+            .prefix(".draft-")
+            .tempfile_in(&tmp_dir)
+            .map_err(|e| format!("create tmp blob: {e}"))?;
+        tmp.write_all(bytes)
+            .and_then(|_| tmp.as_file().sync_all())
+            .map_err(|e| format!("write tmp blob: {e}"))?;
+        match tmp.persist_noclobber(&dest) {
+            Ok(_) => {
+                let _ = fsync_dir(&blobs_dir);
+            }
+            Err(e) if e.error.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(format!("rename blob: {}", e.error)),
+        }
+    }
+
+    let env = if rel_path.to_ascii_lowercase().ends_with(".jar") {
+        crate::mods::read_mod_metadata(&dest).map(|m| m.environment)
+    } else {
+        None
+    };
+
+    Ok(DraftFile {
+        path: rel_path.to_string(),
+        sha256,
+        size: bytes.len() as u64,
+        url: None,
+        source: "blob".to_string(),
+        title: None,
+        modrinth_project_id: None,
+        modrinth_version_id: None,
+        environment: env,
+    })
+}
+
+// =============================================================================
+// Export Unsigned Proposal (.psunsigned) from Draft
+// =============================================================================
+
+pub fn export_unsigned_from_draft(
+    draft: &DraftPack,
+    data_dir: &Path,
+    public_base_url: &str,
+    actor_user: &str,
+) -> Result<ExportUnsignedResponse, String> {
+    validate_draft_basic(draft)?;
+    let base_url = public_base_url.trim_end_matches('/').to_string();
+    let blobs_dir = data_dir.join("blobs");
+    let packs_dir = data_dir.join("packs");
+
+    let mut raw_variants = draft.variants.clone();
+    if raw_variants.is_empty() {
+        raw_variants.insert("full".to_string(), DraftVariant::default());
+    }
+
+    // Resolve variant extends DAG (detect cycles & unknown parents)
+    #[derive(Clone)]
+    struct ResolvedDraftVariant {
+        exclude: Vec<String>,
+        overlays: Vec<DraftFile>,
+        clean: Vec<String>,
+    }
+    let mut resolved: HashMap<String, ResolvedDraftVariant> = HashMap::new();
+    fn resolve_one(
+        vn: &str,
+        stack: &mut Vec<String>,
+        raw: &BTreeMap<String, DraftVariant>,
+        draft: &DraftPack,
+        out: &mut HashMap<String, ResolvedDraftVariant>,
+    ) -> Result<ResolvedDraftVariant, String> {
+        if let Some(r) = out.get(vn) {
+            return Ok(r.clone());
+        }
+        if stack.iter().any(|s| s == vn) {
+            stack.push(vn.to_string());
+            return Err(format!("extends cycle: {}", stack.join(" -> ")));
+        }
+        let v = raw
+            .get(vn)
+            .ok_or_else(|| format!("variant extends unknown variant '{vn}'"))?;
+        stack.push(vn.to_string());
+        let parent = if let Some(ref p) = v.extends {
+            resolve_one(p, stack, raw, draft, out)?
+        } else {
+            ResolvedDraftVariant {
+                exclude: Vec::new(),
+                overlays: Vec::new(),
+                clean: draft.clean.clone(),
+            }
+        };
+        stack.pop();
+
+        let mut exclude = parent.exclude;
+        exclude.extend(v.exclude.iter().cloned());
+        let mut overlays = parent.overlays;
+        overlays.extend(v.overlays.iter().cloned());
+        let clean = v.clean.clone().unwrap_or(parent.clean);
+
+        let r = ResolvedDraftVariant {
+            exclude,
+            overlays,
+            clean,
+        };
+        out.insert(vn.to_string(), r.clone());
+        Ok(r)
+    }
+
+    let mut resolved_variants = BTreeMap::new();
+    for vn in raw_variants.keys() {
+        let mut stack = Vec::new();
+        let r = resolve_one(vn, &mut stack, &raw_variants, draft, &mut resolved)?;
+        resolved_variants.insert(vn.clone(), r);
+    }
+
+    let (generated, expires) = iso_now_plus_days(draft.expires_days);
+    let mut warnings = Vec::new();
+    let mut manifests = Vec::new();
+    let mut var_infos = BTreeMap::new();
+
+    for (vn, rv) in &resolved_variants {
+        let mut files_map: BTreeMap<String, DraftFile> = draft
+            .files
+            .iter()
+            .map(|f| (f.path.to_ascii_lowercase(), f.clone()))
+            .collect();
+
+        for g in &rv.exclude {
+            let rx = glob_to_regex(g)?;
+            let hits: Vec<String> = files_map
+                .iter()
+                .filter(|(_, f)| rx.is_match(&f.path))
+                .map(|(k, _)| k.clone())
+                .collect();
+            if hits.is_empty() {
+                warnings.push(format!("[{vn}] exclude '{g}' matches nothing"));
+            }
+            for k in hits {
+                if let Some(removed_f) = files_map.remove(&k)
+                    && removed_f.path.to_ascii_lowercase().ends_with(".jar")
+                    && let Some(ref env) = removed_f.environment
+                    && !env.eq_ignore_ascii_case("client")
+                {
+                    warnings.push(format!(
+                        "[{vn}] {} is not client-only (environment=\"{env}\"): {vn} players may be unable to join the server",
+                        removed_f.path
+                    ));
+                }
+            }
+        }
+
+        for ov in &rv.overlays {
+            files_map.insert(ov.path.to_ascii_lowercase(), ov.clone());
+        }
+
+        if files_map.is_empty() && !rv.clean.is_empty() {
+            return Err(format!(
+                "[{vn}] variant has 0 files while \"clean\" is set ({:?})",
+                rv.clean
+            ));
+        }
+
+        let mut entries = Vec::with_capacity(files_map.len());
+        for f in files_map.values() {
+            let url = match &f.url {
+                Some(u) if !u.is_empty() => u.clone(),
+                _ => {
+                    let bpath = blobs_dir.join(&f.sha256);
+                    if !bpath.is_file() {
+                        return Err(format!(
+                            "[{vn}] local blob {} for '{}' is missing from server storage; re-upload it",
+                            f.sha256, f.path
+                        ));
+                    }
+                    format!("{base_url}/files/{}", f.sha256)
+                }
+            };
+            entries.push(ManifestFileEntry {
+                path: f.path.clone(),
+                sha256: f.sha256.clone(),
+                size: f.size,
+                url,
+            });
+        }
+        entries.sort_by(|a, b| a.path.cmp(&b.path));
+
+        let old_mf = read_existing_manifest(
+            &packs_dir.join(&draft.name).join(vn).join("manifest.json"),
+        );
+        let next_rev = old_mf.as_ref().map(|m| m.revision + 1).unwrap_or(1);
+        let total_bytes: u64 = entries.iter().map(|e| e.size).sum();
+
+        let payload = ManifestPayload {
+            schema: 2,
+            pack: draft.name.clone(),
+            variant: vn.clone(),
+            revision: next_rev,
+            generated: generated.clone(),
+            expires: expires.clone(),
+            files: entries,
+            clean: rv.clean.clone(),
+        };
+
+        var_infos.insert(
+            vn.clone(),
+            IndexVariantInfo {
+                url: format!("{base_url}/packs/{}/{vn}/manifest.json", draft.name),
+                files: payload.files.len(),
+                bytes: total_bytes,
+                mrpack: None,
+                prism: None,
+            },
+        );
+        manifests.push(UnsignedManifestProposal {
+            pack: draft.name.clone(),
+            variant: vn.clone(),
+            payload,
+        });
+    }
+
+    // Detect removed variants vs currently live pack
+    let old_index = read_existing_index(&packs_dir.join("index.json"));
+    let mut removed_variants = Vec::new();
+    if let Some(ref oi) = old_index
+        && let Some(op) = oi.packs.iter().find(|p| p.name == draft.name)
+    {
+        for old_vn in op.variants.keys() {
+            if !resolved_variants.contains_key(old_vn) {
+                removed_variants.push((draft.name.clone(), old_vn.clone()));
+            }
+        }
+    }
+
+    // Build merged next index_payload
+    let mut merged_packs = vec![IndexPackInfo {
+        name: draft.name.clone(),
+        minecraft: draft.minecraft.clone(),
+        loader: draft.loader.clone(),
+        description: draft.description.clone(),
+        variants: var_infos,
+    }];
+    if let Some(ref oi) = old_index {
+        for p in &oi.packs {
+            if p.name != draft.name && packs_dir.join(&p.name).is_dir() {
+                merged_packs.push(p.clone());
+            }
+        }
+    }
+    merged_packs.sort_by(|a, b| a.name.cmp(&b.name));
+
+    let next_idx_rev = old_index.as_ref().map(|i| i.revision + 1).unwrap_or(1);
+    let index_payload = IndexPayload {
+        schema: 2,
+        revision: next_idx_rev,
+        generated: generated.clone(),
+        expires: None,
+        installer: old_index.as_ref().and_then(|i| i.installer.clone()),
+        packs: merged_packs,
+    };
+
+    let filename = format!("{}-r{next_idx_rev}.psunsigned", draft.name);
+    let proposal = UnsignedReleaseProposal {
+        format: UNSIGNED_FORMAT.to_string(),
+        action: "publish".to_string(),
+        base_url,
+        created_by: actor_user.to_string(),
+        created_at: generated,
+        index_payload,
+        manifests,
+        removed_variants,
+        removed_packs: Vec::new(),
+    };
+
+    Ok(ExportUnsignedResponse {
+        filename,
+        warnings,
+        proposal,
+    })
+}
+
+// =============================================================================
+// Offline CLI Signer: `packsync-srv sign <file.psunsigned>`
+// =============================================================================
+
+pub struct SignProposalOptions<'a> {
+    pub input: PathBuf,
+    pub out_bundle: Option<PathBuf>,
+    pub push: bool,
+    pub server_override: Option<String>,
+    pub token: Option<String>,
+    pub signers: Vec<&'a HybridKeyPair>,
+    pub yes: bool,
+    pub insecure_dev: bool,
+}
+
+use std::path::PathBuf;
+
+pub fn run_sign_proposal(opts: SignProposalOptions<'_>) -> Result<(), String> {
+    let raw = fs::read_to_string(&opts.input)
+        .map_err(|e| format!("read {}: {e}", opts.input.display()))?;
+    let prop: UnsignedReleaseProposal = serde_json::from_str(&raw)
+        .map_err(|e| format!("parse {}: {e}", opts.input.display()))?;
+    if prop.format != UNSIGNED_FORMAT {
+        return Err(format!("unsupported proposal format '{}'", prop.format));
+    }
+    if prop.action != "publish" && prop.action != "unpublish" {
+        return Err(format!("unsupported proposal action '{}'", prop.action));
+    }
+    let base_url = validate_public_base_url(&prop.base_url, opts.insecure_dev)?;
+
+    // Validate EVERY entry before showing review & signing (never blind-sign!)
+    for m in &prop.manifests {
+        if !PACK_RE.is_match(&m.pack) || !VARIANT_RE.is_match(&m.variant) {
+            return Err(format!("invalid pack/variant '{}/{}'", m.pack, m.variant));
+        }
+        if m.payload.pack != m.pack || m.payload.variant != m.variant || m.payload.schema != 2 {
+            return Err(format!("{}/{}: invalid schema or scope", m.pack, m.variant));
+        }
+        let mut seen = HashSet::new();
+        for f in &m.payload.files {
+            check_path(&f.path).map_err(|e| format!("{}/{}: bad path '{}': {e}", m.pack, m.variant, f.path))?;
+            if !SHA256_RE.is_match(&f.sha256) {
+                return Err(format!("{}/{}: bad sha256 for '{}'", m.pack, m.variant, f.path));
+            }
+            if !seen.insert(f.path.to_ascii_lowercase()) {
+                return Err(format!("{}/{}: duplicate path '{}'", m.pack, m.variant, f.path));
+            }
+            let _ = validate_public_base_url(&f.url, opts.insecure_dev)?;
+        }
+    }
+
+    // Print transparent human-readable review (so user verifies what they're signing!)
+    let target_server = opts.server_override.as_deref().unwrap_or(&base_url);
+    println!("============================================================");
+    println!("UNSIGNED RELEASE REVIEW ({})", opts.input.display());
+    println!("  Action:      {}", prop.action);
+    println!("  Created by:  {} at {}", prop.created_by, prop.created_at);
+    println!("  Base URL:    {base_url}");
+    println!("  Index rev:   {}", prop.index_payload.revision);
+    println!(
+        "  Signing key: {}",
+        opts.signers
+            .iter()
+            .map(|s| format!(
+                "{} ({})",
+                s.label.as_deref().unwrap_or("unlabeled"),
+                &s.key_id[..12]
+            ))
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
+    println!("------------------------------------------------------------");
+
+    // Try fetching live remote manifests for an honest diff (non-fatal if offline)
+    let agent = ureq::Agent::new_with_config(
+        ureq::Agent::config_builder()
+            .timeout_global(Some(Duration::from_secs(10)))
+            .http_status_as_error(false)
+            .build(),
+    );
+
+    for m in &prop.manifests {
+        let mut modrinth_cnt = 0usize;
+        let mut local_cnt = 0usize;
+        let mut other_hosts = HashSet::new();
+        for f in &m.payload.files {
+            if f.url.starts_with("https://cdn.modrinth.com/") {
+                modrinth_cnt += 1;
+            } else if f.url.starts_with(&format!("{base_url}/files/")) {
+                local_cnt += 1;
+            } else if let Ok(u) = url::Url::parse(&f.url) {
+                other_hosts.insert(u.host_str().unwrap_or("?").to_string());
+            }
+        }
+        println!(
+            "  {}/{} -> rev {} ({} files: {} Modrinth CDN, {} server blobs{})",
+            m.pack,
+            m.variant,
+            m.payload.revision,
+            m.payload.files.len(),
+            modrinth_cnt,
+            local_cnt,
+            if other_hosts.is_empty() {
+                String::new()
+            } else {
+                format!(", OTHER HOSTS: {:?}", other_hosts)
+            }
+        );
+
+        // Fetch existing live manifest to display diff
+        let live_url = format!(
+            "{}/packs/{}/{}/manifest.json",
+            target_server.trim_end_matches('/'),
+            m.pack,
+            m.variant
+        );
+        let old_mf: Option<ManifestPayload> = agent.get(&live_url).call().ok().and_then(|mut r| {
+            if r.status().as_u16() != 200 {
+                return None;
+            }
+            let env: crate::crypto::SignedEnvelope = r.body_mut().read_json().ok()?;
+            let bytes = base64::Engine::decode(
+                &base64::engine::general_purpose::STANDARD,
+                &env.payload_b64,
+            )
+            .ok()?;
+            serde_json::from_slice(&bytes).ok()
+        });
+        let (added, updated, removed) = diff_files(old_mf.as_ref(), &m.payload.files);
+        let by_path: HashMap<&str, &ManifestFileEntry> =
+            m.payload.files.iter().map(|f| (f.path.as_str(), f)).collect();
+        for p in &added {
+            let f = by_path[p.as_str()];
+            let host = url::Url::parse(&f.url)
+                .ok()
+                .and_then(|u| u.host_str().map(ToString::to_string))
+                .unwrap_or_default();
+            println!("      + {p}  [{} | sha256:{}…]", host, &f.sha256[..12]);
+        }
+        for p in &updated {
+            let f = by_path[p.as_str()];
+            println!("      ~ {p}  [sha256:{}…]", &f.sha256[..12]);
+        }
+        for p in &removed {
+            println!("      - {p}");
+        }
+    }
+    if !prop.removed_variants.is_empty() {
+        println!("  Removed variants: {:?}", prop.removed_variants);
+    }
+    if !prop.removed_packs.is_empty() {
+        println!("  Removed packs: {:?}", prop.removed_packs);
+    }
+    println!("============================================================");
+
+    if !opts.yes {
+        print!("Sign this release with Ed25519 + ML-DSA-87? [y/N]: ");
+        io::stdout().flush().ok();
+        let mut ans = String::new();
+        io::stdin()
+            .read_line(&mut ans)
+            .map_err(|e| format!("read confirmation: {e}"))?;
+        let a = ans.trim().to_ascii_lowercase();
+        if a != "y" && a != "yes" {
+            return Err("Signing cancelled by user".into());
+        }
+    }
+
+    // Sign index & every manifest offline!
+    let idx_bytes = serde_json::to_vec_pretty(&prop.index_payload)
+        .map_err(|e| format!("serialize index: {e}"))?;
+    let idx_env = sign_envelope(&idx_bytes, CTX_INDEX, &opts.signers)?;
+
+    let mut signed_manifests = Vec::with_capacity(prop.manifests.len());
+    for m in &prop.manifests {
+        let mb = serde_json::to_vec_pretty(&m.payload)
+            .map_err(|e| format!("serialize {}/{}: {e}", m.pack, m.variant))?;
+        let env = sign_envelope(&mb, CTX_MANIFEST, &opts.signers)?;
+        signed_manifests.push((m.pack.clone(), m.variant.clone(), env));
+    }
+
+    if opts.push {
+        let tok = opts
+            .token
+            .as_deref()
+            .ok_or_else(|| "--push requires --token or --token-env".to_string())?;
+        let commit = PublishCommitRequest {
+            action: prop.action.clone(),
+            index_envelope: idx_env,
+            manifests: signed_manifests
+                .into_iter()
+                .map(|(pack, variant, envelope)| SignedManifestCommit {
+                    pack,
+                    variant,
+                    envelope,
+                })
+                .collect(),
+            removed_variants: prop.removed_variants,
+            removed_packs: prop.removed_packs,
+        };
+        let commit_url = format!("{}/api/admin/publish", target_server.trim_end_matches('/'));
+        let mut resp = agent
+            .post(&commit_url)
+            .header("Authorization", &format!("Bearer {tok}"))
+            .send_json(&commit)
+            .map_err(|e| format!("POST {commit_url}: {e}"))?;
+        let status = resp.status().as_u16();
+        let body = resp.body_mut().read_to_string().unwrap_or_default();
+        if status != 200 {
+            return Err(format!("push failed (HTTP {status}): {body}"));
+        }
+        println!("SIGNED & PUBLISHED OK: {body}");
+        return Ok(());
+    }
+
+    let out_path = opts.out_bundle.unwrap_or_else(|| {
+        let stem = opts
+            .input
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("release");
+        opts.input.with_file_name(format!("{stem}.psbundle"))
+    });
+    let meta = BundleMeta {
+        format: BUNDLE_FORMAT.to_string(),
+        action: prop.action,
+        base_url,
+        created_at: Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true),
+        removed_variants: prop.removed_variants,
+        removed_packs: prop.removed_packs,
+    };
+    let mut zw = ZipWriter::new(
+        File::create(&out_path).map_err(|e| format!("create {}: {e}", out_path.display()))?,
+    );
+    let deflated = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+    zw.start_file("bundle.json", deflated).map_err(|e| e.to_string())?;
+    zw.write_all((serde_json::to_string_pretty(&meta).unwrap() + "\n").as_bytes())
+        .map_err(|e| e.to_string())?;
+    zw.start_file("packs/index.json", deflated).map_err(|e| e.to_string())?;
+    zw.write_all((serde_json::to_string_pretty(&idx_env).unwrap() + "\n").as_bytes())
+        .map_err(|e| e.to_string())?;
+    for (pack, variant, env) in signed_manifests {
+        zw.start_file(format!("packs/{pack}/{variant}/manifest.json"), deflated)
+            .map_err(|e| e.to_string())?;
+        zw.write_all((serde_json::to_string_pretty(&env).unwrap() + "\n").as_bytes())
+            .map_err(|e| e.to_string())?;
+    }
+    zw.finish().map_err(|e| e.to_string())?;
+    println!(
+        "Signed release bundle written to {} — drop it into /admin -> Publish Release!",
+        out_path.display()
+    );
+    Ok(())
+}
+
+/// Builds an unsigned unpublish proposal (`.psunsigned`) that removes a live pack.
+pub fn export_unsigned_unpublish(
+    pack_name: &str,
+    data_dir: &Path,
+    public_base_url: &str,
+    actor_user: &str,
+) -> Result<ExportUnsignedResponse, String> {
+    if !PACK_RE.is_match(pack_name) {
+        return Err(format!("Invalid pack name '{pack_name}'"));
+    }
+    let packs_dir = data_dir.join("packs");
+    let mut idx = read_existing_index(&packs_dir.join("index.json"))
+        .ok_or_else(|| "No published packs/index.json found".to_string())?;
+    let before = idx.packs.len();
+    idx.packs.retain(|p| p.name != pack_name);
+    if idx.packs.len() == before {
+        return Err(format!("Pack '{pack_name}' is not currently published"));
+    }
+    let now = Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true);
+    idx.revision += 1;
+    idx.generated = now.clone();
+    let filename = format!("unpublish-{pack_name}-r{}.psunsigned", idx.revision);
+    let proposal = UnsignedReleaseProposal {
+        format: UNSIGNED_FORMAT.to_string(),
+        action: "unpublish".to_string(),
+        base_url: public_base_url.trim_end_matches('/').to_string(),
+        created_by: actor_user.to_string(),
+        created_at: now,
+        index_payload: idx,
+        manifests: Vec::new(),
+        removed_variants: Vec::new(),
+        removed_packs: vec![pack_name.to_string()],
+    };
+    Ok(ExportUnsignedResponse {
+        filename,
+        warnings: Vec::new(),
+        proposal,
+    })
+}
+
+// =============================================================================
+// Structured Minecraft & Mod Loader Versions (Mojang, Fabric, Quilt, NeoForge, Forge)
+// =============================================================================
+
+pub const ALLOWED_LOADERS: &[&str] = &["fabric", "neoforge", "forge", "quilt", "vanilla"];
+
+const FALLBACK_MC_VERSIONS: &[&str] = &[
+    "1.21.5", "1.21.4", "1.21.3", "1.21.1", "1.21",
+    "1.20.6", "1.20.4", "1.20.2", "1.20.1", "1.20",
+    "1.19.4", "1.19.3", "1.19.2", "1.19",
+    "1.18.2", "1.18.1", "1.18",
+];
+
+fn meta_agent() -> ureq::Agent {
+    let cfg = ureq::Agent::config_builder()
+        .timeout_global(Some(Duration::from_secs(12)))
+        .build();
+    ureq::Agent::new_with_config(cfg)
+}
+
+/// Fetches all official Minecraft release versions (newest first) from Mojang, with offline fallback.
+pub fn fetch_minecraft_versions(include_snapshots: bool) -> Vec<String> {
+    let url = "https://piston-meta.mojang.com/mc/game/version_manifest_v2.json";
+    if let Ok(mut resp) = meta_agent().get(url).header("User-Agent", USER_AGENT).call()
+        && let Ok(val) = resp.body_mut().read_json::<Value>()
+        && let Some(arr) = val.get("versions").and_then(Value::as_array)
+    {
+        let list: Vec<String> = arr
+            .iter()
+            .filter(|v| {
+                let ty = v.get("type").and_then(Value::as_str).unwrap_or("");
+                ty == "release" || (include_snapshots && ty == "snapshot")
+            })
+            .filter_map(|v| v.get("id").and_then(Value::as_str).map(ToString::to_string))
+            .collect();
+        if !list.is_empty() {
+            return list;
+        }
+    }
+    FALLBACK_MC_VERSIONS.iter().map(|s| (*s).to_string()).collect()
+}
+
+/// Fetches available loader versions for a fixed loader (`fabric`, `quilt`, `neoforge`, `forge`, `vanilla`).
+pub fn fetch_loader_versions(loader: &str, minecraft: Option<&str>) -> Result<Vec<String>, String> {
+    let kind = loader.trim().to_ascii_lowercase();
+    if !ALLOWED_LOADERS.contains(&kind.as_str()) {
+        return Err(format!(
+            "Unsupported loader '{loader}': expected one of {}",
+            ALLOWED_LOADERS.join(", ")
+        ));
+    }
+    if kind == "vanilla" {
+        return Ok(Vec::new());
+    }
+    let agent = meta_agent();
+    let mc = minecraft.map(str::trim).filter(|s| !s.is_empty());
+
+    match kind.as_str() {
+        "fabric" => {
+            let url = match mc {
+                Some(v) => format!("https://meta.fabricmc.net/v2/versions/loader/{v}"),
+                None => "https://meta.fabricmc.net/v2/versions/loader".to_string(),
+            };
+            let mut resp = agent
+                .get(&url)
+                .header("User-Agent", USER_AGENT)
+                .call()
+                .map_err(|e| format!("Fabric meta lookup failed: {e}"))?;
+            let arr: Vec<Value> = resp
+                .body_mut()
+                .read_json()
+                .map_err(|e| format!("parse Fabric versions: {e}"))?;
+            let mut out = Vec::new();
+            for item in arr {
+                let ver = item
+                    .get("loader")
+                    .and_then(|l| l.get("version"))
+                    .and_then(Value::as_str)
+                    .or_else(|| item.get("version").and_then(Value::as_str));
+                if let Some(s) = ver {
+                    out.push(s.to_string());
+                }
+            }
+            Ok(out)
+        }
+        "quilt" => {
+            let url = match mc {
+                Some(v) => format!("https://meta.quiltmc.org/v3/versions/loader/{v}"),
+                None => "https://meta.quiltmc.org/v3/versions/loader".to_string(),
+            };
+            let mut resp = agent
+                .get(&url)
+                .header("User-Agent", USER_AGENT)
+                .call()
+                .map_err(|e| format!("Quilt meta lookup failed: {e}"))?;
+            let arr: Vec<Value> = resp
+                .body_mut()
+                .read_json()
+                .map_err(|e| format!("parse Quilt versions: {e}"))?;
+            let mut out = Vec::new();
+            for item in arr {
+                let ver = item
+                    .get("loader")
+                    .and_then(|l| l.get("version"))
+                    .and_then(Value::as_str)
+                    .or_else(|| item.get("version").and_then(Value::as_str));
+                if let Some(s) = ver {
+                    out.push(s.to_string());
+                }
+            }
+            Ok(out)
+        }
+        "neoforge" => {
+            let url = "https://maven.neoforged.net/api/maven/versions/releases/net/neoforged/neoforge";
+            let mut resp = agent
+                .get(url)
+                .header("User-Agent", USER_AGENT)
+                .call()
+                .map_err(|e| format!("NeoForge versions lookup failed: {e}"))?;
+            let val: Value = resp
+                .body_mut()
+                .read_json()
+                .map_err(|e| format!("parse NeoForge versions: {e}"))?;
+            let mut all: Vec<String> = val
+                .get("versions")
+                .and_then(Value::as_array)
+                .map(|a| a.iter().filter_map(Value::as_str).map(ToString::to_string).collect())
+                .unwrap_or_default();
+            all.reverse(); // newest first
+            if let Some(v) = mc {
+                // NeoForge maps MC 1.21.1 -> 21.1.*, 1.21 -> 21.0.*, 1.20.4 -> 20.4.*
+                let parts: Vec<&str> = v.split('.').collect();
+                if parts.len() >= 2 && parts[0] == "1" {
+                    let minor = parts[1];
+                    let patch = parts.get(2).copied().unwrap_or("0");
+                    let prefix = format!("{minor}.{patch}.");
+                    let filtered: Vec<String> = all
+                        .iter()
+                        .filter(|ver| ver.starts_with(&prefix))
+                        .cloned()
+                        .collect();
+                    if !filtered.is_empty() {
+                        return Ok(filtered);
+                    }
+                }
+            }
+            all.truncate(60);
+            Ok(all)
+        }
+        "forge" => {
+            // Query Forge Maven metadata & promotions_slim.json
+            let mut out = Vec::new();
+            let promo_url = "https://files.minecraftforge.net/net/minecraftforge/forge/promotions_slim.json";
+            if let Ok(mut resp) = agent.get(promo_url).header("User-Agent", USER_AGENT).call()
+                && let Ok(val) = resp.body_mut().read_json::<Value>()
+                && let Some(promos) = val.get("promos").and_then(Value::as_object)
+            {
+                if let Some(v) = mc {
+                    for suffix in ["recommended", "latest"] {
+                        let key = format!("{v}-{suffix}");
+                        if let Some(fv) = promos.get(&key).and_then(Value::as_str)
+                            && !out.contains(&fv.to_string())
+                        {
+                            out.push(fv.to_string());
+                        }
+                    }
+                } else {
+                    for (_, fv) in promos {
+                        if let Some(s) = fv.as_str()
+                            && !out.contains(&s.to_string())
+                        {
+                            out.push(s.to_string());
+                        }
+                    }
+                    out.reverse();
+                    out.truncate(60);
+                }
+            }
+            Ok(out)
+        }
+        _ => Ok(Vec::new()),
+    }
+}

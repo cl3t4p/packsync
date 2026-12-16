@@ -1,0 +1,687 @@
+use crate::crypto::{CTX_INDEX, CTX_MANIFEST, HybridKeyPair, sign_envelope};
+use crate::external::resolve_external_urls;
+use crate::mods::check_mods;
+use crate::packages::{mrpack_dependencies, write_index_html, write_installer_jar, write_mrpack, write_prism_zip};
+use crate::storage::{
+    AuditLogEntry, PublishLock, append_audit_log, atomic_write_json, current_user,
+    decode_envelope_payload, fsync_dir, ingest_blob, list_manifests, sha256_file,
+};
+use crate::validate::{
+    PACK_RE, PackConfig, ResolvedVariant, build_variant, resolve_variants, validate_public_base_url,
+};
+use chrono::{Duration, SecondsFormat, Utc};
+use rayon::prelude::*;
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::fs;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use zip::write::SimpleFileOptions;
+use zip::{CompressionMethod, ZipWriter};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ManifestFileEntry {
+    pub path: String,
+    pub sha256: String,
+    pub size: u64,
+    pub url: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ManifestPayload {
+    pub schema: u32,
+    pub pack: String,
+    pub variant: String,
+    pub revision: u64,
+    pub generated: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expires: Option<String>,
+    pub files: Vec<ManifestFileEntry>,
+    #[serde(skip_serializing_if = "Vec::is_empty", default)]
+    pub clean: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IndexVariantInfo {
+    pub url: String,
+    pub files: usize,
+    pub bytes: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mrpack: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prism: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IndexPackInfo {
+    pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub minecraft: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub loader: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    pub variants: BTreeMap<String, IndexVariantInfo>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IndexPayload {
+    pub schema: u32,
+    pub revision: u64,
+    pub generated: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expires: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub installer: Option<String>,
+    pub packs: Vec<IndexPackInfo>,
+}
+
+pub struct PublishOptions<'a> {
+    pub sources: Vec<PathBuf>,
+    pub data_dir: PathBuf,
+    pub public_base_url: String,
+    pub signers: Vec<&'a HybridKeyPair>,
+    pub client_jar: Option<PathBuf>,
+    pub insecure_dev: bool,
+    pub dry_run: bool,
+    pub index_expires_days: Option<u64>,
+}
+
+pub(crate) fn read_existing_manifest(path: &Path) -> Option<ManifestPayload> {
+    if !path.is_file() {
+        return None;
+    }
+    let (_, val) = decode_envelope_payload(path).ok()?;
+    serde_json::from_value(val).ok()
+}
+
+pub(crate) fn read_existing_index(path: &Path) -> Option<IndexPayload> {
+    if !path.is_file() {
+        return None;
+    }
+    let (_, val) = decode_envelope_payload(path).ok()?;
+    serde_json::from_value(val).ok()
+}
+
+pub(crate) fn diff_files(
+    old: Option<&ManifestPayload>,
+    new_files: &[ManifestFileEntry],
+) -> (Vec<String>, Vec<String>, Vec<String>) {
+    let old_map: HashMap<&str, &str> = old
+        .map(|m| {
+            m.files
+                .iter()
+                .map(|e| (e.path.as_str(), e.sha256.as_str()))
+                .collect()
+        })
+        .unwrap_or_default();
+    let new_map: HashMap<&str, &str> = new_files
+        .iter()
+        .map(|e| (e.path.as_str(), e.sha256.as_str()))
+        .collect();
+
+    let mut added: Vec<String> = new_map
+        .keys()
+        .filter(|k| !old_map.contains_key(*k))
+        .map(|s| (*s).to_string())
+        .collect();
+    let mut removed: Vec<String> = old_map
+        .keys()
+        .filter(|k| !new_map.contains_key(*k))
+        .map(|s| (*s).to_string())
+        .collect();
+    let mut updated: Vec<String> = new_map
+        .iter()
+        .filter(|(k, v)| old_map.get(*k).map(|ov| ov != *v).unwrap_or(false))
+        .map(|(k, _)| (*k).to_string())
+        .collect();
+
+    added.sort();
+    removed.sort();
+    updated.sort();
+    (added, updated, removed)
+}
+
+pub(crate) fn iso_now_plus_days(days: Option<u64>) -> (String, Option<String>) {
+    let now = Utc::now();
+    let generated_ts = now.to_rfc3339_opts(SecondsFormat::Secs, true);
+    let exp = days.map(|d| (now + Duration::days(d as i64)).to_rfc3339_opts(SecondsFormat::Secs, true));
+    (generated_ts, exp)
+}
+
+struct PackPlan {
+    pack: PackConfig,
+    variants: BTreeMap<String, ResolvedVariant>,
+    variant_files: BTreeMap<String, BTreeMap<String, (String, PathBuf)>>,
+    external: HashMap<PathBuf, String>,
+}
+
+pub fn run_publish(opts: PublishOptions<'_>) -> Result<(), String> {
+    let public_url = validate_public_base_url(&opts.public_base_url, opts.insecure_dev)?;
+    if opts.sources.is_empty() {
+        return Err("at least one pack source folder is required".into());
+    }
+    if opts.signers.is_empty() {
+        return Err("at least one signing key is required".into());
+    }
+
+    let _lock = if !opts.dry_run {
+        Some(PublishLock::acquire(&opts.data_dir)?)
+    } else {
+        None
+    };
+
+    let blobs_dir = opts.data_dir.join("blobs");
+    let tmp_dir = opts.data_dir.join("tmp");
+    let packs_dir = opts.data_dir.join("packs");
+
+    // 1. Parse, validate, and build file lists for ALL packs BEFORE writing anything
+    let mut plans = Vec::new();
+    let mut seen_names = HashSet::new();
+
+    for src in &opts.sources {
+        let pj = src.join("pack.json");
+        if !pj.is_file() {
+            return Err(format!("{} has no pack.json", src.display()));
+        }
+        let raw = fs::read_to_string(&pj)
+            .map_err(|e| format!("read {}: {e}", pj.display()))?;
+        let pack: PackConfig = serde_json::from_str(&raw)
+            .map_err(|e| format!("parse {}: {e}", pj.display()))?;
+        if !PACK_RE.is_match(&pack.name) {
+            return Err(format!("{}: bad pack name '{}'", pj.display(), pack.name));
+        }
+        if !seen_names.insert(pack.name.clone()) {
+            return Err(format!("duplicate pack name '{}'", pack.name));
+        }
+
+        println!("pack {} ({})", pack.name, src.display());
+        let variants = resolve_variants(&pack)?;
+        let mut variant_files = BTreeMap::new();
+        for (vn, rv) in &variants {
+            let (files, warnings) = build_variant(src, vn, rv)?;
+            for w in warnings {
+                eprintln!("  WARNING: {w}");
+            }
+            variant_files.insert(vn.clone(), files);
+        }
+
+        for w in check_mods(&variant_files) {
+            eprintln!("  WARNING: {w}");
+        }
+
+        let (external, ext_warnings) =
+            resolve_external_urls(&pack, &variant_files, opts.insecure_dev)?;
+        for w in ext_warnings {
+            eprintln!("  WARNING: {w}");
+        }
+
+        plans.push(PackPlan {
+            pack,
+            variants,
+            variant_files,
+            external,
+        });
+    }
+
+    // 2. Collect unique files across ALL packs & variants; ingest blobs in parallel BEFORE writing any manifest
+    let mut local_files: BTreeSet<PathBuf> = BTreeSet::new();
+    let mut external_files: BTreeSet<PathBuf> = BTreeSet::new();
+    for plan in &plans {
+        for vf in plan.variant_files.values() {
+            for (_, f) in vf.values() {
+                if plan.external.contains_key(f) {
+                    external_files.insert(f.clone());
+                } else {
+                    local_files.insert(f.clone());
+                }
+            }
+        }
+    }
+
+    let local_vec: Vec<PathBuf> = local_files.into_iter().collect();
+    let ext_vec: Vec<PathBuf> = external_files.into_iter().collect();
+
+    let local_results: Result<Vec<(PathBuf, (String, u64))>, String> = local_vec
+        .par_iter()
+        .map(|f| {
+            let pair = if opts.dry_run {
+                sha256_file(f)?
+            } else {
+                ingest_blob(f, &blobs_dir, &tmp_dir)?
+            };
+            Ok((f.clone(), pair))
+        })
+        .collect();
+    let ext_results: Result<Vec<(PathBuf, (String, u64))>, String> = ext_vec
+        .par_iter()
+        .map(|f| Ok((f.clone(), sha256_file(f)?)))
+        .collect();
+
+    let mut file_hashes: HashMap<PathBuf, (String, u64)> = HashMap::new();
+    for (p, hs) in local_results? {
+        file_hashes.insert(p, hs);
+    }
+    for (p, hs) in ext_results? {
+        file_hashes.insert(p, hs);
+    }
+
+    // 3. Build, sign, and atomically write manifests (all blobs are already safely on disk!)
+    let mut updated_packs: Vec<IndexPackInfo> = Vec::new();
+    let mut audit_packs = serde_json::Map::new();
+    let key_ids: Vec<String> = opts.signers.iter().map(|s| s.key_id.clone()).collect();
+
+    for plan in &plans {
+        let name = &plan.pack.name;
+        let pdir = packs_dir.join(name);
+        let (generated, expires) = iso_now_plus_days(plan.pack.expires_days);
+        let (deps_opt, deps_warn) = if opts.client_jar.is_some() {
+            mrpack_dependencies(&plan.pack)
+        } else {
+            (None, None)
+        };
+        if let Some(w) = deps_warn {
+            eprintln!("  WARNING: {w}");
+        }
+
+        let mut var_infos = BTreeMap::new();
+        let mut audit_variants = serde_json::Map::new();
+
+        for (vn, vf) in &plan.variant_files {
+            let mut entries = Vec::with_capacity(vf.len());
+            for (rel_path, disk_path) in vf.values() {
+                let (sha, size) = &file_hashes[disk_path];
+                let url = plan
+                    .external
+                    .get(disk_path)
+                    .cloned()
+                    .unwrap_or_else(|| format!("{public_url}/files/{sha}"));
+                entries.push(ManifestFileEntry {
+                    path: rel_path.clone(),
+                    sha256: sha.clone(),
+                    size: *size,
+                    url,
+                });
+            }
+            entries.sort_by(|a, b| a.path.cmp(&b.path));
+
+            let mf_path = pdir.join(vn).join("manifest.json");
+            let old = read_existing_manifest(&mf_path);
+            let next_rev = old.as_ref().map(|m| m.revision + 1).unwrap_or(1);
+            let (added, updated, removed) = diff_files(old.as_ref(), &entries);
+
+            let payload = ManifestPayload {
+                schema: 2,
+                pack: name.clone(),
+                variant: vn.clone(),
+                revision: next_rev,
+                generated: generated.clone(),
+                expires: expires.clone(),
+                files: entries,
+                clean: plan.variants[vn].clean.clone(),
+            };
+            let payload_bytes = serde_json::to_vec_pretty(&payload)
+                .map_err(|e| format!("serialize manifest {name}/{vn}: {e}"))?;
+            let envelope = sign_envelope(&payload_bytes, CTX_MANIFEST, &opts.signers)?;
+
+            let total_bytes: u64 = payload.files.iter().map(|e| e.size).sum();
+            println!(
+                "  {name}/{vn} (rev {next_rev}): {} files ({:.1} MB), +{} ~{} -{}{}",
+                payload.files.len(),
+                (total_bytes as f64) / 1_000_000.0,
+                added.len(),
+                updated.len(),
+                removed.len(),
+                if opts.dry_run { " [DRY RUN]" } else { "" }
+            );
+            for p in &added {
+                println!("      + {p}");
+            }
+            for p in &updated {
+                println!("      ~ {p}");
+            }
+            for p in &removed {
+                println!("      - {p}");
+            }
+
+            let murl = format!("{public_url}/packs/{name}/{vn}/manifest.json");
+            let mut vinfo = IndexVariantInfo {
+                url: murl.clone(),
+                files: payload.files.len(),
+                bytes: total_bytes,
+                mrpack: None,
+                prism: None,
+            };
+
+            if !opts.dry_run {
+                atomic_write_json(&mf_path, &envelope)?;
+                if let (Some(jar), Some(deps)) = (&opts.client_jar, &deps_opt) {
+                    write_mrpack(
+                        &pdir.join(vn).join("pack.mrpack"),
+                        name,
+                        vn,
+                        deps,
+                        jar,
+                        &murl,
+                        &format!("{vn}-r{next_rev}"),
+                    )?;
+                    vinfo.mrpack = Some(format!("{public_url}/packs/{name}/{vn}/pack.mrpack"));
+                    write_prism_zip(
+                        &pdir.join(vn).join("prism.zip"),
+                        name,
+                        vn,
+                        deps,
+                        jar,
+                        &murl,
+                    )?;
+                    vinfo.prism = Some(format!("{public_url}/packs/{name}/{vn}/prism.zip"));
+                }
+            }
+
+            var_infos.insert(vn.clone(), vinfo);
+            audit_variants.insert(
+                vn.clone(),
+                json!({
+                    "revision": next_rev,
+                    "files": payload.files.len(),
+                    "added": added,
+                    "updated": updated,
+                    "removed": removed,
+                }),
+            );
+        }
+
+        // Delete removed variants so their URLs start returning 404
+        let mut removed_variants = Vec::new();
+        if pdir.is_dir() {
+            for entry in fs::read_dir(&pdir).map_err(|e| format!("read {}: {e}", pdir.display()))? {
+                let entry = entry.map_err(|e| format!("read dir entry: {e}"))?;
+                let vpath = entry.path();
+                if vpath.is_dir() {
+                    let vn = entry.file_name().to_string_lossy().into_owned();
+                    if !plan.variant_files.contains_key(&vn) {
+                        println!(
+                            "  {name}/{vn}: variant removed{}",
+                            if opts.dry_run { " [DRY RUN]" } else { "" }
+                        );
+                        removed_variants.push(vn);
+                        if !opts.dry_run {
+                            fs::remove_dir_all(&vpath)
+                                .map_err(|e| format!("remove variant {}: {e}", vpath.display()))?;
+                        }
+                    }
+                }
+            }
+            if !opts.dry_run && !removed_variants.is_empty() {
+                fsync_dir(&pdir)?;
+            }
+        }
+
+        updated_packs.push(IndexPackInfo {
+            name: name.clone(),
+            minecraft: plan.pack.minecraft.clone(),
+            loader: plan.pack.loader.clone(),
+            description: plan.pack.description.clone(),
+            variants: var_infos,
+        });
+        audit_packs.insert(
+            name.clone(),
+            json!({
+                "variants": audit_variants,
+                "removed_variants": removed_variants,
+            }),
+        );
+    }
+
+    if opts.dry_run {
+        println!("Dry run complete; no files were written.");
+        return Ok(());
+    }
+
+    // 4. Rebuild signed packs/index.json (preserving other already-published packs) + static index.html
+    let index_path = packs_dir.join("index.json");
+    let old_index = read_existing_index(&index_path);
+    let mut merged_packs = updated_packs;
+    if let Some(ref old_idx) = old_index {
+        for p in &old_idx.packs {
+            if !seen_names.contains(&p.name) && packs_dir.join(&p.name).is_dir() {
+                merged_packs.push(p.clone());
+            }
+        }
+    }
+    merged_packs.sort_by(|a, b| a.name.cmp(&b.name));
+
+    let installer_url = if let Some(ref jar) = opts.client_jar {
+        write_installer_jar(&opts.data_dir.join("packsync-installer.jar"), jar, &public_url)?;
+        Some(format!("{public_url}/packsync-installer.jar"))
+    } else {
+        old_index.as_ref().and_then(|i| i.installer.clone())
+    };
+
+    let (idx_gen, idx_exp) = iso_now_plus_days(opts.index_expires_days);
+    let idx_rev = old_index.as_ref().map(|i| i.revision + 1).unwrap_or(1);
+    let index_payload = IndexPayload {
+        schema: 2,
+        revision: idx_rev,
+        generated: idx_gen,
+        expires: idx_exp,
+        installer: installer_url,
+        packs: merged_packs,
+    };
+    let idx_bytes = serde_json::to_vec_pretty(&index_payload)
+        .map_err(|e| format!("serialize index.json: {e}"))?;
+    let idx_env = sign_envelope(&idx_bytes, CTX_INDEX, &opts.signers)?;
+    atomic_write_json(&index_path, &idx_env)?;
+
+    let idx_val = serde_json::to_value(&index_payload).unwrap();
+    write_index_html(&opts.data_dir.join("index.html"), &idx_val, &key_ids)?;
+
+    append_audit_log(
+        &opts.data_dir,
+        &AuditLogEntry {
+            timestamp: Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true),
+            user: current_user(),
+            action: "publish".to_string(),
+            key_ids: key_ids.clone(),
+            details: json!({
+                "index_revision": idx_rev,
+                "packs": audit_packs,
+            }),
+        },
+    )?;
+
+    println!("index (rev {idx_rev}): {public_url}/packs/index.json");
+    Ok(())
+}
+
+/// Re-signs all existing manifests and index.json (bumps revision and refreshes expiry if requested).
+/// Useful for key rotation (with --extra-key) or extending opt-in expiry timestamps.
+pub fn run_resign(
+    data_dir: &Path,
+    signers: &[&HybridKeyPair],
+    expires_days: Option<u64>,
+) -> Result<(), String> {
+    if signers.is_empty() {
+        return Err("at least one signing key is required".into());
+    }
+    let _lock = PublishLock::acquire(data_dir)?;
+    let key_ids: Vec<String> = signers.iter().map(|s| s.key_id.clone()).collect();
+    let (generated, new_expires) = iso_now_plus_days(expires_days);
+
+    let manifests = list_manifests(data_dir)?;
+    for (pack, variant, mf_path) in &manifests {
+        let mut payload = read_existing_manifest(mf_path)
+            .ok_or_else(|| format!("cannot read manifest {}", mf_path.display()))?;
+        payload.revision += 1;
+        payload.generated = generated.clone();
+        if expires_days.is_some() {
+            payload.expires = new_expires.clone();
+        }
+        let bytes = serde_json::to_vec_pretty(&payload)
+            .map_err(|e| format!("serialize {pack}/{variant}: {e}"))?;
+        let env = sign_envelope(&bytes, CTX_MANIFEST, signers)?;
+        atomic_write_json(mf_path, &env)?;
+        println!("  re-signed {pack}/{variant} -> rev {}", payload.revision);
+    }
+
+    let index_path = data_dir.join("packs").join("index.json");
+    if let Some(mut idx) = read_existing_index(&index_path) {
+        idx.revision += 1;
+        idx.generated = generated;
+        if expires_days.is_some() {
+            idx.expires = new_expires;
+        }
+        let bytes = serde_json::to_vec_pretty(&idx).map_err(|e| format!("serialize index: {e}"))?;
+        let env = sign_envelope(&bytes, CTX_INDEX, signers)?;
+        atomic_write_json(&index_path, &env)?;
+        let idx_val = serde_json::to_value(&idx).unwrap();
+        write_index_html(&data_dir.join("index.html"), &idx_val, &key_ids)?;
+        println!("  re-signed packs/index.json -> rev {}", idx.revision);
+    }
+
+    append_audit_log(
+        data_dir,
+        &AuditLogEntry {
+            timestamp: Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true),
+            user: current_user(),
+            action: "resign".to_string(),
+            key_ids,
+            details: json!({
+                "manifests": manifests.len(),
+                "expires_days": expires_days,
+            }),
+        },
+    )?;
+    Ok(())
+}
+
+/// Removes an entire pack from `data/packs/<pack>` and re-signs `packs/index.json`.
+pub fn run_unpublish(
+    data_dir: &Path,
+    pack_name: &str,
+    signers: &[&HybridKeyPair],
+) -> Result<(), String> {
+    if !PACK_RE.is_match(pack_name) {
+        return Err(format!("invalid pack name '{pack_name}'"));
+    }
+    let _lock = PublishLock::acquire(data_dir)?;
+    let packs_dir = data_dir.join("packs");
+    let target = packs_dir.join(pack_name);
+    if !target.is_dir() {
+        return Err(format!("pack '{pack_name}' is not published"));
+    }
+    fs::remove_dir_all(&target)
+        .map_err(|e| format!("remove {}: {e}", target.display()))?;
+    fsync_dir(&packs_dir)?;
+
+    let index_path = packs_dir.join("index.json");
+    let key_ids: Vec<String> = signers.iter().map(|s| s.key_id.clone()).collect();
+    if let Some(mut idx) = read_existing_index(&index_path) {
+        idx.packs.retain(|p| p.name != pack_name);
+        idx.revision += 1;
+        idx.generated = Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true);
+        let bytes = serde_json::to_vec_pretty(&idx).map_err(|e| format!("serialize index: {e}"))?;
+        let env = sign_envelope(&bytes, CTX_INDEX, signers)?;
+        atomic_write_json(&index_path, &env)?;
+        let idx_val = serde_json::to_value(&idx).unwrap();
+        write_index_html(&data_dir.join("index.html"), &idx_val, &key_ids)?;
+    }
+
+    append_audit_log(
+        data_dir,
+        &AuditLogEntry {
+            timestamp: Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true),
+            user: current_user(),
+            action: "unpublish".to_string(),
+            key_ids,
+            details: json!({ "pack": pack_name }),
+        },
+    )?;
+    println!("Unpublished pack '{pack_name}'");
+    Ok(())
+}
+
+/// Creates a sample pack source with fake Fabric jars for quick testing.
+pub fn run_example(dest: &Path) -> Result<(), String> {
+    let src = dest.join("survival-1.21.1");
+    if src.exists() {
+        return Err(format!("{} already exists", src.display()));
+    }
+    let mods = src.join("mods");
+    fs::create_dir_all(&mods).map_err(|e| format!("create {}: {e}", mods.display()))?;
+
+    let make_mod = |filename: &str, id: &str, env: &str, deps: &[&str]| -> Result<(), String> {
+        let mut dep_map = serde_json::Map::new();
+        dep_map.insert("fabricloader".into(), json!("*"));
+        for d in deps {
+            dep_map.insert((*d).into(), json!("*"));
+        }
+        let meta = json!({
+            "schemaVersion": 1,
+            "id": id,
+            "version": "1.0.0",
+            "environment": env,
+            "depends": dep_map,
+        });
+        let f = fs::File::create(mods.join(filename))
+            .map_err(|e| format!("create {filename}: {e}"))?;
+        let mut zw = ZipWriter::new(f);
+        let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+        zw.start_file("fabric.mod.json", opts).map_err(|e| format!("start fabric.mod.json: {e}"))?;
+        zw.write_all(serde_json::to_string_pretty(&meta).unwrap().as_bytes())
+            .map_err(|e| format!("write fabric.mod.json: {e}"))?;
+        zw.start_file(format!("{id}.txt"), opts).map_err(|e| format!("start txt: {e}"))?;
+        zw.write_all(format!("fake mod {id}\n").as_bytes())
+            .map_err(|e| format!("write txt: {e}"))?;
+        zw.finish().map_err(|e| format!("finish jar: {e}"))?;
+        Ok(())
+    };
+
+    make_mod("fabric-api-0.110.0.jar", "fabric-api", "*", &[])?;
+    make_mod("lithium-0.14.3.jar", "lithium", "*", &[])?;
+    make_mod("sodium-0.6.5.jar", "sodium", "client", &[])?;
+    make_mod("iris-1.8.1.jar", "iris", "client", &["sodium"])?;
+    make_mod("distanthorizons-2.3.0.jar", "distanthorizons", "client", &[])?;
+    make_mod("entity_model_features-2.4.jar", "entity_model_features", "client", &[])?;
+    make_mod("farmersdelight-1.2.6.jar", "farmersdelight", "*", &["fabric-api"])?;
+
+    fs::create_dir_all(src.join("config")).map_err(|e| e.to_string())?;
+    fs::write(
+        src.join("config/sodium-options.json"),
+        "{\"quality\": \"fancy\"}\n",
+    )
+    .map_err(|e| e.to_string())?;
+    fs::create_dir_all(src.join("variants/lite/config")).map_err(|e| e.to_string())?;
+    fs::write(
+        src.join("variants/lite/config/sodium-options.json"),
+        "{\"quality\": \"fast\"}\n",
+    )
+    .map_err(|e| e.to_string())?;
+
+    let pack_json = json!({
+        "name": "survival-1.21.1",
+        "minecraft": "1.21.1",
+        "loader": "fabric 0.16.10",
+        "include": ["mods", "config"],
+        "clean": ["mods"],
+        "variants": {
+            "full": {},
+            "lite": {
+                "exclude": ["mods/iris-*.jar", "mods/distanthorizons-*.jar"],
+                "overlay": "variants/lite"
+            },
+            "potato": {
+                "extends": "lite",
+                "exclude": ["mods/entity_model_features-*.jar"]
+            }
+        }
+    });
+    fs::write(
+        src.join("pack.json"),
+        serde_json::to_string_pretty(&pack_json).unwrap() + "\n",
+    )
+    .map_err(|e| e.to_string())?;
+    println!("Created example pack in {}", src.display());
+    Ok(())
+}

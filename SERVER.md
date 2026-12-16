@@ -1,33 +1,64 @@
 # packsync server
 
-What a server must provide for the packsync client. [`testserver/`](testserver/README.md) implements all of it.
-`src/packsync/Sync.java` is the reference for what the client accepts.
+Production Linux publisher and static hosting setup for **packsync 2.0** (content-addressed blobs + hybrid post-quantum **Ed25519 + ML-DSA-87** signed manifests and pack index).
 
-## 1. HTTP
+Source lives in [`server/`](server/) (`packsync-srv`, Rust) with production web-server and container configs in [`server/deploy/`](server/deploy/).
+
+---
+
+## 1. HTTP contract
 
 | URL | Content | `Cache-Control` |
 |---|---|---|
-| `/packs/<pack>/<variant>/manifest.json` | Manifest (section 2) | `no-cache` |
-| `/packs/index.json` | List of packs, used by the installer (section 5) | `no-cache` |
-| `/files/<sha256>` | The file with that hash | `public, max-age=31536000, immutable` |
+| `/packs/<pack>/<variant>/manifest.json` | Signed manifest envelope (§2) | `no-cache` |
+| `/packs/index.json` | Signed pack catalog used by the installer (§5) | `no-cache` |
+| `/files/<sha256>` | Raw file bytes (`^[0-9a-f]{64}$` only) | `public, max-age=31536000, immutable` |
+| `/` | Static read-only HTML pack catalog | `no-cache` |
 
-- Use **HTTPS**. Plain `http://` is only for testing on your own PC or LAN.
-- Answer with status `200`. The client treats any other final status as a failure and never sends `Range`.
-- Redirects are followed, except from https to http.
-- Files must be readable without a login.
-- Return `404` unless the hash matches `^[0-9a-f]{64}$`, and check it before touching the filesystem.
+- **Production MUST be HTTPS-only.** `packsync-srv publish` refuses non-`https://` `PUBLIC_BASE_URL` unless the host is `localhost`/`127.0.0.1` or `--insecure-dev` is explicitly passed. The client enforces the same rule.
+- Public endpoints accept only `GET` and `HEAD` (`405` otherwise), require no authentication, never send `206`, and return `404` for any `/files/*` segment not matching `^[0-9a-f]{64}$` before touching disk.
+- Compression is disabled on `/files/<sha256>` (mod jars are already compressed) and enabled on JSON/HTML.
 
-The client downloads up to 4 files at once and tries each one 3 times.
+---
 
-## 2. Manifest
+## 2. Cryptographic signing (`packsync-signed-v1`)
+
+Every published manifest and `packs/index.json` is wrapped in a single atomic signed envelope:
 
 ```json
 {
-  "generated": "2026-12-14T10:00:00Z",
+  "format": "packsync-signed-v1",
+  "payload_b64": "<standard base64 of exact UTF-8 inner JSON>",
+  "signatures": [
+    {
+      "key_id": "<32 lowercase hex chars>",
+      "alg": "ed25519+ml-dsa-87",
+      "ed25519": "<base64, 64 bytes>",
+      "ml_dsa_87": "<base64, 4627 bytes>"
+    }
+  ]
+}
+```
+
+- **Hybrid logical AND:** Clients verify **both** Ed25519 (RFC 8032 over `uint8(len(ctx)) || ctx || raw_payload`) and **ML-DSA-87** (FIPS 204, NIST Category 5, context string `ctx`).
+- **Domain contexts:** `packsync-manifest-v1` for manifests, `packsync-index-v1` for `packs/index.json`.
+- **Key ID:** first 16 bytes of `SHA-256("packsync-key-v1\0" || ed25519_pk || mldsa87_pk)` in lowercase hex.
+- **Exact-byte signing:** signatures cover the decoded `payload_b64` bytes directly (no JSON canonicalization issues, no 2-file atomicity race).
+- **Key rotation:** `signatures` is an array; use `--extra-key` with `publish` or `resign` to dual-sign while players transition to a newly built `packsync.jar`.
+
+### Inner manifest (`schema: 2`)
+
+```json
+{
+  "schema": 2,
+  "pack": "survival-1.21.1",
+  "variant": "full",
+  "revision": 1,
+  "generated": "2026-12-16T17:00:00Z",
   "files": [
     {
       "path": "mods/sodium-fabric-0.6.5+mc1.21.1.jar",
-      "sha256": "<64 hex characters>",
+      "sha256": "<64 lowercase hex>",
       "size": 1048576,
       "url": "https://packs.example.com/files/<sha256>"
     }
@@ -36,117 +67,96 @@ The client downloads up to 4 files at once and tries each one 3 times.
 }
 ```
 
-| Key | Required | Meaning |
-|---|---|---|
-| `files` | yes | List of files. It can't be empty if `clean` is set |
-| `files[].path` | yes | Where the file goes in the game directory, including its filename |
-| `files[].sha256` | yes | SHA-256 of the file |
-| `files[].url` | no | `http(s)` link, absolute or relative to the manifest, on any host. Default: `path`, relative to the manifest |
-| `files[].size` | no | Size in bytes, informational |
-| `clean` | no | List of folders where every `.jar` not in `files` is deleted |
-| `generated` | no | Timestamp, informational |
+Client security invariants:
+- **Scope binding:** `pack` and `variant` must match `/packs/<pack>/<variant>/manifest.json`.
+- **Anti-rollback:** `revision` auto-increments on every publish per `(pack, variant)`; the client stores the highest verified revision in `.packsync/state.json` and rejects downgrades.
+- **Opt-in anti-freeze (`expires`):** set `"expires_days": 90` in `pack.json` (omitted by default) to emit an ISO-8601 `expires` timestamp; refresh anytime with `packsync-srv resign --expires-days 90`.
+- **Hard size limit:** `files[].size` is required and enforced while streaming downloads before SHA-256 verification.
 
-Unknown keys are ignored with a warning. Any other mistake makes the client reject the whole manifest.
+---
 
-**Path rules**
-
-- Relative, with `/` as separator. No `\`, no `:`, and no empty, `.` or `..` segments.
-- Not inside `.packsync`.
-- Unique, ignoring case.
-- Valid on Windows: no `<>"|?*`, no segment ending in a dot or space, no reserved names such as `CON` or `NUL`. The
-  client doesn't check this rule, so the server must.
-
-## 3. Storage
+## 3. Storage layout
 
 ```
 data/
-├── blobs/<sha256>                           every file, stored once
-├── packs/index.json
-├── packs/<pack>/<variant>/manifest.json
-└── tmp/                                     unfinished writes
+├── blobs/<sha256>                           immutable content-addressed blobs
+├── packs/index.json                         signed pack index
+├── packs/<pack>/<variant>/manifest.json     signed variant manifest
+├── index.html                               static catalog landing page
+├── publish.log                              JSONL audit log of publish/resign/unpublish
+├── .publish.lock                            POSIX flock concurrency lock
+├── .gc-state.json                           first-unreferenced timestamps for GC grace
+└── tmp/                                     in-progress blob writes (same filesystem)
 ```
 
-- Never change a blob. Write it to `tmp/`, hash it, then rename it into `blobs/`.
-- Store every blob before publishing a manifest that uses it.
-- Replace manifests atomically: write a temporary file, then rename it.
-- Delete a blob only after no manifest has used it for a while, so running downloads don't break.
+All blobs across all packs and variants are streamed, hashed, `fsync`ed, and atomically moved into `blobs/` **before** any manifest is written. Manifests and `index.json` are written to temp files, `fsync`ed, atomically renamed, and parent-dir `fsync`ed.
 
-## 4. Packs and variants
+---
 
-Each pack is a folder with a `pack.json`. A variant is a version of the pack with its own manifest, for example one
-without heavy mods for weaker PCs.
+## 4. Admin workflow (`packsync-srv`)
 
-```json
-{
-  "name": "survival-1.21.1",
-  "minecraft": "1.21.1",
-  "loader": "fabric 0.16.10",
-  "include": ["mods", "config"],
-  "clean": ["mods"],
-  "variants": {
-    "full": {},
-    "lite": { "exclude": ["mods/iris-*.jar", "shaderpacks/**"], "overlay": "variants/lite" },
-    "potato": { "extends": "lite", "exclude": ["mods/entity_model_features-*.jar"] }
-  }
-}
-```
-
-| Key | Meaning |
-|---|---|
-| `name` | Must match `^[a-z0-9][a-z0-9._-]*$` |
-| `minecraft`, `loader` | Versions the installer sets up. `minecraft` is required for the installer |
-| `include` | Folders to publish. Default: `["mods"]` |
-| `clean` | Copied to the manifest |
-| `variants` | Names must match `^[a-z0-9][a-z0-9_-]*$`. Default: a single `full` variant |
-| `modrinth` | `true` to link to Modrinth for files it hosts with the same bytes |
-| `urls` | `{ "<path>": "https://..." }`, explicit download links. They win over `modrinth` |
-
-**Variant keys**
-
-- `exclude`: patterns matched against the whole path, ignoring case. `*` stays within a folder, `**` crosses folders.
-- `overlay`: a folder whose files are added to the variant, or replace the ones with the same path.
-- `extends`: start from another variant. Excludes and overlays add up; cycles are an error.
-- `include`, `clean`: override the pack's value.
-
-Files are collected from `include`, then excludes are removed, then overlays are applied.
-
-**When publishing**
-
-- Stop before writing any manifest if a path breaks the rules in section 2, or a file behind `urls` has another hash.
-- Warn if an exclude matches nothing, a variant lacks a dependency, or it leaves out a mod that isn't client-only.
-- Delete the manifests of removed variants, so their URLs return `404`.
-
-## 5. Pack index
-
-```json
-{
-  "packs": [
-    {
-      "name": "survival-1.21.1",
-      "minecraft": "1.21.1",
-      "loader": "fabric 0.16.10",
-      "variants": {
-        "full": {
-          "url": "https://packs.example.com/packs/survival-1.21.1/full/manifest.json",
-          "files": 84,
-          "bytes": 412000000
-        }
-      }
-    }
-  ]
-}
-```
-
-`files` and `bytes` are only shown to the player.
-
-## 6. Testing
+### Build the server CLI
 
 ```sh
-java -jar packsync.jar sync https://packs.example.com/packs/<pack>/<variant>/manifest.json ./test
+cd server && cargo build --release
+# binary: server/target/release/packsync-srv
 ```
 
-- The first run ends with `0 failed`, and a second run with `0 downloaded`.
-- After you replace or remove a mod and publish again, the next run does the same in `./test`.
-- With `"clean": ["mods"]`, an extra jar in `./test/mods` is deleted.
-- After you corrupt a blob, a sync into an empty folder reports `SHA-256 mismatch` and installs nothing.
-- `/files/ABC` and unknown hashes return `404`.
+### 1) Generate offline signing keys (keep private key OFF the web server!)
+
+```sh
+packsync-srv keygen --out ~/keys/packsync-signing.key --pub-out ./packsync-keys.json --label "2026-primary"
+```
+
+- `packsync-signing.key` is created with mode `0600` and encrypted with **Argon2id + AES-256-GCM**.
+- Bake `packsync-keys.json` into `packsync.jar` using `./build.sh` (or `./build.sh <cfg-dir>`).
+
+### 2) Publish packs
+
+```sh
+packsync-srv publish ./packs-src/* \
+  --data ./data \
+  --base-url https://packs.example.com \
+  --key ~/keys/packsync-signing.key \
+  --client-jar ./packsync.jar
+```
+
+Useful flags & subcommands:
+- `publish --dry-run` — run all validations, Fabric/Quilt client-only & Jar-in-Jar dependency checks, and print per-variant diffs without writing.
+- `verify --data ./data --pub ./packsync-keys.json` — re-hash every blob on disk and cryptographically verify every manifest and `index.json`.
+- `resign --data ./data --key <key> [--extra-key <new-key>] [--expires-days N]` — bump revisions, rotate keys, or extend expiry.
+- `unpublish <pack> --data ./data --key <key>` — remove an entire pack and re-sign `index.json`.
+- `gc --data ./data --grace-secs 86400 [--dry-run]` — safely delete blobs unreferenced for at least `--grace-secs` (minimum enforced floor: `3600` seconds).
+- `serve --data ./data --listen 127.0.0.1:8080` — built-in HTTP server for local dev/testing.
+
+### 3) Serve `data/` in production
+
+Use the included static configs in `server/deploy/`:
+- **Caddy (recommended, automatic HTTPS):** `server/deploy/Caddyfile` + `server/deploy/docker-compose.yml`
+- **nginx:** `server/deploy/nginx.conf`
+- **Docker:** `server/deploy/Dockerfile`
+
+Never copy `packsync-signing.key` onto the web server—publish and sign locally (or on a signing box), then `rsync` `data/` to the static host.
+
+---
+
+## 5. Testing
+
+```sh
+cd server && cargo test
+python3 server/tests/run_acceptance.py
+```
+
+---
+
+## 6. OIDC Admin Web UI & Multi-Maintainer Remote Publishing
+
+`packsync-srv serve` includes an embedded dark-mode Admin Web UI (`/admin`) protected by **Authentik OIDC (Authorization Code + PKCE S256 + JWKS JWT verification + required group enforcement)**.
+
+- **Zero private keys on the server:** the server only loads the public `packsync-keys.json` (`--pub` / `PACKSYNC_PUB_KEYS`) and rejects any upload whose `Ed25519 + ML-DSA-87` signature, blob SHA-256, scope, or monotonic revision check fails.
+- **Multiple maintainers with separate keys:** add each friend's public key entry to `packsync-keys.json` (`keygen --append-pub`) and add them to your Authentik group (`OIDC_REQUIRED_GROUP`). Optionally set `PACKSYNC_KEY_BINDINGS="user1=key_id1,user2=key_id2"` to enforce that each user can only push releases signed with their own key.
+- **Two offline-signed publishing flows:**
+  1. **Web UI drag-and-drop:** run `packsync-srv bundle ./packs-src/my-pack --base-url https://... --server https://... --key ~/my.key -o release.psbundle` locally, then drop `release.psbundle` in `/admin` for live cryptographic + diff preview and one-click publish.
+  2. **Direct CLI push:** mint a short-lived scoped `pst_...` token in `/admin` and run `packsync-srv push ./packs-src/my-pack --server https://... --key ~/my.key --token-env PACKSYNC_PUSH_TOKEN` (skips blobs already on the server, streams missing blobs, commits signed manifests & `index.json` atomically).
+
+See [`server/deploy/AUTHENTIK.md`](server/deploy/AUTHENTIK.md) for complete Authentik + Nginx + Docker setup.

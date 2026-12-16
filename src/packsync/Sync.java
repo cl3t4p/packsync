@@ -2,51 +2,54 @@ package packsync;
 
 import java.io.IOException;
 import java.io.InputStream;
-import java.io.OutputStream;
+import java.net.InetAddress;
 import java.net.URI;
 import java.net.URISyntaxException;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
+import java.nio.ByteBuffer;
+import java.nio.channels.FileChannel;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.DirectoryStream;
+import java.nio.file.FileSystemException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
+import java.nio.file.StandardOpenOption;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.HexFormat;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.OptionalLong;
 import java.util.Set;
+import java.util.TreeMap;
 import java.util.TreeSet;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 /**
- * Downloads every file listed in a remote manifest into a game directory, verifying each with SHA-256.
- *
- * Manifest format:
- * <pre>
- * {
- *   "files": [
- *     { "path": "mods/sodium.jar", "sha256": "...", "url": "optional, absolute or relative to the manifest" }
- *   ],
- *   "clean": ["mods"]   // optional: delete *.jar files in these folders that are not in the manifest
- * }
- * </pre>
- * Downloads go to .packsync/downloads first. The game's files are only replaced or deleted once every download has
- * been verified, so a failed update leaves the previous version of the pack in place.
- * Files previously installed by packsync that disappear from the manifest are deleted.
+ * Downloads every file listed in a signed remote manifest into a game directory, verifying:
+ * <ul>
+ *   <li>Hybrid Ed25519 + ML-DSA-87 (FIPS 204) signature against pinned public keys,</li>
+ *   <li>Manifest scope ({@code pack}/{@code variant} matches requested URL),</li>
+ *   <li>Monotonic anti-rollback {@code revision} per {@code (pack, variant)},</li>
+ *   <li>Optional {@code expires} timestamp,</li>
+ *   <li>Exact byte {@code size} limit while streaming and SHA-256 hash before installation.</li>
+ * </ul>
  */
 public final class Sync {
 
@@ -69,40 +72,86 @@ public final class Sync {
     private static final class Entry {
         String path;
         String sha256;
+        long size;
         URI url;
         Path target;
+    }
+
+    private static final class HttpStream {
+        final InputStream body;
+        final OptionalLong contentLength;
+
+        HttpStream(InputStream body, OptionalLong contentLength) {
+            this.body = body;
+            this.contentLength = contentLength;
+        }
+    }
+
+    private static final class LocalState {
+        final Map<String, Map<String, Object>> files = new LinkedHashMap<>();
+        final Map<String, Long> revisions = new TreeMap<>();
     }
 
     private static final int THREADS = 4;
     private static final int ATTEMPTS = 3;
     private static final String STATE_DIR = ".packsync";
-    private static final Set<String> MANIFEST_KEYS = Set.of("files", "clean", "generated");
+    private static final Set<String> MANIFEST_KEYS = Set.of(
+            "schema", "pack", "variant", "revision", "generated", "expires", "files", "clean");
     private static final Set<String> FILE_KEYS = Set.of("path", "sha256", "size", "url");
+    private static final Pattern PACK_NAME_RE = Pattern.compile("^[a-z0-9][a-z0-9._-]*$");
+    private static final Pattern VARIANT_NAME_RE = Pattern.compile("^[a-z0-9][a-z0-9_-]*$");
+    private static final Pattern MANIFEST_URL_SCOPE_RE =
+            Pattern.compile(".*/packs/([^/]+)/([^/]+)/manifest\\.json$");
+    private static final Set<String> WIN_RESERVED = Set.of(
+            "con", "prn", "aux", "nul",
+            "com1", "com2", "com3", "com4", "com5", "com6", "com7", "com8", "com9",
+            "lpt1", "lpt2", "lpt3", "lpt4", "lpt5", "lpt6", "lpt7", "lpt8", "lpt9");
 
     private final URI manifestUri;
     private final Path root;
     private final Listener listener;
+    private final List<SignedPayload.TrustedKey> trustedKeys;
     private final HttpClient http = HttpClient.newBuilder()
             .followRedirects(HttpClient.Redirect.NORMAL)
             .connectTimeout(Duration.ofSeconds(10))
             .build();
 
-    public Sync(URI manifestUri, Path gameDir, Listener listener) {
+    public Sync(URI manifestUri, Path gameDir, Listener listener) throws SecurityViolationException {
+        this(manifestUri, gameDir, listener, SignedPayload.loadTrustedKeys());
+    }
+
+    public Sync(URI manifestUri, Path gameDir, Listener listener, List<SignedPayload.TrustedKey> trustedKeys) {
         this.manifestUri = manifestUri;
         this.root = gameDir.toAbsolutePath().normalize();
         this.listener = listener != null ? listener : new Listener() {};
+        this.trustedKeys = trustedKeys;
     }
 
     public Result run() throws IOException, InterruptedException {
         Result result = new Result();
+        checkTransportSecurity(manifestUri, true);
+
         listener.status("Fetching manifest...");
         Log.info("Fetching manifest " + manifestUri);
-        Map<String, Object> manifest;
-        try (InputStream in = open(manifestUri)) {
-            manifest = Json.parseObject(new String(in.readAllBytes(), StandardCharsets.UTF_8));
-        } catch (IllegalArgumentException e) {
-            throw new IOException("Invalid manifest: " + e.getMessage(), e);
+        String rawEnvelope;
+        HttpStream hs = open(manifestUri);
+        try (InputStream in = hs.body) {
+            rawEnvelope = new String(in.readAllBytes(), StandardCharsets.UTF_8);
         }
+
+        listener.status("Verifying manifest signature...");
+        SignedPayload.Verified verified = SignedPayload.verifyAndParseObject(
+                rawEnvelope, SignedPayload.CTX_MANIFEST, trustedKeys);
+        Map<String, Object> manifest = verified.object;
+        String pack = requireString(manifest, "pack", "manifest");
+        String variant = requireString(manifest, "variant", "manifest");
+        if (!PACK_NAME_RE.matcher(pack).matches() || !VARIANT_NAME_RE.matcher(variant).matches()) {
+            throw new SecurityViolationException("Invalid pack/variant scope in manifest: " + pack + "/" + variant);
+        }
+        verifyUrlScope(manifestUri, pack, variant);
+        String scopeKey = pack + "/" + variant;
+        Log.info("Verified manifest " + scopeKey + " rev " + verified.revision
+                + " (Ed25519+ML-DSA-87 key " + verified.keyId + ")");
 
         // validate everything before touching any file
         List<Entry> entries = parseEntries(manifest);
@@ -110,7 +159,16 @@ public final class Sync {
         if (entries.isEmpty() && !clean.isEmpty())
             throw new IOException("Invalid manifest: \"files\" is empty but \"clean\" is set, "
                     + "which would delete every jar in " + clean);
-        Map<String, Map<String, Object>> oldState = loadState();
+
+        LocalState state = loadState();
+        long prevRev = state.revisions.getOrDefault(scopeKey, 0L);
+        if (verified.revision < prevRev) {
+            throw new SecurityViolationException(
+                    "Rollback detected for " + scopeKey + ": server offered revision " + verified.revision
+                            + ", but this installation already verified revision " + prevRev);
+        }
+
+        Map<String, Map<String, Object>> oldState = state.files;
         Map<String, Map<String, Object>> newState = new ConcurrentHashMap<>();
 
         // 1. find what is missing or outdated
@@ -140,7 +198,7 @@ public final class Sync {
                     try {
                         err = download(e);
                     } catch (RuntimeException ex) {
-                        err = ex.toString(); // otherwise the pool would swallow it and the sync would look fine
+                        err = ex.toString();
                     }
                     synchronized (result) {
                         if (err != null) result.failures.add(e.path + ": " + err);
@@ -156,9 +214,19 @@ public final class Sync {
         }
 
         // 3. every download is verified: put the new files in place
+        // Index old paths by lowercase so case-only renames on Windows are handled cleanly.
+        Map<String, String> oldByLower = new HashMap<>();
+        for (String oldPath : oldState.keySet()) oldByLower.put(oldPath.toLowerCase(Locale.ROOT), oldPath);
+
         if (result.failures.isEmpty()) {
             for (Entry e : todo) {
                 try {
+                    String prevExact = oldByLower.get(e.path.toLowerCase(Locale.ROOT));
+                    if (prevExact != null && !prevExact.equals(e.path)) {
+                        try {
+                            Files.deleteIfExists(resolveSafe(prevExact));
+                        } catch (IOException | IllegalArgumentException ignored) { }
+                    }
                     install(e, newState);
                     result.downloaded++;
                 } catch (IOException ex) {
@@ -167,24 +235,23 @@ public final class Sync {
             }
         }
         if (!result.failures.isEmpty()) {
-            // keep the old files, and keep tracking them so a later sync can still update or remove them
             for (Map.Entry<String, Map<String, Object>> old : oldState.entrySet())
                 newState.putIfAbsent(old.getKey(), old.getValue());
-            saveState(newState);
+            saveState(newState, state.revisions);
             Log.warn("Update incomplete, no old files were removed: " + result);
             for (String f : result.failures) Log.warn("FAILED " + f);
             return result;
         }
 
-        // 4. remove files we installed earlier that are no longer listed
-        Set<String> listed = new HashSet<>();
-        Set<Path> listedPaths = new HashSet<>();
+        // 4. remove files we installed earlier that are no longer listed (case-insensitive for Windows)
+        Set<String> listedLower = new HashSet<>();
+        Set<String> listedPathLower = new HashSet<>();
         for (Entry e : entries) {
-            listed.add(e.path);
-            listedPaths.add(e.target);
+            listedLower.add(e.path.toLowerCase(Locale.ROOT));
+            listedPathLower.add(e.target.toAbsolutePath().normalize().toString().toLowerCase(Locale.ROOT));
         }
         for (String old : oldState.keySet()) {
-            if (listed.contains(old)) continue;
+            if (listedLower.contains(old.toLowerCase(Locale.ROOT))) continue;
             try {
                 Path p = resolveSafe(old);
                 if (Files.deleteIfExists(p)) {
@@ -197,16 +264,55 @@ public final class Sync {
         }
 
         // 5. optional strict folders: drop any jar not in the manifest
-        for (String d : clean) result.removed += cleanDir(d, listedPaths);
+        for (String d : clean) result.removed += cleanDir(d, listedPathLower);
 
-        saveState(newState);
+        state.revisions.put(scopeKey, Math.max(prevRev, verified.revision));
+        saveState(newState, state.revisions);
         clearStaging();
         listener.progress(1, 1);
         Log.info("Sync finished: " + result);
         return result;
     }
 
-    // ------------------------------------------------------------------ steps
+    // ------------------------------------------------------------------ validation & transport
+
+    static void verifyUrlScope(URI manifestUri, String pack, String variant) throws SecurityViolationException {
+        String path = manifestUri.getPath();
+        if (path == null) return;
+        Matcher m = MANIFEST_URL_SCOPE_RE.matcher(path);
+        if (m.matches()) {
+            String urlPack = m.group(1);
+            String urlVariant = m.group(2);
+            if (!pack.equals(urlPack) || !variant.equals(urlVariant)) {
+                throw new SecurityViolationException(
+                        "Manifest scope mismatch: URL requested " + urlPack + "/" + urlVariant
+                                + ", but signed manifest is for " + pack + "/" + variant);
+            }
+        }
+    }
+
+    static void checkTransportSecurity(URI uri, boolean allowFileScheme) throws SecurityViolationException {
+        String scheme = uri.getScheme() == null ? "" : uri.getScheme().toLowerCase(Locale.ROOT);
+        if (scheme.equals("https")) {
+            if (uri.getHost() == null || uri.getHost().isBlank()) {
+                throw new SecurityViolationException("URL is missing host: " + uri);
+            }
+            return;
+        }
+        if (scheme.equals("file") && allowFileScheme) {
+            return;
+        }
+        if (scheme.equals("http") && uri.getHost() != null) {
+            if (Boolean.getBoolean("packsync.insecureDev")) return;
+            try {
+                InetAddress addr = InetAddress.getByName(uri.getHost());
+                if (addr.isLoopbackAddress()) return;
+            } catch (IOException ignored) { }
+        }
+        throw new SecurityViolationException(
+                "Refusing insecure URL (https:// required in production; localhost or -Dpacksync.insecureDev=true for dev): "
+                        + uri);
+    }
 
     private List<Entry> parseEntries(Map<String, Object> manifest) throws IOException {
         Object files = manifest.get("files");
@@ -226,6 +332,10 @@ public final class Sync {
             e.sha256 = requireString(m, "sha256", where + " (" + e.path + ")").toLowerCase(Locale.ROOT);
             if (!e.sha256.matches("[0-9a-f]{64}"))
                 throw new IOException("Invalid manifest: bad sha256 for " + e.path);
+            Object szObj = m.get("size");
+            if (!(szObj instanceof Number sn) || sn.longValue() < 0L)
+                throw new IOException("Invalid manifest: missing or invalid \"size\" for " + e.path);
+            e.size = sn.longValue();
             try {
                 e.target = resolveSafe(e.path);
             } catch (IllegalArgumentException ex) {
@@ -241,19 +351,11 @@ public final class Sync {
             } catch (URISyntaxException ex) {
                 throw new IOException("Invalid manifest: bad url for " + e.path + ": " + ex.getMessage());
             }
-            if (!isDownloadable(e.url))
-                throw new IOException("Invalid manifest: bad url for " + e.path + ": " + e.url);
+            checkTransportSecurity(e.url, "file".equalsIgnoreCase(manifestUri.getScheme()));
             out.add(e);
         }
         if (!unknown.isEmpty()) Log.warn("Ignoring unknown manifest keys (misspelled?): " + String.join(", ", unknown));
         return out;
-    }
-
-    /** http(s) with a host; file: only if the manifest is a local file itself. */
-    private boolean isDownloadable(URI url) {
-        String scheme = url.getScheme() == null ? "" : url.getScheme().toLowerCase(Locale.ROOT);
-        if (scheme.equals("http") || scheme.equals("https")) return url.getHost() != null;
-        return scheme.equals("file") && "file".equalsIgnoreCase(manifestUri.getScheme());
     }
 
     private static List<String> parseClean(Map<String, Object> manifest) throws IOException {
@@ -286,8 +388,8 @@ public final class Sync {
         try {
             if (!Files.isRegularFile(e.target)) return false;
             long size = Files.size(e.target);
+            if (size != e.size) return false;
             long mtime = Files.getLastModifiedTime(e.target).toMillis();
-            // fast path: unchanged since we last verified it
             if (cached != null && e.sha256.equals(cached.get("sha256"))
                     && Long.valueOf(size).equals(cached.get("size"))
                     && Long.valueOf(mtime).equals(cached.get("mtime"))) {
@@ -304,7 +406,7 @@ public final class Sync {
         return false;
     }
 
-    /** Downloads into the staging folder and verifies it there. @return null on success, otherwise an error message */
+    /** Downloads into staging with strict size enforcement + fsync + SHA-256 verification. */
     private String download(Entry e) {
         Path staged = staged(e);
         Path part = staged.resolveSibling(staged.getFileName() + ".part");
@@ -312,21 +414,41 @@ public final class Sync {
         for (int attempt = 1; attempt <= ATTEMPTS; attempt++) {
             try {
                 Files.createDirectories(staged.getParent());
-                // already downloaded by an earlier sync that could not finish
-                if (Files.isRegularFile(staged) && sha256(staged).equals(e.sha256)) return null;
+                if (Files.isRegularFile(staged) && Files.size(staged) == e.size && sha256(staged).equals(e.sha256)) {
+                    return null;
+                }
                 MessageDigest md = MessageDigest.getInstance("SHA-256");
-                try (InputStream in = open(e.url); OutputStream out = Files.newOutputStream(part)) {
+                HttpStream hs = open(e.url);
+                if (hs.contentLength.isPresent() && hs.contentLength.getAsLong() != e.size) {
+                    hs.body.close();
+                    throw new IOException("Content-Length mismatch (expected " + e.size
+                            + ", server sent " + hs.contentLength.getAsLong() + ")");
+                }
+                long written = 0L;
+                try (InputStream in = hs.body;
+                     FileChannel ch = FileChannel.open(part,
+                             StandardOpenOption.CREATE, StandardOpenOption.WRITE, StandardOpenOption.TRUNCATE_EXISTING)) {
                     byte[] buf = new byte[64 * 1024];
                     int n;
                     while ((n = in.read(buf)) > 0) {
+                        written += n;
+                        if (written > e.size) {
+                            throw new IOException("Download exceeded declared manifest size (" + e.size + " bytes)");
+                        }
                         md.update(buf, 0, n);
-                        out.write(buf, 0, n);
+                        ByteBuffer bb = ByteBuffer.wrap(buf, 0, n);
+                        while (bb.hasRemaining()) ch.write(bb);
                     }
+                    ch.force(true);
+                }
+                if (written != e.size) {
+                    throw new IOException("Size mismatch (expected " + e.size + " bytes, got " + written + ")");
                 }
                 String got = HexFormat.of().formatHex(md.digest());
-                if (!got.equals(e.sha256))
+                if (!got.equals(e.sha256)) {
                     throw new IOException("SHA-256 mismatch (expected " + e.sha256 + ", got " + got + ")");
-                move(part, staged);
+                }
+                moveWithRetry(part, staged);
                 Log.info("Downloaded " + e.path);
                 return null;
             } catch (IOException ex) {
@@ -347,24 +469,42 @@ public final class Sync {
     /** Replaces the game's file with the verified download. */
     private void install(Entry e, Map<String, Map<String, Object>> newState) throws IOException {
         Files.createDirectories(e.target.getParent());
-        move(staged(e), e.target);
+        moveWithRetry(staged(e), e.target);
         newState.put(e.path, stateEntry(e.sha256, Files.size(e.target),
                 Files.getLastModifiedTime(e.target).toMillis()));
     }
 
-    private static void move(Path from, Path to) throws IOException {
-        try {
-            Files.move(from, to, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
-        } catch (AtomicMoveNotSupportedException ex) {
-            Files.move(from, to, StandardCopyOption.REPLACE_EXISTING);
+    /**
+     * Atomic file replace with bounded retry backoff to survive transient Windows Defender / indexer locks.
+     */
+    static void moveWithRetry(Path from, Path to) throws IOException {
+        IOException last = null;
+        for (int attempt = 1; attempt <= 6; attempt++) {
+            try {
+                try {
+                    Files.move(from, to, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+                } catch (AtomicMoveNotSupportedException ex) {
+                    Files.move(from, to, StandardCopyOption.REPLACE_EXISTING);
+                }
+                return;
+            } catch (FileSystemException ex) {
+                last = ex;
+                if (attempt == 6) throw ex;
+                try {
+                    Thread.sleep(50L * attempt);
+                } catch (InterruptedException ie) {
+                    Thread.currentThread().interrupt();
+                    throw new IOException("interrupted while moving " + to, ie);
+                }
+            }
         }
+        if (last != null) throw last;
     }
 
     private Path stagingDir() {
         return root.resolve(STATE_DIR).resolve("downloads");
     }
 
-    /** Named by hash and path, because two entries may have the same content. */
     private Path staged(Entry e) {
         return stagingDir().resolve(e.sha256 + "-" + Integer.toHexString(e.path.hashCode()));
     }
@@ -381,7 +521,7 @@ public final class Sync {
         try { Files.deleteIfExists(dir); } catch (IOException ignored) { }
     }
 
-    private int cleanDir(String dir, Set<Path> keep) {
+    private int cleanDir(String dir, Set<String> keepPathsLower) {
         int removed = 0;
         Path d;
         try {
@@ -395,7 +535,8 @@ public final class Sync {
             for (Path p : ds) {
                 String name = p.getFileName().toString().toLowerCase(Locale.ROOT);
                 if (!Files.isRegularFile(p) || !name.endsWith(".jar")) continue;
-                if (keep.contains(p.toAbsolutePath().normalize())) continue;
+                String normLower = p.toAbsolutePath().normalize().toString().toLowerCase(Locale.ROOT);
+                if (keepPathsLower.contains(normLower)) continue;
                 Files.delete(p);
                 removed++;
                 Log.info("Removed unlisted " + root.relativize(p));
@@ -408,25 +549,39 @@ public final class Sync {
 
     // ---------------------------------------------------------------- helpers
 
-    /** Resolves a manifest path inside the game dir, refusing anything that could escape it. */
+    /** Resolves a manifest path inside the game dir, enforcing POSIX + Windows safety rules. */
     private Path resolveSafe(String rel) {
         if (rel == null || rel.isEmpty() || rel.startsWith("/") || rel.contains("\\") || rel.contains(":"))
             throw new IllegalArgumentException("unsafe path '" + rel + "'");
-        for (String seg : rel.split("/")) {
+        String[] segs = rel.split("/", -1);
+        if (segs[0].equalsIgnoreCase(STATE_DIR))
+            throw new IllegalArgumentException("reserved path '" + rel + "'");
+        for (String seg : segs) {
             if (seg.isEmpty() || seg.equals(".") || seg.equals(".."))
                 throw new IllegalArgumentException("unsafe path '" + rel + "'");
+            if (seg.endsWith(".") || seg.endsWith(" "))
+                throw new IllegalArgumentException("Windows-invalid trailing dot/space in '" + rel + "'");
+            for (int i = 0; i < seg.length(); i++) {
+                char c = seg.charAt(i);
+                if (c < 0x20 || "<>\"|?*".indexOf(c) >= 0)
+                    throw new IllegalArgumentException("Windows-invalid character in '" + rel + "'");
+            }
+            String stem = seg.split("\\.", 2)[0].toLowerCase(Locale.ROOT);
+            if (WIN_RESERVED.contains(stem))
+                throw new IllegalArgumentException("Windows reserved name in '" + rel + "'");
         }
-        if (rel.split("/")[0].equalsIgnoreCase(STATE_DIR))
-            throw new IllegalArgumentException("reserved path '" + rel + "'");
         Path p = root.resolve(rel).normalize();
         if (!p.startsWith(root) || p.equals(root))
             throw new IllegalArgumentException("unsafe path '" + rel + "'");
         return p;
     }
 
-    private InputStream open(URI uri) throws IOException {
+    private HttpStream open(URI uri) throws IOException {
         String scheme = uri.getScheme() == null ? "" : uri.getScheme().toLowerCase(Locale.ROOT);
-        if (scheme.equals("file")) return Files.newInputStream(Path.of(uri));
+        if (scheme.equals("file")) {
+            Path p = Path.of(uri);
+            return new HttpStream(Files.newInputStream(p), OptionalLong.of(Files.size(p)));
+        }
         if (!scheme.equals("http") && !scheme.equals("https"))
             throw new IOException("Unsupported URL scheme: " + uri);
         HttpRequest req = HttpRequest.newBuilder(uri)
@@ -440,7 +595,7 @@ public final class Sync {
                 resp.body().close();
                 throw new IOException("HTTP " + resp.statusCode() + " for " + uri);
             }
-            return resp.body();
+            return new HttpStream(resp.body(), resp.headers().firstValueAsLong("Content-Length"));
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
             throw new IOException("interrupted", e);
@@ -477,15 +632,24 @@ public final class Sync {
     }
 
     @SuppressWarnings("unchecked")
-    private Map<String, Map<String, Object>> loadState() {
-        Map<String, Map<String, Object>> out = new LinkedHashMap<>();
+    private LocalState loadState() {
+        LocalState out = new LocalState();
         Path f = stateFile();
         if (!Files.isRegularFile(f)) return out;
         try {
-            Object files = Json.parseObject(Files.readString(f, StandardCharsets.UTF_8)).get("files");
+            Map<String, Object> parsed = Json.parseObject(Files.readString(f, StandardCharsets.UTF_8));
+            Object files = parsed.get("files");
             if (files instanceof Map) {
                 for (Map.Entry<String, Object> e : ((Map<String, Object>) files).entrySet()) {
-                    if (e.getValue() instanceof Map) out.put(e.getKey(), (Map<String, Object>) e.getValue());
+                    if (e.getValue() instanceof Map) out.files.put(e.getKey(), (Map<String, Object>) e.getValue());
+                }
+            }
+            Object revs = parsed.get("revisions");
+            if (revs instanceof Map) {
+                for (Map.Entry<String, Object> e : ((Map<String, Object>) revs).entrySet()) {
+                    if (e.getValue() instanceof Number n && n.longValue() > 0) {
+                        out.revisions.put(e.getKey(), n.longValue());
+                    }
                 }
             }
         } catch (IOException | IllegalArgumentException e) {
@@ -494,14 +658,21 @@ public final class Sync {
         return out;
     }
 
-    private void saveState(Map<String, Map<String, Object>> state) throws IOException {
-        Map<String, Object> root = new LinkedHashMap<>();
-        root.put("manifest", manifestUri.toString());
-        root.put("files", new java.util.TreeMap<>(state));
+    private void saveState(Map<String, Map<String, Object>> files, Map<String, Long> revisions) throws IOException {
+        Map<String, Object> rootObj = new LinkedHashMap<>();
+        rootObj.put("manifest", manifestUri.toString());
+        rootObj.put("revisions", new TreeMap<>(revisions));
+        rootObj.put("files", new TreeMap<>(files));
         Path f = stateFile();
         Files.createDirectories(f.getParent());
         Path tmp = f.resolveSibling("state.json.tmp");
-        Files.writeString(tmp, Json.write(root), StandardCharsets.UTF_8);
-        Files.move(tmp, f, StandardCopyOption.REPLACE_EXISTING);
+        byte[] bytes = Json.write(rootObj).getBytes(StandardCharsets.UTF_8);
+        try (FileChannel ch = FileChannel.open(tmp,
+                StandardOpenOption.CREATE, StandardOpenOption.WRITE, StandardOpenOption.TRUNCATE_EXISTING)) {
+            ByteBuffer bb = ByteBuffer.wrap(bytes);
+            while (bb.hasRemaining()) ch.write(bb);
+            ch.force(true);
+        }
+        moveWithRetry(tmp, f);
     }
 }

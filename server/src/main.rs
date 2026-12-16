@@ -1,0 +1,1278 @@
+mod builder;
+mod crypto;
+mod external;
+mod http;
+mod mods;
+mod oidc;
+mod packages;
+mod publish;
+mod remote;
+mod search;
+mod storage;
+mod validate;
+
+use builder::{
+    SignProposalOptions, delete_draft, fetch_loader_versions, fetch_minecraft_versions, export_unsigned_from_draft, export_unsigned_unpublish,
+    get_draft, import_live_pack_to_draft, ingest_custom_draft_file, init_drafts_table, list_drafts,
+    modrinth_project, modrinth_required_deps, modrinth_resolve_version, modrinth_search, modrinth_versions, run_sign_proposal, save_draft,
+};
+use clap::{Parser, Subcommand};
+use crypto::{HybridKeyPair, KEYSET_FORMAT, PublicKeyBundle, load_public_keys, parse_public_keys_json, save_public_keys};
+use http::{ServeConfig, run_serve};
+use oidc::{AuthManager, OidcConfig};
+use publish::{PublishOptions, run_example, run_publish, run_resign, run_unpublish};
+use remote::{
+    BundleOptions, PushOptions, apply_psbundle, preview_psbundle, run_bundle, run_bundle_unpublish,
+    run_push, run_push_unpublish,
+};
+use rusqlite::{Connection, params};
+use search::search_packs_fts;
+use serde_json::Value;
+use std::fs;
+use std::path::{Path, PathBuf};
+use storage::{atomic_write_json, current_user, run_gc, run_verify};
+use zeroize::Zeroizing;
+
+#[derive(Parser)]
+#[command(
+    name = "packsync-srv",
+    version,
+    about = "Content-addressed, post-quantum signed (Ed25519 + ML-DSA-87) modpack publisher, OIDC admin UI & server"
+)]
+struct Cli {
+    #[command(subcommand)]
+    command: Commands,
+}
+
+#[derive(Subcommand)]
+enum ModrinthCmd {
+    /// Search Modrinth for mods compatible with a Minecraft version and loader
+    Search {
+        query: String,
+        #[arg(long)]
+        mc: Option<String>,
+        #[arg(long)]
+        loader: Option<String>,
+        #[arg(long, default_value_t = 15)]
+        limit: usize,
+    },
+    /// Show full details for a Modrinth project ID or slug
+    Info {
+        project_id: String,
+    },
+    /// List compatible versions for a Modrinth project ID or slug
+    Versions {
+        project_id: String,
+        #[arg(long)]
+        mc: Option<String>,
+        #[arg(long)]
+        loader: Option<String>,
+    },
+    /// Resolve a Modrinth version (verifies SHA-512 & computes SHA-256) and add it to a draft or pack folder
+    Add {
+        version_id: String,
+        /// Add to a saved SQLite draft in data/.packsync.db
+        #[arg(long)]
+        draft: Option<String>,
+        #[arg(long, env = "PACKSYNC_DATA_DIR", default_value = "data")]
+        data: PathBuf,
+        #[arg(long)]
+        title: Option<String>,
+        /// Also resolve and add any missing required Modrinth dependencies to the draft
+        #[arg(long)]
+        with_deps: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum DraftCmd {
+    /// List all saved pack drafts in data/.packsync.db
+    List {
+        #[arg(long, env = "PACKSYNC_DATA_DIR", default_value = "data")]
+        data: PathBuf,
+    },
+    /// Show a saved draft as JSON
+    Show {
+        name: String,
+        #[arg(long, env = "PACKSYNC_DATA_DIR", default_value = "data")]
+        data: PathBuf,
+    },
+    /// Import a currently published live pack into a draft for editing
+    Import {
+        pack: String,
+        #[arg(long, env = "PACKSYNC_DATA_DIR", default_value = "data")]
+        data: PathBuf,
+    },
+    /// Upload/ingest a local file into data/blobs/ and attach it to a draft
+    AddFile {
+        draft: String,
+        file: PathBuf,
+        /// Relative path inside the game directory (e.g. mods/custom.jar or config/foo.json)
+        #[arg(long)]
+        path: String,
+        /// Optional variant name to attach as an overlay instead of a base pack file
+        #[arg(long)]
+        variant: Option<String>,
+        #[arg(long, env = "PACKSYNC_DATA_DIR", default_value = "data")]
+        data: PathBuf,
+    },
+    /// Delete a saved draft (does not affect published packs)
+    Delete {
+        name: String,
+        #[arg(long, env = "PACKSYNC_DATA_DIR", default_value = "data")]
+        data: PathBuf,
+    },
+    /// Export an unsigned .psunsigned release proposal from a draft (for offline `sign`)
+    ExportUnsigned {
+        name: String,
+        #[arg(long, env = "PACKSYNC_DATA_DIR", default_value = "data")]
+        data: PathBuf,
+        #[arg(long, env = "PUBLIC_BASE_URL")]
+        base_url: String,
+        #[arg(short, long)]
+        out: Option<PathBuf>,
+    },
+    /// Export an unsigned .psunsigned unpublish proposal for a live pack (for offline `sign`)
+    UnpublishUnsigned {
+        pack: String,
+        #[arg(long, env = "PACKSYNC_DATA_DIR", default_value = "data")]
+        data: PathBuf,
+        #[arg(long, env = "PUBLIC_BASE_URL")]
+        base_url: String,
+        #[arg(short, long)]
+        out: Option<PathBuf>,
+    },
+}
+
+#[derive(Subcommand)]
+enum KeysCmd {
+    /// List trusted public keys in packsync-keys.json
+    List {
+        #[arg(long = "pub", env = "PACKSYNC_PUB_KEYS", default_value = "packsync-keys.json")]
+        pub_keys: PathBuf,
+    },
+    /// Add a maintainer's public key JSON (from `keygen --pub-out`) into packsync-keys.json
+    Add {
+        /// Path to friend's public key JSON file
+        file: PathBuf,
+        #[arg(long = "pub", env = "PACKSYNC_PUB_KEYS", default_value = "packsync-keys.json")]
+        pub_keys: PathBuf,
+        #[arg(long)]
+        label: Option<String>,
+    },
+    /// Remove a trusted public key by key_id from packsync-keys.json
+    Remove {
+        key_id: String,
+        #[arg(long = "pub", env = "PACKSYNC_PUB_KEYS", default_value = "packsync-keys.json")]
+        pub_keys: PathBuf,
+    },
+}
+
+#[derive(Subcommand)]
+enum VersionsCmd {
+    /// List official Minecraft versions from Mojang
+    Minecraft {
+        #[arg(long)]
+        snapshots: bool,
+    },
+    /// List versions for a mod loader (fabric, neoforge, forge, quilt, vanilla)
+    Loader {
+        /// One of: fabric, neoforge, forge, quilt, vanilla
+        loader: String,
+        #[arg(long)]
+        mc: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
+enum TokensCmd {
+    /// List active persisted CLI push tokens in data/.packsync.db
+    List {
+        #[arg(long, env = "PACKSYNC_DATA_DIR", default_value = "data")]
+        data: PathBuf,
+        #[arg(long)]
+        user: Option<String>,
+    },
+    /// Revoke a CLI push token by its ID
+    Revoke {
+        id: String,
+        #[arg(long, env = "PACKSYNC_DATA_DIR", default_value = "data")]
+        data: PathBuf,
+    },
+}
+
+#[derive(Subcommand)]
+enum Commands {
+    /// Generate a new hybrid Ed25519 + ML-DSA-87 signing keypair
+    Keygen {
+        #[arg(long, default_value = "packsync-signing.key")]
+        out: PathBuf,
+        #[arg(long, default_value = "packsync-keys.json")]
+        pub_out: PathBuf,
+        #[arg(long)]
+        label: Option<String>,
+        #[arg(long)]
+        append_pub: bool,
+        #[arg(long)]
+        passphrase_env: Option<String>,
+        #[arg(long)]
+        passphrase_file: Option<PathBuf>,
+    },
+
+    /// Publish pack source folders directly into a local data/ directory (offline-signed)
+    Publish {
+        #[arg(required = true)]
+        sources: Vec<PathBuf>,
+        #[arg(long, env = "PACKSYNC_DATA_DIR", default_value = "data")]
+        data: PathBuf,
+        #[arg(long, env = "PUBLIC_BASE_URL")]
+        base_url: String,
+        #[arg(long, env = "PACKSYNC_SIGNING_KEY")]
+        key: PathBuf,
+        #[arg(long = "extra-key")]
+        extra_keys: Vec<PathBuf>,
+        #[arg(long)]
+        client_jar: Option<PathBuf>,
+        #[arg(long)]
+        insecure_dev: bool,
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long)]
+        index_expires_days: Option<u64>,
+        #[arg(long)]
+        passphrase_env: Option<String>,
+        #[arg(long)]
+        passphrase_file: Option<PathBuf>,
+    },
+
+    /// Build an offline-signed .psbundle release archive for upload in the /admin Web UI
+    Bundle {
+        #[arg(required = true)]
+        sources: Vec<PathBuf>,
+        #[arg(short, long, default_value = "release.psbundle")]
+        out: PathBuf,
+        #[arg(long, env = "PUBLIC_BASE_URL")]
+        base_url: String,
+        #[arg(long)]
+        server: Option<String>,
+        #[arg(long)]
+        token: Option<String>,
+        #[arg(long)]
+        token_env: Option<String>,
+        #[arg(long, env = "PACKSYNC_SIGNING_KEY")]
+        key: PathBuf,
+        #[arg(long = "extra-key")]
+        extra_keys: Vec<PathBuf>,
+        #[arg(long)]
+        client_jar: Option<PathBuf>,
+        #[arg(long)]
+        insecure_dev: bool,
+        #[arg(long)]
+        index_expires_days: Option<u64>,
+        #[arg(long)]
+        passphrase_env: Option<String>,
+        #[arg(long)]
+        passphrase_file: Option<PathBuf>,
+    },
+
+    /// Build an offline-signed .psbundle that removes a pack from a remote server
+    BundleUnpublish {
+        pack: String,
+        #[arg(long)]
+        server: String,
+        #[arg(short, long, default_value = "unpublish.psbundle")]
+        out: PathBuf,
+        #[arg(long, env = "PACKSYNC_SIGNING_KEY")]
+        key: PathBuf,
+        #[arg(long)]
+        insecure_dev: bool,
+        #[arg(long)]
+        passphrase_env: Option<String>,
+        #[arg(long)]
+        passphrase_file: Option<PathBuf>,
+    },
+
+    /// Verify and apply (or --dry-run preview) a signed .psbundle locally without private keys
+    Apply {
+        bundle: PathBuf,
+        #[arg(long, env = "PACKSYNC_DATA_DIR", default_value = "data")]
+        data: PathBuf,
+        #[arg(long = "pub", env = "PACKSYNC_PUB_KEYS")]
+        pub_keys: PathBuf,
+        #[arg(long)]
+        dry_run: bool,
+    },
+
+    /// Sign offline and push missing blobs + signed manifests directly to a remote packsync server
+    Push {
+        #[arg(required = true)]
+        sources: Vec<PathBuf>,
+        #[arg(long)]
+        server: String,
+        #[arg(long, env = "PUBLIC_BASE_URL")]
+        base_url: Option<String>,
+        #[arg(long)]
+        token: Option<String>,
+        #[arg(long)]
+        token_env: Option<String>,
+        #[arg(long, env = "PACKSYNC_SIGNING_KEY")]
+        key: PathBuf,
+        #[arg(long = "extra-key")]
+        extra_keys: Vec<PathBuf>,
+        #[arg(long)]
+        insecure_dev: bool,
+        #[arg(long)]
+        index_expires_days: Option<u64>,
+        #[arg(long)]
+        passphrase_env: Option<String>,
+        #[arg(long)]
+        passphrase_file: Option<PathBuf>,
+    },
+
+    /// Sign an unpublish index update offline and push it directly to a remote server
+    PushUnpublish {
+        pack: String,
+        #[arg(long)]
+        server: String,
+        #[arg(long)]
+        token: Option<String>,
+        #[arg(long)]
+        token_env: Option<String>,
+        #[arg(long, env = "PACKSYNC_SIGNING_KEY")]
+        key: PathBuf,
+        #[arg(long)]
+        insecure_dev: bool,
+        #[arg(long)]
+        passphrase_env: Option<String>,
+        #[arg(long)]
+        passphrase_file: Option<PathBuf>,
+    },
+
+    /// Review and offline-sign an unsigned .psunsigned proposal exported from Pack Builder or `draft`
+    Sign {
+        input: PathBuf,
+        #[arg(short, long)]
+        out: Option<PathBuf>,
+        #[arg(long)]
+        push: bool,
+        #[arg(long)]
+        server: Option<String>,
+        #[arg(long)]
+        token: Option<String>,
+        #[arg(long)]
+        token_env: Option<String>,
+        #[arg(long, env = "PACKSYNC_SIGNING_KEY")]
+        key: PathBuf,
+        #[arg(long = "extra-key")]
+        extra_keys: Vec<PathBuf>,
+        #[arg(short = 'y', long)]
+        yes: bool,
+        #[arg(long)]
+        insecure_dev: bool,
+        #[arg(long)]
+        passphrase_env: Option<String>,
+        #[arg(long)]
+        passphrase_file: Option<PathBuf>,
+    },
+
+    /// FTS5 search over published packs (by name, MC version, loader, variant, signer, or mod filename)
+    Search {
+        query: String,
+        #[arg(long, env = "PACKSYNC_DATA_DIR", default_value = "data")]
+        data: PathBuf,
+        #[arg(long = "pub", env = "PACKSYNC_PUB_KEYS")]
+        pub_keys: Option<PathBuf>,
+        /// Query a remote server's /api/admin/packs/search endpoint instead of local data/
+        #[arg(long)]
+        server: Option<String>,
+        #[arg(long)]
+        token: Option<String>,
+        #[arg(long)]
+        token_env: Option<String>,
+    },
+
+    /// Search Modrinth, list mod versions, and add mods to drafts from the CLI
+    Modrinth {
+        #[command(subcommand)]
+        sub: ModrinthCmd,
+    },
+
+    /// List official Minecraft and mod loader versions (fabric, neoforge, forge, quilt)
+    Versions {
+        #[command(subcommand)]
+        sub: VersionsCmd,
+    },
+
+    /// Manage Pack Builder drafts & export .psunsigned proposals from the CLI
+    Draft {
+        #[command(subcommand)]
+        sub: DraftCmd,
+    },
+
+    /// Inspect or revoke persisted CLI push tokens in data/.packsync.db
+    Tokens {
+        #[command(subcommand)]
+        sub: TokensCmd,
+    },
+
+    /// Inspect the audit log (data/publish.log)
+    Audit {
+        #[arg(long, env = "PACKSYNC_DATA_DIR", default_value = "data")]
+        data: PathBuf,
+        #[arg(long, default_value_t = 30)]
+        limit: usize,
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Manage trusted maintainer public keys (list, add, remove)
+    Keys {
+        #[command(subcommand)]
+        sub: KeysCmd,
+    },
+
+    /// Re-sign all locally published manifests and packs/index.json (for key rotation or expiry refresh)
+    Resign {
+        #[arg(long, env = "PACKSYNC_DATA_DIR", default_value = "data")]
+        data: PathBuf,
+        #[arg(long, env = "PACKSYNC_SIGNING_KEY")]
+        key: PathBuf,
+        #[arg(long = "extra-key")]
+        extra_keys: Vec<PathBuf>,
+        #[arg(long)]
+        expires_days: Option<u64>,
+        #[arg(long)]
+        passphrase_env: Option<String>,
+        #[arg(long)]
+        passphrase_file: Option<PathBuf>,
+    },
+
+    /// Remove a pack locally and re-sign packs/index.json
+    Unpublish {
+        pack: String,
+        #[arg(long, env = "PACKSYNC_DATA_DIR", default_value = "data")]
+        data: PathBuf,
+        #[arg(long, env = "PACKSYNC_SIGNING_KEY")]
+        key: PathBuf,
+        #[arg(long)]
+        passphrase_env: Option<String>,
+        #[arg(long)]
+        passphrase_file: Option<PathBuf>,
+    },
+
+    /// Verify all blobs on disk, manifest references, and Ed25519 + ML-DSA-87 signatures
+    Verify {
+        #[arg(long, env = "PACKSYNC_DATA_DIR", default_value = "data")]
+        data: PathBuf,
+        #[arg(long = "pub")]
+        pub_keys: Option<PathBuf>,
+    },
+
+    /// Garbage-collect blobs unreferenced for at least --grace-secs (minimum 3600s)
+    Gc {
+        #[arg(long, env = "PACKSYNC_DATA_DIR", default_value = "data")]
+        data: PathBuf,
+        #[arg(long, default_value_t = 86400)]
+        grace_secs: u64,
+        #[arg(long)]
+        dry_run: bool,
+    },
+
+    /// Serve public endpoints + optional Authentik OIDC Admin UI & zero-key upload API
+    Serve {
+        #[arg(long, env = "PACKSYNC_DATA_DIR", default_value = "data")]
+        data: PathBuf,
+        #[arg(long, env = "PACKSYNC_LISTEN", default_value = "127.0.0.1:8080")]
+        listen: String,
+        #[arg(long, env = "PUBLIC_BASE_URL")]
+        public_url: Option<String>,
+        #[arg(long = "pub", env = "PACKSYNC_PUB_KEYS")]
+        pub_keys: Option<PathBuf>,
+        #[arg(long, env = "OIDC_ISSUER_URL")]
+        oidc_issuer: Option<String>,
+        #[arg(long, env = "OIDC_CLIENT_ID")]
+        oidc_client_id: Option<String>,
+        #[arg(long, env = "OIDC_CLIENT_SECRET")]
+        oidc_client_secret: Option<String>,
+        #[arg(long, env = "OIDC_REQUIRED_GROUP", default_value = "packsync-maintainers")]
+        oidc_required_group: String,
+        #[arg(long, env = "OIDC_GROUPS_CLAIM", default_value = "groups")]
+        oidc_groups_claim: String,
+        #[arg(long, env = "SESSION_SECRET")]
+        session_secret: Option<String>,
+        #[arg(long, env = "PACKSYNC_KEY_BINDINGS")]
+        key_bindings: Option<String>,
+        #[arg(long, env = "PACKSYNC_INSECURE_DEV")]
+        insecure_dev: bool,
+    },
+
+    /// Create an example pack source directory with fake Fabric mods
+    Example {
+        #[arg(default_value = "packs-src")]
+        dest: PathBuf,
+    },
+}
+
+fn open_local_db(data_dir: &Path) -> Result<Connection, String> {
+    fs::create_dir_all(data_dir).map_err(|e| format!("create {}: {e}", data_dir.display()))?;
+    let db_path = data_dir.join(".packsync.db");
+    let conn = Connection::open(&db_path)
+        .map_err(|e| format!("open {}: {e}", db_path.display()))?;
+    conn.execute_batch("PRAGMA busy_timeout = 5000;")
+        .map_err(|e| format!("sqlite pragma: {e}"))?;
+    init_drafts_table(&conn)?;
+    search::init_fts_tables(&conn)?;
+    Ok(conn)
+}
+
+fn read_passphrase(
+    prompt: &str,
+    confirm: bool,
+    env_var: Option<&str>,
+    file: Option<&Path>,
+) -> Result<Zeroizing<Vec<u8>>, String> {
+    if let Some(var) = env_var {
+        let v = std::env::var(var)
+            .map_err(|_| format!("passphrase environment variable '{var}' is not set"))?;
+        return Ok(Zeroizing::new(v.into_bytes()));
+    }
+    if let Some(p) = file {
+        let s = fs::read_to_string(p)
+            .map_err(|e| format!("read passphrase file {}: {e}", p.display()))?;
+        let line = s.lines().next().unwrap_or("").to_string();
+        return Ok(Zeroizing::new(line.into_bytes()));
+    }
+    let p1 = Zeroizing::new(
+        rpassword::prompt_password(prompt)
+            .map_err(|e| format!("read passphrase: {e}"))?
+            .into_bytes(),
+    );
+    if p1.is_empty() {
+        return Err("passphrase must not be empty".into());
+    }
+    if confirm {
+        let p2 = Zeroizing::new(
+            rpassword::prompt_password("Confirm passphrase: ")
+                .map_err(|e| format!("read passphrase confirmation: {e}"))?
+                .into_bytes(),
+        );
+        if *p1 != *p2 {
+            return Err("passphrases do not match".into());
+        }
+    }
+    Ok(p1)
+}
+
+fn resolve_token(token: Option<String>, token_env: Option<String>) -> Result<Option<String>, String> {
+    if let Some(t) = token {
+        return Ok(Some(t));
+    }
+    if let Some(var) = token_env {
+        let v = std::env::var(&var)
+            .map_err(|_| format!("token environment variable '{var}' is not set"))?;
+        return Ok(Some(v));
+    }
+    Ok(None)
+}
+
+fn load_keys(
+    primary: &Path,
+    extras: &[PathBuf],
+    env_var: Option<&str>,
+    file: Option<&Path>,
+) -> Result<Vec<HybridKeyPair>, String> {
+    let mut keys = Vec::with_capacity(1 + extras.len());
+    let prompt = format!("Passphrase for {}: ", primary.display());
+    let pass = read_passphrase(&prompt, false, env_var, file)?;
+    keys.push(HybridKeyPair::load_encrypted(primary, &pass)?);
+    for ex in extras {
+        let ex_prompt = format!("Passphrase for extra key {}: ", ex.display());
+        let kp = if env_var.is_some() || file.is_some() {
+            HybridKeyPair::load_encrypted(ex, &pass)?
+        } else {
+            let ep = read_passphrase(&ex_prompt, false, None, None)?;
+            HybridKeyPair::load_encrypted(ex, &ep)?
+        };
+        keys.push(kp);
+    }
+    Ok(keys)
+}
+
+fn run() -> Result<(), String> {
+    let cli = Cli::parse();
+    match cli.command {
+        Commands::Keygen {
+            out,
+            pub_out,
+            label,
+            append_pub,
+            passphrase_env,
+            passphrase_file,
+        } => {
+            let pass = read_passphrase(
+                "Enter passphrase for new signing key: ",
+                true,
+                passphrase_env.as_deref(),
+                passphrase_file.as_deref(),
+            )?;
+            let kp = HybridKeyPair::generate(label)?;
+            kp.save_encrypted(&out, &pass)?;
+
+            let mut bundle = if append_pub && pub_out.is_file() {
+                let raw = fs::read_to_string(&pub_out)
+                    .map_err(|e| format!("read {}: {e}", pub_out.display()))?;
+                serde_json::from_str::<PublicKeyBundle>(&raw)
+                    .map_err(|e| format!("parse {}: {e}", pub_out.display()))?
+            } else {
+                PublicKeyBundle {
+                    format: KEYSET_FORMAT.to_string(),
+                    keys: Vec::new(),
+                }
+            };
+            bundle.keys.push(kp.public_entry());
+            atomic_write_json(&pub_out, &bundle)?;
+
+            println!("Generated hybrid Ed25519 + ML-DSA-87 keypair");
+            println!("  Key ID:      {}", kp.key_id);
+            println!("  Private key: {} (mode 0600 — keep OFFLINE, never upload to web server)", out.display());
+            println!("  Public keys: {} (bake into packsync.jar & mount on server)", pub_out.display());
+            Ok(())
+        }
+        Commands::Publish {
+            sources,
+            data,
+            base_url,
+            key,
+            extra_keys,
+            client_jar,
+            insecure_dev,
+            dry_run,
+            index_expires_days,
+            passphrase_env,
+            passphrase_file,
+        } => {
+            let loaded = load_keys(&key, &extra_keys, passphrase_env.as_deref(), passphrase_file.as_deref())?;
+            let refs: Vec<&HybridKeyPair> = loaded.iter().collect();
+            run_publish(PublishOptions {
+                sources,
+                data_dir: data,
+                public_base_url: base_url,
+                signers: refs,
+                client_jar,
+                insecure_dev,
+                dry_run,
+                index_expires_days,
+            })
+        }
+        Commands::Bundle {
+            sources,
+            out,
+            base_url,
+            server,
+            token,
+            token_env,
+            key,
+            extra_keys,
+            client_jar,
+            insecure_dev,
+            index_expires_days,
+            passphrase_env,
+            passphrase_file,
+        } => {
+            let tok = resolve_token(token, token_env)?;
+            let loaded = load_keys(&key, &extra_keys, passphrase_env.as_deref(), passphrase_file.as_deref())?;
+            let refs: Vec<&HybridKeyPair> = loaded.iter().collect();
+            run_bundle(BundleOptions {
+                sources,
+                out,
+                public_base_url: base_url,
+                server_url: server,
+                token: tok,
+                signers: refs,
+                client_jar,
+                insecure_dev,
+                index_expires_days,
+            })
+        }
+        Commands::BundleUnpublish {
+            pack,
+            server,
+            out,
+            key,
+            insecure_dev,
+            passphrase_env,
+            passphrase_file,
+        } => {
+            let loaded = load_keys(&key, &[], passphrase_env.as_deref(), passphrase_file.as_deref())?;
+            let refs: Vec<&HybridKeyPair> = loaded.iter().collect();
+            run_bundle_unpublish(&pack, &server, &out, &refs, insecure_dev)
+        }
+        Commands::Apply {
+            bundle,
+            data,
+            pub_keys,
+            dry_run,
+        } => {
+            let keys = load_public_keys(&pub_keys)?;
+            let bytes = fs::read(&bundle).map_err(|e| format!("read {}: {e}", bundle.display()))?;
+            let prev = if dry_run {
+                preview_psbundle(&bytes, &data, &keys, None)?
+            } else {
+                let p = apply_psbundle(&bytes, &data, &keys, None, &current_user(), "cli-apply")?;
+                if let Ok(conn) = open_local_db(&data) {
+                    let _ = search::rebuild_packs_fts(&conn, &data, &keys);
+                }
+                p
+            };
+            println!(
+                "{}: index rev {} -> {}, {} variant(s), {} new blob(s)",
+                if dry_run { "PREVIEW OK" } else { "APPLIED OK" },
+                prev.index_old_revision,
+                prev.index_new_revision,
+                prev.variants.len(),
+                prev.new_blobs
+            );
+            Ok(())
+        }
+        Commands::Push {
+            sources,
+            server,
+            base_url,
+            token,
+            token_env,
+            key,
+            extra_keys,
+            insecure_dev,
+            index_expires_days,
+            passphrase_env,
+            passphrase_file,
+        } => {
+            let tok = resolve_token(token, token_env)?
+                .ok_or_else(|| "push requires --token or --token-env (mint one in /admin)".to_string())?;
+            let loaded = load_keys(&key, &extra_keys, passphrase_env.as_deref(), passphrase_file.as_deref())?;
+            let refs: Vec<&HybridKeyPair> = loaded.iter().collect();
+            run_push(PushOptions {
+                sources,
+                server_url: server,
+                public_base_url: base_url,
+                token: tok,
+                signers: refs,
+                insecure_dev,
+                index_expires_days,
+            })
+        }
+        Commands::PushUnpublish {
+            pack,
+            server,
+            token,
+            token_env,
+            key,
+            insecure_dev,
+            passphrase_env,
+            passphrase_file,
+        } => {
+            let tok = resolve_token(token, token_env)?
+                .ok_or_else(|| "push-unpublish requires --token or --token-env".to_string())?;
+            let loaded = load_keys(&key, &[], passphrase_env.as_deref(), passphrase_file.as_deref())?;
+            let refs: Vec<&HybridKeyPair> = loaded.iter().collect();
+            run_push_unpublish(&pack, &server, &tok, &refs, insecure_dev)
+        }
+        Commands::Sign {
+            input,
+            out,
+            push,
+            server,
+            token,
+            token_env,
+            key,
+            extra_keys,
+            yes,
+            insecure_dev,
+            passphrase_env,
+            passphrase_file,
+        } => {
+            let tok = resolve_token(token, token_env)?;
+            let loaded = load_keys(&key, &extra_keys, passphrase_env.as_deref(), passphrase_file.as_deref())?;
+            let refs: Vec<&HybridKeyPair> = loaded.iter().collect();
+            run_sign_proposal(SignProposalOptions {
+                input,
+                out_bundle: out,
+                push,
+                server_override: server,
+                token: tok,
+                signers: refs,
+                yes,
+                insecure_dev,
+            })
+        }
+        Commands::Search {
+            query,
+            data,
+            pub_keys,
+            server,
+            token,
+            token_env,
+        } => {
+            if let Some(srv) = server {
+                let tok = resolve_token(token, token_env)?
+                    .ok_or_else(|| "remote search requires --token or --token-env".to_string())?;
+                let mut u = url::Url::parse(&format!("{}/api/admin/packs/search", srv.trim_end_matches('/')))
+                    .map_err(|e| format!("bad server URL: {e}"))?;
+                u.query_pairs_mut().append_pair("q", &query);
+                let mut resp = ureq::get(u.as_str())
+                    .header("Authorization", &format!("Bearer {tok}"))
+                    .call()
+                    .map_err(|e| format!("search request failed: {e}"))?;
+                let v: Value = resp.body_mut().read_json().map_err(|e| format!("parse search: {e}"))?;
+                let hits = v.get("hits").and_then(Value::as_array).cloned().unwrap_or_default();
+                if hits.is_empty() {
+                    println!("No packs matched '{query}'.");
+                } else {
+                    for h in hits {
+                        let name = h.get("name").and_then(Value::as_str).unwrap_or("?");
+                        let files: Vec<&str> = h
+                            .get("matched_files")
+                            .and_then(Value::as_array)
+                            .map(|a| a.iter().filter_map(Value::as_str).collect())
+                            .unwrap_or_default();
+                        if files.is_empty() {
+                            println!("  {name}");
+                        } else {
+                            println!("  {name}  [files: {}]", files.join(", "));
+                        }
+                    }
+                }
+                return Ok(());
+            }
+            let keys = match pub_keys {
+                Some(p) => load_public_keys(&p)?,
+                None => Vec::new(),
+            };
+            let conn = open_local_db(&data)?;
+            let hits = search_packs_fts(&conn, &data, &keys, &query)?;
+            if hits.is_empty() {
+                println!("No packs matched '{query}'.");
+            } else {
+                for h in hits {
+                    if h.matched_files.is_empty() {
+                        println!("  {}", h.name);
+                    } else {
+                        println!("  {}  [files: {}]", h.name, h.matched_files.join(", "));
+                    }
+                }
+            }
+            Ok(())
+        }
+        Commands::Modrinth { sub } => match sub {
+            ModrinthCmd::Search { query, mc, loader, limit } => {
+                let res = modrinth_search(&query, mc.as_deref(), loader.as_deref(), limit)?;
+                let hits = res.get("hits").and_then(Value::as_array).cloned().unwrap_or_default();
+                for h in hits {
+                    println!(
+                        "{:<10}  {:<28}  client:{:<8} server:{:<8}  {}",
+                        h.get("project_id").and_then(Value::as_str).unwrap_or(""),
+                        h.get("slug").and_then(Value::as_str).unwrap_or(""),
+                        h.get("client_side").and_then(Value::as_str).unwrap_or("?"),
+                        h.get("server_side").and_then(Value::as_str).unwrap_or("?"),
+                        h.get("title").and_then(Value::as_str).unwrap_or(""),
+                    );
+                }
+                Ok(())
+            }
+            ModrinthCmd::Info { project_id } => {
+                let p = modrinth_project(&project_id)?;
+                println!("{} ({})", p.get("title").and_then(Value::as_str).unwrap_or(""), p.get("slug").and_then(Value::as_str).unwrap_or(""));
+                println!("  ID:        {}", p.get("id").and_then(Value::as_str).unwrap_or(""));
+                println!("  Client:    {} | Server: {}", p.get("client_side").and_then(Value::as_str).unwrap_or("?"), p.get("server_side").and_then(Value::as_str).unwrap_or("?"));
+                println!("  Downloads: {}", p.get("downloads").and_then(Value::as_u64).unwrap_or(0));
+                println!("  Summary:   {}", p.get("description").and_then(Value::as_str).unwrap_or(""));
+                Ok(())
+            }
+            ModrinthCmd::Versions { project_id, mc, loader } => {
+                let res = modrinth_versions(&project_id, mc.as_deref(), loader.as_deref())?;
+                let arr = res.as_array().cloned().unwrap_or_default();
+                for v in arr.iter().take(20) {
+                    println!(
+                        "{:<10}  {:<22}  ({:<7})  {}",
+                        v.get("id").and_then(Value::as_str).unwrap_or(""),
+                        v.get("version_number").and_then(Value::as_str).unwrap_or(""),
+                        v.get("version_type").and_then(Value::as_str).unwrap_or(""),
+                        v.get("name").and_then(Value::as_str).unwrap_or(""),
+                    );
+                }
+                Ok(())
+            }
+            ModrinthCmd::Add { version_id, draft, data, title, with_deps } => {
+                let df = modrinth_resolve_version(&version_id, title, None, None)?;
+                if let Some(dname) = draft {
+                    let conn = open_local_db(&data)?;
+                    let mut d = get_draft(&conn, &dname)?
+                        .ok_or_else(|| format!("draft '{dname}' not found (use `draft import` first)"))?;
+                    if let Some(pos) = d.files.iter().position(|f| f.path.eq_ignore_ascii_case(&df.path)) {
+                        d.files[pos] = df.clone();
+                    } else {
+                        d.files.push(df.clone());
+                    }
+                    println!("Added {} (sha256:{}) to draft '{dname}'", df.path, &df.sha256[..12]);
+                    if with_deps {
+                        let existing_pids: Vec<String> = d.files.iter().filter_map(|f| f.modrinth_project_id.clone()).collect();
+                        let existing_paths: Vec<String> = d.files.iter().map(|f| f.path.clone()).collect();
+                        let deps = modrinth_required_deps(
+                            &version_id,
+                            d.minecraft.as_deref(),
+                            d.loader.as_deref(),
+                            &existing_pids,
+                            &existing_paths,
+                        )?;
+                        for dep in deps {
+                            if dep.already_present { continue; }
+                            if let Some(ref dvid) = dep.version_id {
+                                let ddf = modrinth_resolve_version(
+                                    dvid,
+                                    Some(dep.title.clone()),
+                                    dep.client_side.clone(),
+                                    dep.server_side.clone(),
+                                )?;
+                                if let Some(pos) = d.files.iter().position(|f| f.path.eq_ignore_ascii_case(&ddf.path)) {
+                                    d.files[pos] = ddf.clone();
+                                } else {
+                                    d.files.push(ddf.clone());
+                                }
+                                println!("  + added required dependency {} ({})", dep.title, ddf.path);
+                            }
+                        }
+                    }
+                    save_draft(&conn, &d, &current_user())?;
+                } else {
+                    println!("{}", serde_json::to_string_pretty(&df).unwrap());
+                }
+                Ok(())
+            }
+        },
+        Commands::Versions { sub } => match sub {
+            VersionsCmd::Minecraft { snapshots } => {
+                for v in fetch_minecraft_versions(snapshots) {
+                    println!("{v}");
+                }
+                Ok(())
+            }
+            VersionsCmd::Loader { loader, mc } => {
+                for v in fetch_loader_versions(&loader, mc.as_deref())? {
+                    println!("{v}");
+                }
+                Ok(())
+            }
+        },
+        Commands::Draft { sub } => match sub {
+            DraftCmd::List { data } => {
+                let conn = open_local_db(&data)?;
+                let drafts = list_drafts(&conn)?;
+                if drafts.is_empty() {
+                    println!("No saved drafts.");
+                } else {
+                    for d in drafts {
+                        println!(
+                            "{:<24}  mc:{:<8}  loader:{:<16}  {} files, {} variant(s)  (by {})",
+                            d.name,
+                            d.minecraft.as_deref().unwrap_or("-"),
+                            d.loader.as_deref().unwrap_or("-"),
+                            d.files,
+                            d.variants,
+                            d.updated_by
+                        );
+                    }
+                }
+                Ok(())
+            }
+            DraftCmd::Show { name, data } => {
+                let conn = open_local_db(&data)?;
+                let d = get_draft(&conn, &name)?.ok_or_else(|| format!("draft '{name}' not found"))?;
+                println!("{}", serde_json::to_string_pretty(&d).unwrap());
+                Ok(())
+            }
+            DraftCmd::Import { pack, data } => {
+                let conn = open_local_db(&data)?;
+                let d = import_live_pack_to_draft(&data, &pack)?;
+                save_draft(&conn, &d, &current_user())?;
+                println!("Imported live pack '{pack}' into draft ({} base files, {} variant(s))", d.files.len(), d.variants.len());
+                Ok(())
+            }
+            DraftCmd::AddFile { draft, file, path, variant, data } => {
+                let bytes = fs::read(&file).map_err(|e| format!("read {}: {e}", file.display()))?;
+                let df = ingest_custom_draft_file(&data, &path, &bytes)?;
+                let conn = open_local_db(&data)?;
+                let mut d = get_draft(&conn, &draft)?.ok_or_else(|| format!("draft '{draft}' not found"))?;
+                if let Some(vn) = variant {
+                    let v = d.variants.entry(vn.clone()).or_default();
+                    if let Some(pos) = v.overlays.iter().position(|f| f.path.eq_ignore_ascii_case(&df.path)) {
+                        v.overlays[pos] = df.clone();
+                    } else {
+                        v.overlays.push(df.clone());
+                    }
+                    println!("Attached overlay {} to draft '{draft}/{vn}' (sha256:{})", df.path, &df.sha256[..12]);
+                } else {
+                    if let Some(pos) = d.files.iter().position(|f| f.path.eq_ignore_ascii_case(&df.path)) {
+                        d.files[pos] = df.clone();
+                    } else {
+                        d.files.push(df.clone());
+                    }
+                    println!("Attached {} to draft '{draft}' (sha256:{})", df.path, &df.sha256[..12]);
+                }
+                save_draft(&conn, &d, &current_user())?;
+                Ok(())
+            }
+            DraftCmd::Delete { name, data } => {
+                let conn = open_local_db(&data)?;
+                if delete_draft(&conn, &name)? {
+                    println!("Deleted draft '{name}'");
+                    Ok(())
+                } else {
+                    Err(format!("draft '{name}' not found"))
+                }
+            }
+            DraftCmd::ExportUnsigned { name, data, base_url, out } => {
+                let conn = open_local_db(&data)?;
+                let d = get_draft(&conn, &name)?.ok_or_else(|| format!("draft '{name}' not found"))?;
+                let exp = export_unsigned_from_draft(&d, &data, &base_url, &current_user())?;
+                for w in &exp.warnings {
+                    eprintln!("  WARNING: {w}");
+                }
+                let dest = out.unwrap_or_else(|| PathBuf::from(&exp.filename));
+                atomic_write_json(&dest, &exp.proposal)?;
+                println!("Wrote unsigned release proposal {} — sign with `packsync-srv sign {}`", dest.display(), dest.display());
+                Ok(())
+            }
+            DraftCmd::UnpublishUnsigned { pack, data, base_url, out } => {
+                let exp = export_unsigned_unpublish(&pack, &data, &base_url, &current_user())?;
+                let dest = out.unwrap_or_else(|| PathBuf::from(&exp.filename));
+                atomic_write_json(&dest, &exp.proposal)?;
+                println!("Wrote unsigned unpublish proposal {} — sign with `packsync-srv sign {}`", dest.display(), dest.display());
+                Ok(())
+            }
+        },
+        Commands::Tokens { sub } => match sub {
+            TokensCmd::List { data, user } => {
+                let conn = open_local_db(&data)?;
+                let now = chrono::Utc::now().timestamp();
+                let mut stmt = conn
+                    .prepare("SELECT id, user, label, expires_at FROM cli_tokens WHERE expires_at > ?1 ORDER BY created_at DESC")
+                    .map_err(|e| format!("query cli_tokens: {e}"))?;
+                let rows = stmt
+                    .query_map(params![now], |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, String>(2)?,
+                            r.get::<_, i64>(3)?,
+                        ))
+                    })
+                    .map_err(|e| e.to_string())?;
+                let mut found = 0;
+                for row in rows.flatten() {
+                    if user.as_deref().map(|u| u == row.1).unwrap_or(true) {
+                        println!("{}  user:{:<14}  label:{:<18}  expires_unix:{}", row.0, row.1, row.2, row.3);
+                        found += 1;
+                    }
+                }
+                if found == 0 {
+                    println!("No active CLI tokens.");
+                }
+                Ok(())
+            }
+            TokensCmd::Revoke { id, data } => {
+                let conn = open_local_db(&data)?;
+                let n = conn
+                    .execute("DELETE FROM cli_tokens WHERE id = ?1", params![id])
+                    .map_err(|e| format!("revoke token: {e}"))?;
+                if n > 0 {
+                    println!("Revoked CLI token {id}");
+                    Ok(())
+                } else {
+                    Err(format!("token '{id}' not found"))
+                }
+            }
+        },
+        Commands::Audit { data, limit, json } => {
+            let path = data.join("publish.log");
+            if !path.is_file() {
+                println!("No audit log at {}", path.display());
+                return Ok(());
+            }
+            let raw = fs::read_to_string(&path).map_err(|e| format!("read {}: {e}", path.display()))?;
+            let mut entries: Vec<Value> = raw
+                .lines()
+                .filter(|l| !l.trim().is_empty())
+                .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+                .collect();
+            entries.reverse();
+            entries.truncate(limit);
+            if json {
+                println!("{}", serde_json::to_string_pretty(&entries).unwrap());
+            } else {
+                for e in entries {
+                    let ts = e.get("timestamp").and_then(Value::as_str).unwrap_or("");
+                    let u = e.get("user").and_then(Value::as_str).unwrap_or("");
+                    let act = e.get("action").and_then(Value::as_str).unwrap_or("");
+                    let kids: Vec<&str> = e
+                        .get("key_ids")
+                        .and_then(Value::as_array)
+                        .map(|a| a.iter().filter_map(Value::as_str).map(|s| &s[..s.len().min(12)]).collect())
+                        .unwrap_or_default();
+                    let idx_rev = e
+                        .get("details")
+                        .and_then(|d| d.get("index_revision"))
+                        .and_then(Value::as_u64)
+                        .map(|r| format!("index rev {r}"))
+                        .unwrap_or_default();
+                    println!("{ts}  {u:<12}  {act:<16}  keys:[{}]  {idx_rev}", kids.join(","));
+                }
+            }
+            Ok(())
+        }
+        Commands::Keys { sub } => match sub {
+            KeysCmd::List { pub_keys } => {
+                let keys = if pub_keys.is_file() { load_public_keys(&pub_keys)? } else { Vec::new() };
+                if keys.is_empty() {
+                    println!("No trusted keys.");
+                } else {
+                    for k in keys {
+                        println!(
+                            "{}  ed25519+ml-dsa-87  {}",
+                            k.key_id,
+                            k.label.as_deref().unwrap_or("(unlabeled)")
+                        );
+                    }
+                }
+                Ok(())
+            }
+            KeysCmd::Add { file, pub_keys, label } => {
+                let raw = fs::read_to_string(&file).map_err(|e| format!("read {}: {e}", file.display()))?;
+                let mut incoming = parse_public_keys_json(&raw)?;
+                if let Some(ref lbl) = label && incoming.len() == 1 {
+                    incoming[0].label = Some(lbl.clone());
+                }
+                let mut existing = if pub_keys.is_file() { load_public_keys(&pub_keys)? } else { Vec::new() };
+                for k in incoming {
+                    if existing.iter().any(|e| e.key_id == k.key_id) {
+                        return Err(format!("key '{}' is already present", k.key_id));
+                    }
+                    println!("Added key {} ({})", k.key_id, k.label.as_deref().unwrap_or("unlabeled"));
+                    existing.push(k);
+                }
+                save_public_keys(&pub_keys, &existing)?;
+                Ok(())
+            }
+            KeysCmd::Remove { key_id, pub_keys } => {
+                let mut existing = load_public_keys(&pub_keys)?;
+                let before = existing.len();
+                existing.retain(|k| k.key_id != key_id);
+                if existing.len() == before {
+                    return Err(format!("key '{key_id}' not found"));
+                }
+                if existing.is_empty() {
+                    return Err("cannot remove the last remaining key".into());
+                }
+                save_public_keys(&pub_keys, &existing)?;
+                println!("Removed key {key_id}");
+                Ok(())
+            }
+        },
+        Commands::Resign {
+            data,
+            key,
+            extra_keys,
+            expires_days,
+            passphrase_env,
+            passphrase_file,
+        } => {
+            let loaded = load_keys(&key, &extra_keys, passphrase_env.as_deref(), passphrase_file.as_deref())?;
+            let refs: Vec<&HybridKeyPair> = loaded.iter().collect();
+            run_resign(&data, &refs, expires_days)
+        }
+        Commands::Unpublish {
+            pack,
+            data,
+            key,
+            passphrase_env,
+            passphrase_file,
+        } => {
+            let loaded = load_keys(&key, &[], passphrase_env.as_deref(), passphrase_file.as_deref())?;
+            let refs: Vec<&HybridKeyPair> = loaded.iter().collect();
+            run_unpublish(&data, &pack, &refs)
+        }
+        Commands::Verify { data, pub_keys } => {
+            let keys = match pub_keys {
+                Some(p) => Some(load_public_keys(&p)?),
+                None => None,
+            };
+            run_verify(&data, keys.as_deref())
+        }
+        Commands::Gc { data, grace_secs, dry_run } => run_gc(&data, grace_secs, dry_run),
+        Commands::Serve {
+            data,
+            listen,
+            public_url,
+            pub_keys,
+            oidc_issuer,
+            oidc_client_id,
+            oidc_client_secret,
+            oidc_required_group,
+            oidc_groups_claim,
+            session_secret,
+            key_bindings,
+            insecure_dev,
+        } => {
+            let effective_pub_path = pub_keys.or_else(|| {
+                if oidc_issuer.is_some() {
+                    Some(data.join("packsync-keys.json"))
+                } else {
+                    None
+                }
+            });
+            let trusted_keys = match effective_pub_path {
+                Some(ref p) if p.is_file() => load_public_keys(p)?,
+                _ => Vec::new(),
+            };
+            let auth = if let Some(issuer) = oidc_issuer {
+                let client_id = oidc_client_id
+                    .ok_or_else(|| "OIDC_CLIENT_ID / --oidc-client-id is required when OIDC is enabled".to_string())?;
+                let pub_url = public_url
+                    .ok_or_else(|| "PUBLIC_BASE_URL / --public-url is required when OIDC is enabled (for /auth/callback)".to_string())?;
+                let pub_url = validate::validate_public_base_url(&pub_url, insecure_dev)?;
+                let bindings = AuthManager::parse_key_bindings(key_bindings.as_deref())?;
+                let session_key = AuthManager::derive_session_key(session_secret.as_deref());
+                Some(AuthManager::new(
+                    OidcConfig {
+                        issuer_url: issuer,
+                        client_id,
+                        client_secret: oidc_client_secret,
+                        required_group: oidc_required_group,
+                        groups_claim: oidc_groups_claim,
+                        public_base_url: pub_url,
+                        session_key,
+                        insecure_dev,
+                        key_bindings: bindings,
+                    },
+                    &data.join(".packsync.db"),
+                )?)
+            } else {
+                None
+            };
+            run_serve(ServeConfig {
+                data_dir: data,
+                listen,
+                auth,
+                trusted_keys,
+                pub_keys_path: effective_pub_path,
+            })
+        }
+        Commands::Example { dest } => run_example(&dest),
+    }
+}
+
+fn main() {
+    if let Err(e) = run() {
+        eprintln!("ERROR: {e}");
+        std::process::exit(1);
+    }
+}

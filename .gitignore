@@ -11,3 +11,7 @@ installer.properties
 *.mrpack
 testserver/data/
 testserver/packs-src/
+target/
+server/target/
+packsync-signing.key
+packsync-keys.json

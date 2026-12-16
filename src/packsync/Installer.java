@@ -122,7 +122,10 @@ public final class Installer {
     public static List<Pack> loadIndex(String server) throws IOException, InterruptedException {
         URI uri = indexUri(server);
         checkSecure(uri);
-        Map<String, Object> index = Json.parseObject(new String(get(uri), StandardCharsets.UTF_8));
+        String raw = new String(get(uri), StandardCharsets.UTF_8);
+        SignedPayload.Verified verified = SignedPayload.verifyAndParseObject(
+                raw, SignedPayload.CTX_INDEX, SignedPayload.loadTrustedKeys());
+        Map<String, Object> index = verified.object;
         List<Pack> packs = new ArrayList<>();
         for (Object o : (List<Object>) index.getOrDefault("packs", List.of())) {
             Map<String, Object> p = (Map<String, Object>) o;
@@ -268,15 +271,9 @@ public final class Installer {
         l.log("Mods: " + n + " file(s) installed from " + zip.getFileName());
     }
 
-    /** Mods run with full access to the PC: plain http is only allowed for this machine or the LAN. */
+    /** Mods run with full access to the PC: plain http is only allowed for loopback or -Dpacksync.insecureDev=true. */
     static void checkSecure(URI uri) throws IOException {
-        String scheme = uri.getScheme() == null ? "" : uri.getScheme().toLowerCase(Locale.ROOT);
-        if (scheme.equals("https")) return;
-        if (scheme.equals("http") && uri.getHost() != null) {
-            InetAddress a = InetAddress.getByName(uri.getHost());
-            if (a.isLoopbackAddress() || a.isSiteLocalAddress() || a.isLinkLocalAddress()) return;
-        }
-        throw new IOException("The server address must start with https:// (got " + uri + ")");
+        Sync.checkTransportSecurity(uri, false);
     }
 
     // ------------------------------------------------------------------ defaults

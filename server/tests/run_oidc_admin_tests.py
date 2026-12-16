@@ -1,0 +1,663 @@
+#!/usr/bin/env python3
+"""End-to-end OIDC + Admin UI + multi-maintainer offline-signed publishing tests."""
+import base64
+import hashlib
+import http.cookiejar
+import json
+import os
+import shutil
+import socket
+import subprocess
+import tempfile
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import zipfile
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parents[2]
+SRV = REPO / "server" / "target" / "release" / "packsync-srv"
+JAR = REPO / "packsync.jar"
+PASS = "oidc-test-pass-9876"
+
+
+def free_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+def b64url(b: bytes) -> str:
+    return base64.urlsafe_b64encode(b).rstrip(b"=").decode("ascii")
+
+
+def run(cmd, env=None, check=True):
+    e = os.environ.copy()
+    e["PACKSYNC_TEST_PASS"] = PASS
+    if env:
+        e.update(env)
+    r = subprocess.run(cmd, capture_output=True, text=True, env=e)
+    if check and r.returncode != 0:
+        raise AssertionError(f"Failed ({r.returncode}): {cmd}\nSTDOUT:\n{r.stdout}\nSTDERR:\n{r.stderr}")
+    return r
+
+
+def generate_rsa_jwk_and_pem(tmpdir: Path):
+    """Generates a real RSA-2048 keypair via OpenSSL and extracts JWK (n, e) for RS256 signing."""
+    pem = tmpdir / "idp_rsa.pem"
+    run(["openssl", "genrsa", "-out", str(pem), "2048"])
+    txt = run(["openssl", "rsa", "-in", str(pem), "-noout", "-text"]).stdout
+    # Extract modulus hex via openssl rsa -modulus
+    mod_out = run(["openssl", "rsa", "-in", str(pem), "-noout", "-modulus"]).stdout.strip()
+    mod_hex = mod_out.split("=", 1)[1]
+    n_bytes = bytes.fromhex(mod_hex)
+    e_bytes = (65537).to_bytes(3, "big")
+    jwk = {
+        "kty": "RSA",
+        "use": "sig",
+        "alg": "RS256",
+        "kid": "test-rsa-key-1",
+        "n": b64url(n_bytes),
+        "e": b64url(e_bytes),
+    }
+    return pem, jwk
+
+
+def sign_rs256_jwt(pem: Path, kid: str, claims: dict) -> str:
+    header = {"alg": "RS256", "typ": "JWT", "kid": kid}
+    signing_input = f"{b64url(json.dumps(header).encode())}.{b64url(json.dumps(claims).encode())}"
+    p = subprocess.run(
+        ["openssl", "dgst", "-sha256", "-sign", str(pem)],
+        input=signing_input.encode("ascii"),
+        capture_output=True,
+        check=True,
+    )
+    return f"{signing_input}.{b64url(p.stdout)}"
+
+
+class MockAuthentikIdP:
+    def __init__(self, tmpdir: Path):
+        self.port = free_port()
+        self.issuer = f"http://127.0.0.1:{self.port}/application/o/packsync/"
+        self.pem, self.jwk = generate_rsa_jwk_and_pem(tmpdir)
+        self.codes = {}
+        self.next_user = {"sub": "alice-sub", "preferred_username": "alice", "email": "alice@example.com", "groups": ["packsync-maintainers"]}
+        self.put_groups_in_userinfo_only = False
+
+        idp = self
+
+        class H(BaseHTTPRequestHandler):
+            def log_message(self, fmt, *args):
+                pass
+
+            def send_json(self, obj, code=200):
+                b = json.dumps(obj).encode()
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(b)))
+                self.end_headers()
+                self.wfile.write(b)
+
+            def do_GET(self):
+                u = urllib.parse.urlsplit(self.path)
+                if u.path == "/application/o/packsync/.well-known/openid-configuration":
+                    base = f"http://127.0.0.1:{idp.port}"
+                    return self.send_json({
+                        "issuer": idp.issuer,
+                        "authorization_endpoint": f"{base}/application/o/authorize/",
+                        "token_endpoint": f"{base}/application/o/token/",
+                        "userinfo_endpoint": f"{base}/application/o/userinfo/",
+                        "jwks_uri": f"{base}/application/o/packsync/jwks/",
+                    })
+                if u.path == "/application/o/packsync/jwks/":
+                    return self.send_json({"keys": [idp.jwk]})
+                if u.path == "/application/o/authorize/":
+                    q = urllib.parse.parse_qs(u.query)
+                    code = f"code-{len(idp.codes)+1}"
+                    idp.codes[code] = {
+                        "nonce": q["nonce"][0],
+                        "challenge": q["code_challenge"][0],
+                        "client_id": q["client_id"][0],
+                        "user": dict(idp.next_user),
+                    }
+                    redir = f"{q['redirect_uri'][0]}?code={code}&state={urllib.parse.quote(q['state'][0])}"
+                    self.send_response(302)
+                    self.send_header("Location", redir)
+                    self.end_headers()
+                    return
+                if u.path == "/application/o/userinfo/":
+                    auth = self.headers.get("Authorization", "")
+                    tok = auth.replace("Bearer ", "").strip()
+                    info = idp.codes.get(tok, {}).get("user", {})
+                    return self.send_json(info)
+                self.send_error(404)
+
+            def do_POST(self):
+                if self.path == "/application/o/token/":
+                    n = int(self.headers.get("Content-Length", "0"))
+                    body = urllib.parse.parse_qs(self.rfile.read(n).decode())
+                    code = body["code"][0]
+                    verifier = body["code_verifier"][0]
+                    rec = idp.codes[code]
+                    # Verify PKCE S256
+                    calc = b64url(hashlib.sha256(verifier.encode()).digest())
+                    assert calc == rec["challenge"], f"PKCE mismatch: {calc} != {rec['challenge']}"
+                    now = int(time.time())
+                    claims = {
+                        "iss": idp.issuer,
+                        "aud": rec["client_id"],
+                        "sub": rec["user"]["sub"],
+                        "preferred_username": rec["user"]["preferred_username"],
+                        "email": rec["user"]["email"],
+                        "nonce": rec["nonce"],
+                        "iat": now,
+                        "exp": now + 300,
+                    }
+                    if not idp.put_groups_in_userinfo_only:
+                        claims["groups"] = rec["user"]["groups"]
+                    id_token = sign_rs256_jwt(idp.pem, idp.jwk["kid"], claims)
+                    return self.send_json({
+                        "access_token": code,
+                        "token_type": "Bearer",
+                        "id_token": id_token,
+                    })
+                self.send_error(404)
+
+        self.httpd = ThreadingHTTPServer(("127.0.0.1", self.port), H)
+        self.thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
+        self.thread.start()
+
+    def close(self):
+        self.httpd.shutdown()
+
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def make_opener():
+    cj = http.cookiejar.CookieJar()
+    return cj, urllib.request.build_opener(urllib.request.HTTPCookieProcessor(cj), NoRedirect())
+
+
+def req_raw(opener, url, method="GET", data=None, headers=None):
+    r = urllib.request.Request(url, data=data, method=method, headers=headers or {})
+    try:
+        with opener.open(r, timeout=15) as resp:
+            return resp.status, {k.lower(): v for k, v in resp.headers.items()}, resp.read()
+    except urllib.error.HTTPError as e:
+        return e.code, {k.lower(): v for k, v in e.headers.items()}, e.read()
+
+
+def oidc_login(opener, server_url: str):
+    """Performs full /auth/login -> MockAuthentik -> /auth/callback flow."""
+    st, hdrs, _ = req_raw(opener, f"{server_url}/auth/login")
+    assert st in (302, 307), f"Expected redirect from /auth/login, got {st}"
+    st2, hdrs2, _ = req_raw(opener, hdrs["location"])
+    assert st2 in (302, 307), f"Expected redirect from IdP authorize, got {st2}"
+    st3, hdrs3, body3 = req_raw(opener, hdrs2["location"])
+    return st3, hdrs3, body3
+
+
+def start_server(data: Path, port: int, pub_keys: Path, idp: MockAuthentikIdP, key_bindings: str | None = None):
+    cmd = [
+        str(SRV), "serve",
+        "--data", str(data),
+        "--listen", f"127.0.0.1:{port}",
+        "--public-url", f"http://127.0.0.1:{port}",
+        "--pub", str(pub_keys),
+        "--oidc-issuer", idp.issuer,
+        "--oidc-client-id", "packsync-test-client",
+        "--oidc-client-secret", "super-secret-oidc",
+        "--oidc-required-group", "packsync-maintainers",
+        "--session-secret", "test-session-secret-0123456789abcdef",
+        "--insecure-dev",
+    ]
+    if key_bindings:
+        cmd += ["--key-bindings", key_bindings]
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    for _ in range(60):
+        try:
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/admin/me", timeout=2):
+                break
+        except urllib.error.HTTPError as e:
+            if e.code == 401:
+                break
+        except Exception:
+            time.sleep(0.05)
+    else:
+        raise AssertionError(f"Server failed to start:\n{proc.stderr.read()}")
+    return proc
+
+
+def main():
+    tmp = Path(tempfile.mkdtemp(prefix="packsync-oidc-"))
+    idp = MockAuthentikIdP(tmp)
+    srv = None
+    try:
+        # 1. Generate TWO separate maintainer keys (Alice + Bob) into ONE shared packsync-keys.json
+        print("[1] Generating separate offline keys for Alice and Bob...")
+        key_alice = tmp / "alice.key"
+        key_bob = tmp / "bob.key"
+        pub_bundle = tmp / "packsync-keys.json"
+        run([str(SRV), "keygen", "--out", str(key_alice), "--pub-out", str(pub_bundle),
+             "--label", "alice", "--passphrase-env", "PACKSYNC_TEST_PASS"])
+        run([str(SRV), "keygen", "--out", str(key_bob), "--pub-out", str(pub_bundle),
+             "--label", "bob", "--append-pub", "--passphrase-env", "PACKSYNC_TEST_PASS"])
+        keys_json = json.loads(pub_bundle.read_text())
+        alice_kid = keys_json["keys"][0]["key_id"]
+        bob_kid = keys_json["keys"][1]["key_id"]
+        assert alice_kid != bob_kid
+
+        data = tmp / "data"
+        port = free_port()
+        base = f"http://127.0.0.1:{port}"
+        srv = start_server(data, port, pub_bundle, idp)
+
+        # 2. Unauthenticated access checks
+        print("[2] Checking unauthenticated /admin redirect & /api/admin 401...")
+        _, op_anon = make_opener()
+        st, hdrs, _ = req_raw(op_anon, f"{base}/admin")
+        assert st in (302, 307) and hdrs["location"] == "/auth/login", (st, hdrs)
+        st, _, _ = req_raw(op_anon, f"{base}/api/admin/status")
+        assert st == 401
+
+        # 3. Non-member Eve rejected with 403
+        print("[3] Checking Authentik group enforcement (Eve rejected with 403)...")
+        idp.next_user = {"sub": "eve-sub", "preferred_username": "eve", "email": "eve@example.com", "groups": ["players"]}
+        _, op_eve = make_opener()
+        st, _, body = oidc_login(op_eve, base)
+        assert st == 403 and b"packsync-maintainers" in body, (st, body)
+
+        # 4. Alice logs in (testing userinfo groups fallback too!)
+        print("[4] Alice OIDC + PKCE login (with userinfo groups fallback) + CSRF check...")
+        idp.put_groups_in_userinfo_only = True
+        idp.next_user = {"sub": "alice-sub", "preferred_username": "alice", "email": "alice@example.com", "groups": ["packsync-maintainers"]}
+        _, op_alice = make_opener()
+        st, hdrs, _ = oidc_login(op_alice, base)
+        assert st in (302, 307) and hdrs["location"] == "/admin", (st, hdrs)
+        st, _, html = req_raw(op_alice, f"{base}/admin")
+        assert st == 200 and b"Ed25519 + ML-DSA-87" in html
+
+        st, _, me_b = req_raw(op_alice, f"{base}/api/admin/me")
+        assert st == 200
+        me = json.loads(me_b)
+        assert me["user"] == "alice"
+        csrf_alice = me["csrf_token"]
+
+        # Missing CSRF on POST must be 403
+        st, _, _ = req_raw(op_alice, f"{base}/api/admin/verify", method="POST")
+        assert st == 403, f"Expected 403 without CSRF token, got {st}"
+        # With CSRF succeeds
+        st, _, vb = req_raw(op_alice, f"{base}/api/admin/verify", method="POST", headers={"X-CSRF-Token": csrf_alice})
+        assert st == 200 and json.loads(vb)["ok"] is True
+
+        # 5. Alice creates offline-signed release.psbundle and uploads via UI preview -> apply
+        print("[5] Alice builds offline .psbundle -> UI preview -> UI apply -> Java client sync...")
+        packs_src = tmp / "packs-src"
+        run([str(SRV), "example", str(packs_src)])
+        pack1 = packs_src / "survival-1.21.1"
+        bundle1 = tmp / "release1.psbundle"
+        run([
+            str(SRV), "bundle", str(pack1),
+            "--base-url", base, "--server", base,
+            "--key", str(key_alice), "--out", str(bundle1),
+            "--client-jar", str(JAR),
+            "--passphrase-env", "PACKSYNC_TEST_PASS",
+        ])
+
+        # Preview via API
+        st, _, pb = req_raw(
+            op_alice, f"{base}/api/admin/bundle/preview", method="POST",
+            data=bundle1.read_bytes(),
+            headers={"Content-Type": "application/octet-stream", "X-CSRF-Token": csrf_alice},
+        )
+        assert st == 200, (st, pb)
+        prev = json.loads(pb)
+        assert prev["index_signer_key_id"] == alice_kid
+        assert prev["index_signer_label"] == "alice"
+        assert prev["index_new_revision"] == 1
+        assert prev["new_blobs"] == 9
+        assert not (data / "packs/index.json").exists(), "Preview must not write to disk!"
+
+        # Apply via API
+        st, _, ab = req_raw(
+            op_alice, f"{base}/api/admin/bundle/apply", method="POST",
+            data=bundle1.read_bytes(),
+            headers={"Content-Type": "application/octet-stream", "X-CSRF-Token": csrf_alice},
+        )
+        assert st == 200, (st, ab)
+        assert (data / "packs/index.json").is_file()
+        assert (data / "packsync-installer.jar").is_file()
+
+        # Replaying the exact same bundle1 must fail (non-monotonic revision!)
+        st, _, rb = req_raw(
+            op_alice, f"{base}/api/admin/bundle/apply", method="POST",
+            data=bundle1.read_bytes(),
+            headers={"Content-Type": "application/octet-stream", "X-CSRF-Token": csrf_alice},
+        )
+        assert st == 400 and b"non-monotonic" in rb, (st, rb)
+
+        # Real Java packsync.jar syncs Alice's release!
+        g = tmp / "game"
+        rs = run(["java", f"-Dpacksync.keys={pub_bundle}", "-jar", str(JAR),
+                  "sync", f"{base}/packs/survival-1.21.1/full/manifest.json", str(g)])
+        assert "0 failed" in rs.stdout
+
+        # 6. Tampered bundle rejected by server
+        print("[6] Verifying server rejects tampered .psbundle (bad ML-DSA signature)...")
+        fresh_b2 = tmp / "fresh2.psbundle"
+        run([
+            str(SRV), "bundle", str(pack1),
+            "--base-url", base, "--server", base,
+            "--key", str(key_alice), "--out", str(fresh_b2),
+            "--passphrase-env", "PACKSYNC_TEST_PASS",
+        ])
+        bad_bundle = tmp / "bad.psbundle"
+        with zipfile.ZipFile(fresh_b2) as zin, zipfile.ZipFile(bad_bundle, "w") as zout:
+            for item in zin.infolist():
+                d = zin.read(item.filename)
+                if item.filename == "packs/survival-1.21.1/full/manifest.json":
+                    env = json.loads(d)
+                    ml = bytearray(base64.b64decode(env["signatures"][0]["ml_dsa_87"]))
+                    ml[5] ^= 0xFF
+                    env["signatures"][0]["ml_dsa_87"] = base64.b64encode(bytes(ml)).decode()
+                    d = json.dumps(env).encode()
+                zout.writestr(item, d)
+        st, _, errb = req_raw(
+            op_alice, f"{base}/api/admin/bundle/preview", method="POST",
+            data=bad_bundle.read_bytes(),
+            headers={"Content-Type": "application/octet-stream", "X-CSRF-Token": csrf_alice},
+        )
+        assert st == 400 and b"INVALID" in errb, (st, errb)
+
+        # 7. Bob logs in via OIDC, mints a short-lived CLI token, and runs `packsync-srv push` with BOB's key!
+        print("[7] Bob mints CLI token and pushes an update signed with Bob's separate key...")
+        idp.put_groups_in_userinfo_only = False
+        idp.next_user = {"sub": "bob-sub", "preferred_username": "bob", "email": "bob@example.com", "groups": ["packsync-maintainers"]}
+        _, op_bob = make_opener()
+        st, hdrs, _ = oidc_login(op_bob, base)
+        assert st in (302, 307) and hdrs["location"] == "/admin"
+        st, _, me_bob_b = req_raw(op_bob, f"{base}/api/admin/me")
+        csrf_bob = json.loads(me_bob_b)["csrf_token"]
+
+        st, _, tok_b = req_raw(
+            op_bob, f"{base}/api/admin/tokens", method="POST",
+            data=json.dumps({"label": "bob-laptop", "ttl_mins": 15}).encode(),
+            headers={"Content-Type": "application/json", "X-CSRF-Token": csrf_bob},
+        )
+        assert st == 200, (st, tok_b)
+        tok_resp = json.loads(tok_b)
+        bob_token = tok_resp["token"]
+        bob_tok_id = tok_resp["info"]["id"]
+        assert bob_token.startswith("pst_")
+
+        # Restart server BEFORE push to prove SQLite-persisted CLI tokens survive restarts!
+        srv.terminate()
+        srv.wait(timeout=5)
+        srv = start_server(data, port, pub_bundle, idp)
+        assert (data / ".packsync.db").is_file(), "SQLite token DB missing"
+
+        # Bob updates sodium-options.json and pushes using his own key (with token minted BEFORE restart)!
+        (pack1 / "config/sodium-options.json").write_text('{"quality": "ultra"}\n')
+        rpush = run(
+            [str(SRV), "push", str(pack1), "--server", base, "--key", str(key_bob),
+             "--token-env", "BOB_TOK", "--passphrase-env", "PACKSYNC_TEST_PASS"],
+            env={"BOB_TOK": bob_token},
+        )
+        assert "Uploading 1 missing blob(s) (8 already on server)" in rpush.stdout, rpush.stdout
+        assert "PUSH OK" in rpush.stdout
+
+        # Client seamlessly updates from Alice's rev 1 -> Bob's rev 2!
+        rs2 = run(["java", f"-Dpacksync.keys={pub_bundle}", "-jar", str(JAR),
+                   "sync", f"{base}/packs/survival-1.21.1/full/manifest.json", str(g)])
+        assert "1 downloaded" in rs2.stdout and "0 failed" in rs2.stdout, rs2.stdout
+        assert (g / "config/sodium-options.json").read_text().strip() == '{"quality": "ultra"}'
+
+        # Verify audit log recorded both Alice and Bob + their distinct key IDs
+        st, _, aud_b = req_raw(op_bob, f"{base}/api/admin/audit")
+        assert st == 200
+        audit = json.loads(aud_b)
+        assert audit[0]["user"] == "bob" and bob_kid in audit[0]["key_ids"]
+        assert audit[1]["user"] == "alice" and alice_kid in audit[1]["key_ids"]
+
+        # Revoke Bob's CLI token -> subsequent push must fail 401
+        st, _, _ = req_raw(op_bob, f"{base}/api/admin/tokens/{bob_tok_id}", method="DELETE",
+                           headers={"X-CSRF-Token": csrf_bob})
+        assert st == 200
+        r_revoked = run(
+            [str(SRV), "push", str(pack1), "--server", base, "--key", str(key_bob),
+             "--token-env", "BOB_TOK", "--passphrase-env", "PACKSYNC_TEST_PASS"],
+            env={"BOB_TOK": bob_token}, check=False,
+        )
+        assert r_revoked.returncode != 0 and "401" in r_revoked.stderr
+
+        # 8. Optional User <-> Key bindings test
+        print("[8] Testing optional user <-> key_id bindings...")
+        srv.terminate()
+        srv.wait(timeout=5)
+        srv = start_server(data, port, pub_bundle, idp, key_bindings=f"alice={alice_kid},bob={bob_kid}")
+
+        # Build a bundle signed with Bob's key
+        bundle_bob = tmp / "bob_release.psbundle"
+        run([
+            str(SRV), "bundle", str(pack1),
+            "--base-url", base, "--server", base,
+            "--key", str(key_bob), "--out", str(bundle_bob),
+            "--passphrase-env", "PACKSYNC_TEST_PASS",
+        ])
+        # Alice tries to upload Bob's bundle -> MUST be rejected!
+        st, _, bind_err = req_raw(
+            op_alice, f"{base}/api/admin/bundle/apply", method="POST",
+            data=bundle_bob.read_bytes(),
+            headers={"Content-Type": "application/octet-stream", "X-CSRF-Token": csrf_alice},
+        )
+        assert st == 400 and b"bound to key" in bind_err, (st, bind_err)
+
+        # Bob uploads Bob's bundle -> succeeds!
+        st, _, ok_b = req_raw(
+            op_bob, f"{base}/api/admin/bundle/apply", method="POST",
+            data=bundle_bob.read_bytes(),
+            headers={"Content-Type": "application/octet-stream", "X-CSRF-Token": csrf_bob},
+        )
+        assert st == 200, (st, ok_b)
+
+        # 9. Verify & GC via Admin API + offline-signed bundle-unpublish
+        print("[9] Testing /api/admin/verify, /api/admin/gc, and offline-signed unpublish...")
+        st, _, vr = req_raw(op_bob, f"{base}/api/admin/verify", method="POST", headers={"X-CSRF-Token": csrf_bob})
+        assert st == 200 and json.loads(vr)["ok"] is True
+        st, _, gcr = req_raw(
+            op_bob, f"{base}/api/admin/gc", method="POST",
+            data=json.dumps({"grace_secs": 3600, "dry_run": True}).encode(),
+            headers={"Content-Type": "application/json", "X-CSRF-Token": csrf_bob},
+        )
+        assert st == 200 and json.loads(gcr)["dry_run"] is True
+
+        unpub_b = tmp / "unpub.psbundle"
+        run([
+            str(SRV), "bundle-unpublish", "survival-1.21.1",
+            "--server", base, "--key", str(key_bob), "--out", str(unpub_b),
+            "--passphrase-env", "PACKSYNC_TEST_PASS",
+        ])
+        st, _, ures = req_raw(
+            op_bob, f"{base}/api/admin/bundle/apply", method="POST",
+            data=unpub_b.read_bytes(),
+            headers={"Content-Type": "application/octet-stream", "X-CSRF-Token": csrf_bob},
+        )
+        assert st == 200, (st, ures)
+        assert not (data / "packs/survival-1.21.1").exists()
+
+        # 10. Pack Builder: custom upload -> save draft -> export .psunsigned -> `packsync-srv sign` -> apply -> Java sync
+        print("[10] Pack Builder: upload custom files -> draft -> export .psunsigned -> local sign -> publish -> Java sync...")
+        import io as _io
+        jar_buf = _io.BytesIO()
+        with zipfile.ZipFile(jar_buf, "w") as z:
+            z.writestr("fabric.mod.json", json.dumps({"schemaVersion": 1, "id": "custommod", "version": "1.0.0", "environment": "client"}))
+            z.writestr("custommod.txt", "built from web ui!\n")
+        st, _, up1 = req_raw(
+            op_bob, f"{base}/api/admin/drafts/upload?path=mods/custommod-1.0.jar", method="POST",
+            data=jar_buf.getvalue(),
+            headers={"Content-Type": "application/octet-stream", "X-CSRF-Token": csrf_bob},
+        )
+        assert st == 200, (st, up1)
+        df1 = json.loads(up1)
+        assert df1["environment"] == "client" and df1["source"] == "blob"
+
+        st, _, up2 = req_raw(
+            op_bob, f"{base}/api/admin/drafts/upload?path=config/custom.json", method="POST",
+            data=b'{"mode":"full"}\n',
+            headers={"Content-Type": "application/octet-stream", "X-CSRF-Token": csrf_bob},
+        )
+        assert st == 200, (st, up2)
+        df2 = json.loads(up2)
+
+        st, _, up3 = req_raw(
+            op_bob, f"{base}/api/admin/drafts/upload?path=config/custom.json", method="POST",
+            data=b'{"mode":"lite"}\n',
+            headers={"Content-Type": "application/octet-stream", "X-CSRF-Token": csrf_bob},
+        )
+        assert st == 200, (st, up3)
+        df3 = json.loads(up3)
+
+        draft_obj = {
+            "name": "ui-built-1.21.1",
+            "minecraft": "1.21.1",
+            "loader": "fabric 0.16.10",
+            "description": "Built in Pack Builder UI",
+            "clean": ["mods"],
+            "expires_days": None,
+            "files": [df1, df2],
+            "variants": {
+                "full": {"extends": None, "exclude": [], "overlays": [], "clean": None},
+                "lite": {"extends": None, "exclude": ["mods/custommod-1.0.jar"], "overlays": [df3], "clean": []},
+            },
+        }
+        st, _, sv = req_raw(
+            op_bob, f"{base}/api/admin/drafts/ui-built-1.21.1", method="PUT",
+            data=json.dumps(draft_obj).encode(),
+            headers={"Content-Type": "application/json", "X-CSRF-Token": csrf_bob},
+        )
+        assert st == 200, (st, sv)
+
+        st, _, ex = req_raw(
+            op_bob, f"{base}/api/admin/drafts/ui-built-1.21.1/export-unsigned", method="POST",
+            headers={"X-CSRF-Token": csrf_bob},
+        )
+        assert st == 200, (st, ex)
+        exp = json.loads(ex)
+        unsigned_path = tmp / exp["filename"]
+        unsigned_path.write_text(json.dumps(exp["proposal"], indent=2))
+
+        signed_out = tmp / "ui-signed.psbundle"
+        rsign = run([
+            str(SRV), "sign", str(unsigned_path),
+            "--key", str(key_bob), "-o", str(signed_out),
+            "--yes", "--passphrase-env", "PACKSYNC_TEST_PASS",
+        ])
+        assert "UNSIGNED RELEASE REVIEW" in rsign.stdout, rsign.stdout
+        assert "mods/custommod-1.0.jar" in rsign.stdout, rsign.stdout
+
+        st, _, app_r = req_raw(
+            op_bob, f"{base}/api/admin/bundle/apply", method="POST",
+            data=signed_out.read_bytes(),
+            headers={"Content-Type": "application/octet-stream", "X-CSRF-Token": csrf_bob},
+        )
+        assert st == 200, (st, app_r)
+
+        # Sync the UI-built pack with real Java packsync.jar!
+        g_ui = tmp / "game_ui_built"
+        rs_ui = run(["java", f"-Dpacksync.keys={pub_bundle}", "-jar", str(JAR),
+                     "sync", f"{base}/packs/ui-built-1.21.1/full/manifest.json", str(g_ui)])
+        assert "0 failed" in rs_ui.stdout and (g_ui / "mods/custommod-1.0.jar").is_file()
+        assert (g_ui / "config/custom.json").read_text().strip() == '{"mode":"full"}'
+
+        # Import live pack back into a draft
+        st, _, imp_r = req_raw(
+            op_bob, f"{base}/api/admin/drafts/import/ui-built-1.21.1", method="POST",
+            headers={"X-CSRF-Token": csrf_bob},
+        )
+        assert st == 200, (st, imp_r)
+        assert len(json.loads(imp_r)["files"]) == 2
+
+        # 11. FTS5 search (Web API + CLI), versions API, unsigned unpublish, and CLI parity
+        print("[11] Testing FTS5 search (API & CLI), versions API, unsigned unpublish, and CLI parity...")
+        st, _, sr = req_raw(op_bob, f"{base}/api/admin/packs/search?q=custommod")
+        assert st == 200, (st, sr)
+        shits = json.loads(sr)["hits"]
+        assert len(shits) == 1 and shits[0]["name"] == "ui-built-1.21.1", shits
+        assert "mods/custommod-1.0.jar" in shits[0]["matched_files"], shits
+
+        # CLI local FTS5 search + audit + keys + draft list
+        r_cli_s = run([str(SRV), "search", "custommod", "--data", str(data), "--pub", str(pub_bundle)])
+        assert "ui-built-1.21.1" in r_cli_s.stdout, r_cli_s.stdout
+        r_cli_a = run([str(SRV), "audit", "--data", str(data)])
+        assert "bob" in r_cli_a.stdout, r_cli_a.stdout
+        r_cli_k = run([str(SRV), "keys", "list", "--pub", str(pub_bundle)])
+        assert alice_kid in r_cli_k.stdout and bob_kid in r_cli_k.stdout, r_cli_k.stdout
+        r_cli_d = run([str(SRV), "draft", "list", "--data", str(data)])
+        assert "ui-built-1.21.1" in r_cli_d.stdout, r_cli_d.stdout
+
+        # Unsigned unpublish from Web UI -> local sign -> apply
+        st, _, uu = req_raw(
+            op_bob, f"{base}/api/admin/packs/ui-built-1.21.1/unpublish-unsigned", method="POST",
+            headers={"X-CSRF-Token": csrf_bob},
+        )
+        assert st == 200, (st, uu)
+        uu_obj = json.loads(uu)
+        uu_file = tmp / uu_obj["filename"]
+        uu_file.write_text(json.dumps(uu_obj["proposal"], indent=2))
+        uu_signed = tmp / "uu_signed.psbundle"
+        run([str(SRV), "sign", str(uu_file), "--key", str(key_bob), "-o", str(uu_signed),
+             "--yes", "--passphrase-env", "PACKSYNC_TEST_PASS"])
+        st, _, uu_app = req_raw(
+            op_bob, f"{base}/api/admin/bundle/apply", method="POST",
+            data=uu_signed.read_bytes(),
+            headers={"Content-Type": "application/octet-stream", "X-CSRF-Token": csrf_bob},
+        )
+        assert st == 200, (st, uu_app)
+        # FTS5 search should immediately no longer return the unpublished pack!
+        st, _, sr2 = req_raw(op_bob, f"{base}/api/admin/packs/search?q=custommod")
+        assert st == 200 and json.loads(sr2)["hits"] == []
+
+        # 12. Dynamic Public Key Management from Admin UI (add Charlie -> verify -> download -> remove)
+        print("[12] Testing dynamic public key add/download/remove from Admin UI...")
+        key_charlie = tmp / "charlie.key"
+        pub_charlie = tmp / "charlie-pub.json"
+        run([str(SRV), "keygen", "--out", str(key_charlie), "--pub-out", str(pub_charlie),
+             "--label", "charlie", "--passphrase-env", "PACKSYNC_TEST_PASS"])
+        charlie_kid = json.loads(pub_charlie.read_text())["keys"][0]["key_id"]
+
+        st, _, add_r = req_raw(
+            op_bob, f"{base}/api/admin/keys", method="POST",
+            data=json.dumps({"key_json": pub_charlie.read_text(), "label": "charlie-ui"}).encode(),
+            headers={"Content-Type": "application/json", "X-CSRF-Token": csrf_bob},
+        )
+        assert st == 200 and charlie_kid in json.loads(add_r)["added"], (st, add_r)
+
+        st, _, dl_b = req_raw(op_bob, f"{base}/api/admin/keys/download")
+        assert st == 200 and charlie_kid in dl_b.decode(), st
+
+        st, _, rm_r = req_raw(
+            op_bob, f"{base}/api/admin/keys/{charlie_kid}", method="DELETE",
+            headers={"X-CSRF-Token": csrf_bob},
+        )
+        assert st == 200, (st, rm_r)
+
+        print("\nALL 12 OIDC + ADMIN UI + PACK BUILDER + FTS5 + KEY MGMT TESTS PASSED!")
+    finally:
+        if srv is not None:
+            srv.terminate()
+            try:
+                srv.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                srv.kill()
+        idp.close()
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,447 @@
+use regex::Regex;
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
+
+pub static SHA256_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[0-9a-f]{64}$").unwrap());
+pub static PACK_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^[a-z0-9][a-z0-9._-]*$").unwrap());
+pub static VARIANT_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^[a-z0-9][a-z0-9_-]*$").unwrap());
+
+const WIN_RESERVED: &[&str] = &[
+    "con", "prn", "aux", "nul", "com1", "com2", "com3", "com4", "com5", "com6", "com7", "com8",
+    "com9", "lpt1", "lpt2", "lpt3", "lpt4", "lpt5", "lpt6", "lpt7", "lpt8", "lpt9",
+];
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct PackConfig {
+    pub name: String,
+    #[serde(default)]
+    pub minecraft: Option<String>,
+    #[serde(default)]
+    pub loader: Option<String>,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default = "default_include")]
+    pub include: Vec<String>,
+    #[serde(default)]
+    pub clean: Option<Vec<String>>,
+    #[serde(default)]
+    pub variants: Option<BTreeMap<String, VariantConfig>>,
+    #[serde(default)]
+    pub modrinth: bool,
+    #[serde(default)]
+    pub urls: BTreeMap<String, String>,
+    /// Optional manifest expiry in days (opt-in; omitted/null means no expiry).
+    #[serde(default)]
+    pub expires_days: Option<u64>,
+}
+
+fn default_include() -> Vec<String> {
+    vec!["mods".to_string()]
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct VariantConfig {
+    #[serde(default)]
+    pub extends: Option<String>,
+    #[serde(default)]
+    pub exclude: Vec<String>,
+    #[serde(default)]
+    pub overlay: Option<String>,
+    #[serde(default)]
+    pub include: Option<Vec<String>>,
+    #[serde(default)]
+    pub clean: Option<Vec<String>>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ResolvedVariant {
+    pub exclude: Vec<String>,
+    pub overlays: Vec<String>,
+    pub include: Vec<String>,
+    pub clean: Vec<String>,
+}
+
+/// Validates a manifest relative path against SERVER.md §2 & Windows filesystem rules.
+pub fn check_path(p: &str) -> Result<(), String> {
+    if p.is_empty() || p.starts_with('/') || p.contains('\\') || p.contains(':') {
+        return Err("must be relative with '/' separators and no ':'".into());
+    }
+    let segs: Vec<&str> = p.split('/').collect();
+    if segs[0].eq_ignore_ascii_case(".packsync") {
+        return Err(".packsync is reserved by the client".into());
+    }
+    for s in &segs {
+        if *s == "" || *s == "." || *s == ".." {
+            return Err("empty, '.' or '..' segment".into());
+        }
+        if s.chars()
+            .any(|c| matches!(c, '<' | '>' | '"' | '|' | '?' | '*') || (c as u32) < 32)
+        {
+            return Err("contains character not allowed on Windows".into());
+        }
+        if s.ends_with('.') || s.ends_with(' ') {
+            return Err("segment ends with '.' or space".into());
+        }
+        let stem = s.split('.').next().unwrap_or("").to_ascii_lowercase();
+        if WIN_RESERVED.contains(&stem.as_str()) {
+            return Err(format!("reserved Windows device name '{s}'"));
+        }
+    }
+    Ok(())
+}
+
+/// Validates a `clean` folder entry (same relative path rules, must not be empty).
+pub fn check_clean_dir(d: &str) -> Result<(), String> {
+    check_path(d)
+}
+
+/// Case-insensitive whole-path glob: `*` stays in one segment, `**` crosses segments, `?` one char.
+pub fn glob_to_regex(glob: &str) -> Result<Regex, String> {
+    let chars: Vec<char> = glob.chars().collect();
+    let mut out = String::from("(?i)^");
+    let mut i = 0;
+    while i < chars.len() {
+        if i + 1 < chars.len() && chars[i] == '*' && chars[i + 1] == '*' {
+            out.push_str(".*");
+            i += 2;
+        } else if chars[i] == '*' {
+            out.push_str("[^/]*");
+            i += 1;
+        } else if chars[i] == '?' {
+            out.push_str("[^/]");
+            i += 1;
+        } else {
+            out.push_str(&regex::escape(&chars[i].to_string()));
+            i += 1;
+        }
+    }
+    out.push('$');
+    Regex::new(&out).map_err(|e| format!("invalid glob '{glob}': {e}"))
+}
+
+pub fn resolve_variants(pack: &PackConfig) -> Result<BTreeMap<String, ResolvedVariant>, String> {
+    let mut raw = pack.variants.clone().unwrap_or_default();
+    if raw.is_empty() {
+        raw.insert("full".to_string(), VariantConfig::default());
+    }
+    for name in raw.keys() {
+        if !VARIANT_RE.is_match(name) {
+            return Err(format!("bad variant name '{name}'"));
+        }
+    }
+
+    let mut resolved: HashMap<String, ResolvedVariant> = HashMap::new();
+
+    fn resolve_one(
+        name: &str,
+        stack: &mut Vec<String>,
+        raw: &BTreeMap<String, VariantConfig>,
+        pack: &PackConfig,
+        resolved: &mut HashMap<String, ResolvedVariant>,
+    ) -> Result<ResolvedVariant, String> {
+        if let Some(r) = resolved.get(name) {
+            return Ok(r.clone());
+        }
+        if stack.iter().any(|s| s == name) {
+            stack.push(name.to_string());
+            return Err(format!("extends cycle: {}", stack.join(" -> ")));
+        }
+        let v = raw.get(name).ok_or_else(|| {
+            let child = stack.last().map(String::as_str).unwrap_or("?");
+            format!("variant '{child}' extends unknown variant '{name}'")
+        })?;
+
+        stack.push(name.to_string());
+        let parent = if let Some(ref parent_name) = v.extends {
+            resolve_one(parent_name, stack, raw, pack, resolved)?
+        } else {
+            ResolvedVariant {
+                exclude: Vec::new(),
+                overlays: Vec::new(),
+                include: pack.include.clone(),
+                clean: pack.clean.clone().unwrap_or_default(),
+            }
+        };
+        stack.pop();
+
+        let mut exclude = parent.exclude;
+        exclude.extend(v.exclude.iter().cloned());
+        let mut overlays = parent.overlays;
+        if let Some(ref ov) = v.overlay {
+            overlays.push(ov.clone());
+        }
+        let include = v.include.clone().unwrap_or(parent.include);
+        let clean = v.clean.clone().unwrap_or(parent.clean);
+
+        for c in &clean {
+            check_clean_dir(c).map_err(|e| format!("[{name}] bad clean folder '{c}': {e}"))?;
+        }
+
+        let r = ResolvedVariant {
+            exclude,
+            overlays,
+            include,
+            clean,
+        };
+        resolved.insert(name.to_string(), r.clone());
+        Ok(r)
+    }
+
+    let mut out = BTreeMap::new();
+    for name in raw.keys() {
+        let mut stack = Vec::new();
+        let r = resolve_one(name, &mut stack, &raw, pack, &mut resolved)?;
+        out.insert(name.clone(), r);
+    }
+    Ok(out)
+}
+
+/// Walks regular files under `base/rel_dirs`, skipping dotfiles/dot-dirs and rejecting symlinks escaping `base`.
+fn walk_regular_files(
+    base_canon: &Path,
+    dir: &Path,
+    rel_base: &Path,
+    skip_dot_components: bool,
+    out: &mut BTreeMap<String, (String, PathBuf)>,
+) -> Result<(), String> {
+    let mut entries: Vec<fs::DirEntry> = fs::read_dir(dir)
+        .map_err(|e| format!("read dir {}: {e}", dir.display()))?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| format!("read dir entry in {}: {e}", dir.display()))?;
+    entries.sort_by_key(|e| e.file_name());
+
+    for entry in entries {
+        let path = entry.path();
+        let fname = entry.file_name();
+        let fname_str = fname.to_string_lossy();
+        if skip_dot_components && fname_str.starts_with('.') {
+            continue;
+        }
+        let meta = fs::symlink_metadata(&path)
+            .map_err(|e| format!("stat {}: {e}", path.display()))?;
+        if meta.file_type().is_symlink() {
+            let target = fs::canonicalize(&path)
+                .map_err(|e| format!("broken symlink {}: {e}", path.display()))?;
+            if !target.starts_with(base_canon) {
+                return Err(format!(
+                    "symlink '{}' escapes pack source directory",
+                    path.display()
+                ));
+            }
+            if target.is_dir() {
+                walk_regular_files(base_canon, &path, rel_base, skip_dot_components, out)?;
+            } else if target.is_file() {
+                insert_file(rel_base, &path, out)?;
+            }
+        } else if meta.is_dir() {
+            walk_regular_files(base_canon, &path, rel_base, skip_dot_components, out)?;
+        } else if meta.is_file() {
+            insert_file(rel_base, &path, out)?;
+        }
+    }
+    Ok(())
+}
+
+fn insert_file(
+    rel_base: &Path,
+    file: &Path,
+    out: &mut BTreeMap<String, (String, PathBuf)>,
+) -> Result<(), String> {
+    let rel = file
+        .strip_prefix(rel_base)
+        .map_err(|e| format!("strip prefix {}: {e}", file.display()))?;
+    let rel_posix = rel
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy().into_owned())
+        .collect::<Vec<_>>()
+        .join("/");
+    let key = rel_posix.to_ascii_lowercase();
+    if let Some((existing, _)) = out.get(&key)
+        && existing != &rel_posix
+    {
+        return Err(format!(
+            "case-insensitive path collision: '{existing}' and '{rel_posix}'"
+        ));
+    }
+    out.insert(key, (rel_posix, file.to_path_buf()));
+    Ok(())
+}
+
+/// Builds the file map `{ lowercase_path -> (canonical_rel_path, disk_path) }` and returns warnings.
+pub fn build_variant(
+    src_dir: &Path,
+    variant_name: &str,
+    v: &ResolvedVariant,
+) -> Result<(BTreeMap<String, (String, PathBuf)>, Vec<String>), String> {
+    let base_canon = fs::canonicalize(src_dir)
+        .map_err(|e| format!("canonicalize {}: {e}", src_dir.display()))?;
+    let mut warnings = Vec::new();
+    let mut files: BTreeMap<String, (String, PathBuf)> = BTreeMap::new();
+
+    for inc in &v.include {
+        check_path(inc).map_err(|e| format!("[{variant_name}] bad include folder '{inc}': {e}"))?;
+        let top = src_dir.join(inc);
+        if !top.is_dir() {
+            warnings.push(format!(
+                "[{variant_name}] include folder '{inc}' does not exist in {}",
+                src_dir.display()
+            ));
+            continue;
+        }
+        walk_regular_files(&base_canon, &top, src_dir, true, &mut files)?;
+    }
+
+    // Apply excludes
+    for g in &v.exclude {
+        let rx = glob_to_regex(g)?;
+        let hits: Vec<String> = files
+            .iter()
+            .filter(|(_, (p, _))| rx.is_match(p))
+            .map(|(k, _)| k.clone())
+            .collect();
+        if hits.is_empty() {
+            warnings.push(format!("[{variant_name}] exclude '{g}' matches nothing"));
+        }
+        for k in hits {
+            files.remove(&k);
+        }
+    }
+
+    // Apply overlays in order (overlay files are never excluded and replace same-path case-insensitively)
+    for ov in &v.overlays {
+        check_path(ov).map_err(|e| format!("[{variant_name}] bad overlay folder '{ov}': {e}"))?;
+        let ov_dir = src_dir.join(ov);
+        if !ov_dir.is_dir() {
+            return Err(format!(
+                "[{variant_name}] overlay folder '{ov}' does not exist"
+            ));
+        }
+        let ov_canon = fs::canonicalize(&ov_dir)
+            .map_err(|e| format!("canonicalize overlay {}: {e}", ov_dir.display()))?;
+        if !ov_canon.starts_with(&base_canon) {
+            return Err(format!(
+                "[{variant_name}] overlay folder '{ov}' escapes pack source"
+            ));
+        }
+        let mut ov_files = BTreeMap::new();
+        walk_regular_files(&base_canon, &ov_dir, &ov_dir, true, &mut ov_files)?;
+        for (k, val) in ov_files {
+            files.insert(k, val);
+        }
+    }
+
+    // Validate all final paths and uniqueness
+    let mut seen_ci = HashSet::new();
+    for (k, (p, _)) in &files {
+        check_path(p).map_err(|e| format!("[{variant_name}] bad path '{p}': {e}"))?;
+        if !seen_ci.insert(k.clone()) {
+            return Err(format!("[{variant_name}] duplicate path '{p}'"));
+        }
+    }
+    if files.is_empty() && !v.clean.is_empty() {
+        return Err(format!(
+            "[{variant_name}] variant has 0 files but \"clean\" is set ({:?}), which the client rejects",
+            v.clean
+        ));
+    }
+
+    Ok((files, warnings))
+}
+
+pub fn validate_public_base_url(raw: &str, insecure_dev: bool) -> Result<String, String> {
+    let parsed = url::Url::parse(raw).map_err(|e| format!("invalid PUBLIC_BASE_URL '{raw}': {e}"))?;
+    let scheme = parsed.scheme();
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| format!("PUBLIC_BASE_URL '{raw}' has no host"))?;
+    let is_local = host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1" || host == "[::1]" || host == "::1";
+    match scheme {
+        "https" => {}
+        "http" if is_local || insecure_dev => {}
+        "http" => {
+            return Err(format!(
+                "refusing non-HTTPS PUBLIC_BASE_URL '{raw}': mods run with full access to players' PCs. \
+                 Use https://, localhost/127.0.0.1, or pass --insecure-dev explicitly."
+            ));
+        }
+        other => {
+            return Err(format!(
+                "PUBLIC_BASE_URL must use https:// (got scheme '{other}')"
+            ));
+        }
+    }
+    Ok(raw.trim_end_matches('/').to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn path_validation_rules() {
+        assert!(check_path("mods/sodium-0.6.5.jar").is_ok());
+        assert!(check_path("config/sub/foo.json").is_ok());
+        assert!(check_path("/mods/a.jar").is_err());
+        assert!(check_path("mods\\a.jar").is_err());
+        assert!(check_path("mods/../a.jar").is_err());
+        assert!(check_path("mods/./a.jar").is_err());
+        assert!(check_path("mods//a.jar").is_err());
+        assert!(check_path(".packsync/state.json").is_err());
+        assert!(check_path(".PACKSYNC/x").is_err());
+        assert!(check_path("mods/CON.jar").is_err());
+        assert!(check_path("mods/nul").is_err());
+        assert!(check_path("mods/bad?.jar").is_err());
+        assert!(check_path("mods/trailing.").is_err());
+        assert!(check_path("mods/trailing ").is_err());
+        assert!(check_path("mods/c:d.jar").is_err());
+    }
+
+    #[test]
+    fn glob_matching() {
+        let rx1 = glob_to_regex("mods/iris-*.jar").unwrap();
+        assert!(rx1.is_match("mods/iris-1.8.jar"));
+        assert!(rx1.is_match("MODS/IRIS-1.8.JAR"));
+        assert!(!rx1.is_match("mods/sub/iris-1.8.jar"));
+
+        let rx2 = glob_to_regex("shaderpacks/**").unwrap();
+        assert!(rx2.is_match("shaderpacks/a/b/c.zip"));
+    }
+
+    #[test]
+    fn extends_cycle_rejected() {
+        let mut variants = BTreeMap::new();
+        variants.insert(
+            "a".into(),
+            VariantConfig {
+                extends: Some("b".into()),
+                ..Default::default()
+            },
+        );
+        variants.insert(
+            "b".into(),
+            VariantConfig {
+                extends: Some("a".into()),
+                ..Default::default()
+            },
+        );
+        let pack = PackConfig {
+            name: "test".into(),
+            minecraft: None,
+            loader: None,
+            description: None,
+            include: vec!["mods".into()],
+            clean: None,
+            variants: Some(variants),
+            modrinth: false,
+            urls: BTreeMap::new(),
+            expires_days: None,
+        };
+        let err = resolve_variants(&pack).unwrap_err();
+        assert!(err.contains("cycle"), "got: {err}");
+    }
+}

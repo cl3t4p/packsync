@@ -1,0 +1,204 @@
+use ureq::ResponseExt;
+use crate::storage::sha256_file;
+use crate::validate::PackConfig;
+use serde_json::{Value, json};
+use sha2::{Digest, Sha512};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fs::File;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+const MODRINTH_API: &str = "https://api.modrinth.com/v2/version_files";
+const USER_AGENT: &str = "packsync-srv/2.0.0";
+
+fn sha512_file(path: &Path) -> Result<String, String> {
+    let mut f = File::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
+    let mut h = Sha512::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = f
+            .read(&mut buf)
+            .map_err(|e| format!("read {}: {e}", path.display()))?;
+        if n == 0 {
+            break;
+        }
+        h.update(&buf[..n]);
+    }
+    Ok(hex::encode(h.finalize()))
+}
+
+fn http_agent() -> ureq::Agent {
+    let cfg = ureq::Agent::config_builder()
+        .timeout_global(Some(Duration::from_secs(60)))
+        .build();
+    ureq::Agent::new_with_config(cfg)
+}
+
+fn modrinth_lookup(files: &[PathBuf]) -> (HashMap<PathBuf, String>, Vec<String>) {
+    let mut warnings = Vec::new();
+    let mut by_hash: HashMap<String, Vec<PathBuf>> = HashMap::new();
+    for f in files {
+        match sha512_file(f) {
+            Ok(h) => by_hash.entry(h).or_default().push(f.clone()),
+            Err(e) => warnings.push(format!("Modrinth SHA-512 failed for {}: {e}", f.display())),
+        }
+    }
+
+    let hashes: Vec<String> = by_hash.keys().cloned().collect();
+    let mut out: HashMap<PathBuf, String> = HashMap::new();
+    let agent = http_agent();
+
+    for chunk in hashes.chunks(200) {
+        let body = json!({ "hashes": chunk, "algorithm": "sha512" });
+        let resp = agent
+            .post(MODRINTH_API)
+            .header("User-Agent", USER_AGENT)
+            .send_json(&body);
+        match resp {
+            Ok(mut r) => match r.body_mut().read_json::<Value>() {
+                Ok(Value::Object(versions)) => {
+                    for version in versions.values() {
+                        if let Some(vfiles) = version.get("files").and_then(Value::as_array) {
+                            for vf in vfiles {
+                                let url = vf.get("url").and_then(Value::as_str).unwrap_or("");
+                                let sha512 = vf
+                                    .get("hashes")
+                                    .and_then(|h| h.get("sha512"))
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("");
+                                if url.starts_with("https://")
+                                    && let Some(paths) = by_hash.get(sha512)
+                                {
+                                    for p in paths {
+                                        out.insert(p.clone(), url.to_string());
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                Ok(_) => warnings.push("Modrinth API returned unexpected JSON".into()),
+                Err(e) => {
+                    warnings.push(format!(
+                        "Modrinth response parse failed ({e}): serving remaining files locally"
+                    ));
+                    break;
+                }
+            },
+            Err(e) => {
+                warnings.push(format!(
+                    "Modrinth lookup failed ({e}): serving remaining files locally"
+                ));
+                break;
+            }
+        }
+    }
+    (out, warnings)
+}
+
+fn validate_external_url(path: &str, raw: &str, insecure_dev: bool) -> Result<String, String> {
+    let parsed = url::Url::parse(raw).map_err(|e| format!("urls: bad link for '{path}': {e}"))?;
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| format!("urls: link for '{path}' has no host: {raw}"))?;
+    let is_local =
+        host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1" || host == "[::1]";
+    match parsed.scheme() {
+        "https" => {}
+        "http" if is_local || insecure_dev => {}
+        _ => {
+            return Err(format!(
+                "urls: link for '{path}' must be https:// (got {raw})"
+            ));
+        }
+    }
+    Ok(parsed.to_string())
+}
+
+fn sha256_url(url_str: &str) -> Result<String, String> {
+    let agent = http_agent();
+    let mut resp = agent
+        .get(url_str)
+        .header("User-Agent", USER_AGENT)
+        .call()
+        .map_err(|e| format!("urls: cannot download {url_str}: {e}"))?;
+    let final_uri = resp.get_uri().to_string();
+    if url_str.starts_with("https://") && !final_uri.starts_with("https://") {
+        return Err(format!("urls: {url_str} redirected to plain HTTP ({final_uri})"));
+    }
+    let mut reader = resp.body_mut().as_reader();
+    let mut h = sha2::Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = reader
+            .read(&mut buf)
+            .map_err(|e| format!("urls: read failed for {url_str}: {e}"))?;
+        if n == 0 {
+            break;
+        }
+        h.update(&buf[..n]);
+    }
+    Ok(hex::encode(h.finalize()))
+}
+
+pub fn resolve_external_urls(
+    pack: &PackConfig,
+    variant_files: &BTreeMap<String, BTreeMap<String, (String, PathBuf)>>,
+    insecure_dev: bool,
+) -> Result<(HashMap<PathBuf, String>, Vec<String>), String> {
+    let mut out = HashMap::new();
+    let mut warnings = Vec::new();
+
+    if pack.modrinth {
+        let mut unique: Vec<PathBuf> = variant_files
+            .values()
+            .flat_map(|vf| vf.values())
+            .filter(|(p, _)| {
+                let l = p.to_ascii_lowercase();
+                l.ends_with(".jar") || l.ends_with(".zip")
+            })
+            .map(|(_, f)| f.clone())
+            .collect::<HashSet<_>>()
+            .into_iter()
+            .collect();
+        unique.sort();
+        let (mr, w) = modrinth_lookup(&unique);
+        warnings.extend(w);
+        println!(
+            "  {} of {} jar/zip files resolved to Modrinth CDN",
+            mr.len(),
+            unique.len()
+        );
+        out.extend(mr);
+    }
+
+    for (path, raw_url) in &pack.urls {
+        let key = path.to_ascii_lowercase();
+        let matching_files: HashSet<PathBuf> = variant_files
+            .values()
+            .filter_map(|vf| vf.get(&key).map(|(_, f)| f.clone()))
+            .collect();
+        if matching_files.is_empty() {
+            warnings.push(format!("urls: '{path}' is not in any variant"));
+            continue;
+        }
+        let clean = validate_external_url(path, raw_url, insecure_dev)?;
+        let remote_sha = sha256_url(&clean)?;
+        let mut matched_any = false;
+        for f in matching_files {
+            let (local_sha, _) = sha256_file(&f)?;
+            if local_sha == remote_sha {
+                out.insert(f, clean.clone());
+                matched_any = true;
+            }
+        }
+        if !matched_any {
+            return Err(format!(
+                "urls: {clean} (sha256 {remote_sha}) does not match local file for '{path}'"
+            ));
+        }
+    }
+
+    Ok((out, warnings))
+}
