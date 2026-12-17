@@ -1,4 +1,5 @@
-use crate::crypto::{CTX_INDEX, CTX_MANIFEST, HybridKeyPair, sign_envelope};
+use crate::crypto::{CTX_INDEX, CTX_MANIFEST, HybridKeyPair, HybridPublicKey, sign_envelope, verify_envelope};
+use ureq::ResponseExt;
 use crate::publish::{
     IndexPackInfo, IndexPayload, IndexVariantInfo, ManifestFileEntry, ManifestPayload, diff_files,
     iso_now_plus_days, read_existing_index, read_existing_manifest,
@@ -240,6 +241,12 @@ fn validate_draft_basic(draft: &DraftPack) -> Result<(), String> {
         if !SHA256_RE.is_match(&f.sha256) {
             return Err(format!("Invalid sha256 for '{}'", f.path));
         }
+        if let Some(ref u) = f.url
+            && !u.is_empty()
+        {
+            validate_public_base_url(u, false)
+                .map_err(|e| format!("Invalid url for '{}': {e}", f.path))?;
+        }
         if !seen.insert(f.path.to_ascii_lowercase()) {
             return Err(format!("Duplicate file path '{}'", f.path));
         }
@@ -252,6 +259,12 @@ fn validate_draft_basic(draft: &DraftPack) -> Result<(), String> {
             check_path(&ov.path).map_err(|e| format!("[{vn}] invalid overlay path '{}': {e}", ov.path))?;
             if !SHA256_RE.is_match(&ov.sha256) {
                 return Err(format!("[{vn}] invalid overlay sha256 for '{}'", ov.path));
+            }
+            if let Some(ref u) = ov.url
+                && !u.is_empty()
+            {
+                validate_public_base_url(u, false)
+                    .map_err(|e| format!("[{vn}] invalid overlay url for '{}': {e}", ov.path))?;
             }
         }
         if let Some(ref vc) = v.clean {
@@ -664,12 +677,17 @@ pub fn modrinth_resolve_version(
     let rel_path = format!("mods/{filename}");
     check_path(&rel_path).map_err(|e| format!("Modrinth filename '{filename}' invalid: {e}"))?;
 
-    // Stream from Modrinth CDN, verify SHA-512, compute SHA-256 + size
+    // Stream from Modrinth CDN, verify final URL & SHA-512, enforce size cap, compute SHA-256 + size
+    const MAX_MODRINTH_FILE_BYTES: u64 = 512 * 1024 * 1024; // 512 MiB cap
     let mut dl = agent
         .get(cdn_url)
         .header("User-Agent", USER_AGENT)
         .call()
         .map_err(|e| format!("download {cdn_url}: {e}"))?;
+    let final_uri = dl.get_uri().to_string();
+    if !final_uri.starts_with("https://cdn.modrinth.com/") {
+        return Err(format!("Modrinth CDN redirected to unexpected URL: {final_uri}"));
+    }
     let mut reader = dl.body_mut().as_reader();
     let mut h256 = Sha256::new();
     let mut h512 = Sha512::new();
@@ -682,9 +700,14 @@ pub fn modrinth_resolve_version(
         if n == 0 {
             break;
         }
+        size += n as u64;
+        if size > MAX_MODRINTH_FILE_BYTES {
+            return Err(format!(
+                "Modrinth file {filename} exceeds maximum size ({MAX_MODRINTH_FILE_BYTES} bytes)"
+            ));
+        }
         h256.update(&buf[..n]);
         h512.update(&buf[..n]);
-        size += n as u64;
     }
     let got_sha512 = hex::encode(h512.finalize());
     if !got_sha512.eq_ignore_ascii_case(expected_sha512) {
@@ -755,6 +778,48 @@ pub fn ingest_custom_draft_file(
         path: rel_path.to_string(),
         sha256,
         size: bytes.len() as u64,
+        url: None,
+        source: "blob".to_string(),
+        title: None,
+        modrinth_project_id: None,
+        modrinth_version_id: None,
+        environment: env,
+    })
+}
+
+/// Finalizes a streamed temp file into `data/blobs/<sha256>` without buffering it in RAM.
+pub fn ingest_custom_draft_file_from_path(
+    data_dir: &Path,
+    rel_path: &str,
+    tmp_path: &Path,
+    sha256: String,
+    size: u64,
+) -> Result<DraftFile, String> {
+    check_path(rel_path).map_err(|e| format!("Invalid path '{rel_path}': {e}"))?;
+    if !SHA256_RE.is_match(&sha256) {
+        return Err("Invalid sha256".into());
+    }
+    let blobs_dir = data_dir.join("blobs");
+    fs::create_dir_all(&blobs_dir).map_err(|e| format!("mkdir blobs: {e}"))?;
+
+    let dest = blobs_dir.join(&sha256);
+    if dest.exists() {
+        let _ = fs::remove_file(tmp_path);
+    } else {
+        fs::rename(tmp_path, &dest).map_err(|e| format!("rename blob: {e}"))?;
+        let _ = fsync_dir(&blobs_dir);
+    }
+
+    let env = if rel_path.to_ascii_lowercase().ends_with(".jar") {
+        crate::mods::read_mod_metadata(&dest).map(|m| m.environment)
+    } else {
+        None
+    };
+
+    Ok(DraftFile {
+        path: rel_path.to_string(),
+        sha256,
+        size,
         url: None,
         source: "blob".to_string(),
         title: None,
@@ -938,7 +1003,9 @@ pub fn export_unsigned_from_draft(
                 files: payload.files.len(),
                 bytes: total_bytes,
                 mrpack: None,
+                mrpack_sha256: None,
                 prism: None,
+                prism_sha256: None,
             },
         );
         manifests.push(UnsignedManifestProposal {
@@ -985,6 +1052,7 @@ pub fn export_unsigned_from_draft(
         generated: generated.clone(),
         expires: None,
         installer: old_index.as_ref().and_then(|i| i.installer.clone()),
+        installer_sha256: old_index.as_ref().and_then(|i| i.installer_sha256.clone()),
         packs: merged_packs,
     };
 
@@ -1019,6 +1087,7 @@ pub struct SignProposalOptions<'a> {
     pub server_override: Option<String>,
     pub token: Option<String>,
     pub signers: Vec<&'a HybridKeyPair>,
+    pub trusted_keys: Vec<HybridPublicKey>,
     pub yes: bool,
     pub insecure_dev: bool,
 }
@@ -1038,13 +1107,83 @@ pub fn run_sign_proposal(opts: SignProposalOptions<'_>) -> Result<(), String> {
     }
     let base_url = validate_public_base_url(&prop.base_url, opts.insecure_dev)?;
 
-    // Validate EVERY entry before showing review & signing (never blind-sign!)
+    // Validate EVERY entry in BOTH index_payload and manifests before review & signing (never blind-sign!)
+    if prop.index_payload.schema != 2 || prop.index_payload.revision < 1 {
+        return Err("index_payload has invalid schema or revision".into());
+    }
+    if let Some(ref inst_url) = prop.index_payload.installer {
+        let _ = validate_public_base_url(inst_url, opts.insecure_dev)
+            .map_err(|e| format!("index_payload.installer invalid: {e}"))?;
+    }
+    if let Some(ref sha) = prop.index_payload.installer_sha256
+        && !SHA256_RE.is_match(sha)
+    {
+        return Err(format!("index_payload.installer_sha256 invalid: '{sha}'"));
+    }
+    let mut index_pack_names = HashSet::new();
+    for p in &prop.index_payload.packs {
+        if !PACK_RE.is_match(&p.name) {
+            return Err(format!("index_payload: invalid pack name '{}'", p.name));
+        }
+        if !index_pack_names.insert(p.name.clone()) {
+            return Err(format!("index_payload: duplicate pack '{}'", p.name));
+        }
+        for (vn, vi) in &p.variants {
+            if !VARIANT_RE.is_match(vn) {
+                return Err(format!("index_payload: invalid variant '{}/{}'", p.name, vn));
+            }
+            let _ = validate_public_base_url(&vi.url, opts.insecure_dev)
+                .map_err(|e| format!("index_payload {}/{vn} url invalid: {e}", p.name))?;
+            if let Some(ref mr) = vi.mrpack {
+                let _ = validate_public_base_url(mr, opts.insecure_dev)
+                    .map_err(|e| format!("index_payload {}/{vn} mrpack url invalid: {e}", p.name))?;
+            }
+            if let Some(ref sha) = vi.mrpack_sha256
+                && !SHA256_RE.is_match(sha)
+            {
+                return Err(format!("index_payload {}/{vn} invalid mrpack_sha256", p.name));
+            }
+            if let Some(ref pr) = vi.prism {
+                let _ = validate_public_base_url(pr, opts.insecure_dev)
+                    .map_err(|e| format!("index_payload {}/{vn} prism url invalid: {e}", p.name))?;
+            }
+            if let Some(ref sha) = vi.prism_sha256
+                && !SHA256_RE.is_match(sha)
+            {
+                return Err(format!("index_payload {}/{vn} invalid prism_sha256", p.name));
+            }
+        }
+    }
+
     for m in &prop.manifests {
         if !PACK_RE.is_match(&m.pack) || !VARIANT_RE.is_match(&m.variant) {
             return Err(format!("invalid pack/variant '{}/{}'", m.pack, m.variant));
         }
         if m.payload.pack != m.pack || m.payload.variant != m.variant || m.payload.schema != 2 {
             return Err(format!("{}/{}: invalid schema or scope", m.pack, m.variant));
+        }
+        if m.payload.revision < 1 {
+            return Err(format!("{}/{}: revision must be >= 1", m.pack, m.variant));
+        }
+        // Verify manifest is consistently listed in index_payload
+        let idx_v = prop
+            .index_payload
+            .packs
+            .iter()
+            .find(|p| p.name == m.pack)
+            .and_then(|p| p.variants.get(&m.variant))
+            .ok_or_else(|| {
+                format!(
+                    "inconsistent proposal: manifest '{}/{}' is not listed in index_payload",
+                    m.pack, m.variant
+                )
+            })?;
+        let total_sz: u64 = m.payload.files.iter().map(|f| f.size).sum();
+        if idx_v.files != m.payload.files.len() || idx_v.bytes != total_sz {
+            return Err(format!(
+                "inconsistent proposal: index_payload count/bytes for {}/{} does not match manifest",
+                m.pack, m.variant
+            ));
         }
         let mut seen = HashSet::new();
         for f in &m.payload.files {
@@ -1057,6 +1196,25 @@ pub fn run_sign_proposal(opts: SignProposalOptions<'_>) -> Result<(), String> {
             }
             let _ = validate_public_base_url(&f.url, opts.insecure_dev)?;
         }
+        for c in &m.payload.clean {
+            check_path(c).map_err(|e| format!("{}/{}: bad clean folder '{c}': {e}", m.pack, m.variant))?;
+        }
+    }
+    for (p, v) in &prop.removed_variants {
+        if !PACK_RE.is_match(p) || !VARIANT_RE.is_match(v) {
+            return Err(format!("invalid removed_variant '{p}/{v}'"));
+        }
+        if prop.index_payload.packs.iter().find(|ip| &ip.name == p).and_then(|ip| ip.variants.get(v)).is_some() {
+            return Err(format!("inconsistent proposal: removed_variant '{p}/{v}' is still in index_payload"));
+        }
+    }
+    for p in &prop.removed_packs {
+        if !PACK_RE.is_match(p) {
+            return Err(format!("invalid removed_pack '{p}'"));
+        }
+        if prop.index_payload.packs.iter().any(|ip| &ip.name == p) {
+            return Err(format!("inconsistent proposal: removed_pack '{p}' is still in index_payload"));
+        }
     }
 
     // Print transparent human-readable review (so user verifies what they're signing!)
@@ -1067,6 +1225,42 @@ pub fn run_sign_proposal(opts: SignProposalOptions<'_>) -> Result<(), String> {
     println!("  Created by:  {} at {}", prop.created_by, prop.created_at);
     println!("  Base URL:    {base_url}");
     println!("  Index rev:   {}", prop.index_payload.revision);
+    println!(
+        "  Installer:   {}",
+        prop.index_payload
+            .installer
+            .as_deref()
+            .unwrap_or("(none)")
+    );
+    if let Some(ref isha) = prop.index_payload.installer_sha256 {
+        println!("  Inst SHA256: {isha}");
+    }
+    println!(
+        "  Index packs: {}",
+        if prop.index_payload.packs.is_empty() {
+            "(none)".to_string()
+        } else {
+            prop.index_payload
+                .packs
+                .iter()
+                .map(|p| {
+                    let vs: Vec<String> = p
+                        .variants
+                        .iter()
+                        .map(|(vn, vi)| {
+                            let host = url::Url::parse(&vi.url)
+                                .ok()
+                                .and_then(|u| u.host_str().map(ToString::to_string))
+                                .unwrap_or_else(|| "?".into());
+                            format!("{vn}({}f@{host})", vi.files)
+                        })
+                        .collect();
+                    format!("{} [{}]", p.name, vs.join(", "))
+                })
+                .collect::<Vec<_>>()
+                .join("; ")
+        }
+    );
     println!(
         "  Signing key: {}",
         opts.signers
@@ -1081,7 +1275,17 @@ pub fn run_sign_proposal(opts: SignProposalOptions<'_>) -> Result<(), String> {
     );
     println!("------------------------------------------------------------");
 
-    // Try fetching live remote manifests for an honest diff (non-fatal if offline)
+    // Build verification keyset (explicit --pub keys + local signer public keys)
+    let mut verify_keys = opts.trusted_keys.clone();
+    for s in &opts.signers {
+        if let Ok(pk) = s.to_public()
+            && !verify_keys.iter().any(|k| k.key_id == pk.key_id)
+        {
+            verify_keys.push(pk);
+        }
+    }
+
+    // Try fetching live remote manifests for a VERIFIED diff (never trust unsigned/unverified live manifests!)
     let agent = ureq::Agent::new_with_config(
         ureq::Agent::config_builder()
             .timeout_global(Some(Duration::from_secs(10)))
@@ -1117,7 +1321,7 @@ pub fn run_sign_proposal(opts: SignProposalOptions<'_>) -> Result<(), String> {
             }
         );
 
-        // Fetch existing live manifest to display diff
+        // Fetch existing live manifest and VERIFY its Ed25519+ML-DSA-87 signature before diffing
         let live_url = format!(
             "{}/packs/{}/{}/manifest.json",
             target_server.trim_end_matches('/'),
@@ -1129,12 +1333,21 @@ pub fn run_sign_proposal(opts: SignProposalOptions<'_>) -> Result<(), String> {
                 return None;
             }
             let env: crate::crypto::SignedEnvelope = r.body_mut().read_json().ok()?;
-            let bytes = base64::Engine::decode(
-                &base64::engine::general_purpose::STANDARD,
-                &env.payload_b64,
-            )
-            .ok()?;
-            serde_json::from_slice(&bytes).ok()
+            match verify_envelope(&env, CTX_MANIFEST, &verify_keys) {
+                Ok((bytes, _kid)) => {
+                    let parsed: ManifestPayload = serde_json::from_slice(&bytes).ok()?;
+                    if parsed.pack == m.pack && parsed.variant == m.variant {
+                        Some(parsed)
+                    } else {
+                        eprintln!("    WARNING: live manifest scope mismatch — showing ALL files instead of diff");
+                        None
+                    }
+                }
+                Err(e) => {
+                    eprintln!("    WARNING: live manifest signature NOT verified ({e}); pass --pub to verify — showing ALL files instead of diff");
+                    None
+                }
+            }
         });
         let (added, updated, removed) = diff_files(old_mf.as_ref(), &m.payload.files);
         let by_path: HashMap<&str, &ManifestFileEntry> =
@@ -1149,7 +1362,11 @@ pub fn run_sign_proposal(opts: SignProposalOptions<'_>) -> Result<(), String> {
         }
         for p in &updated {
             let f = by_path[p.as_str()];
-            println!("      ~ {p}  [sha256:{}…]", &f.sha256[..12]);
+            let host = url::Url::parse(&f.url)
+                .ok()
+                .and_then(|u| u.host_str().map(ToString::to_string))
+                .unwrap_or_default();
+            println!("      ~ {p}  [{} | sha256:{}…]", host, &f.sha256[..12]);
         }
         for p in &removed {
             println!("      - {p}");
@@ -1359,6 +1576,15 @@ pub fn fetch_loader_versions(loader: &str, minecraft: Option<&str>) -> Result<Ve
     }
     let agent = meta_agent();
     let mc = minecraft.map(str::trim).filter(|s| !s.is_empty());
+    if let Some(v) = mc
+        && (v.len() > 32
+            || !v
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '+' | '-'))
+            || v.contains(".."))
+    {
+        return Err(format!("Invalid Minecraft version '{v}'"));
+    }
 
     match kind.as_str() {
         "fabric" => {
@@ -1484,5 +1710,17 @@ pub fn fetch_loader_versions(loader: &str, minecraft: Option<&str>) -> Result<Ve
             Ok(out)
         }
         _ => Ok(Vec::new()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fetch_loader_versions_rejects_traversal() {
+        assert!(fetch_loader_versions("fabric", Some("../../etc/passwd")).is_err());
+        assert!(fetch_loader_versions("quilt", Some("1.21.1?foo=bar")).is_err());
+        assert!(fetch_loader_versions("fabric", Some("1.21.1/extra")).is_err());
     }
 }

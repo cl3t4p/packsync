@@ -2,7 +2,6 @@ package packsync;
 
 import java.io.IOException;
 import java.io.InputStream;
-import java.net.InetAddress;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
@@ -125,6 +124,7 @@ public final class Installer {
         String raw = new String(get(uri), StandardCharsets.UTF_8);
         SignedPayload.Verified verified = SignedPayload.verifyAndParseObject(
                 raw, SignedPayload.CTX_INDEX, SignedPayload.loadTrustedKeys());
+        checkIndexRevisionAntiRollback(uri, verified.revision);
         Map<String, Object> index = verified.object;
         List<Pack> packs = new ArrayList<>();
         for (Object o : (List<Object>) index.getOrDefault("packs", List.of())) {
@@ -142,7 +142,9 @@ public final class Installer {
                 Variant var = new Variant();
                 var.name = ve.getKey();
                 checkName("variant name", var.name);
-                var.url = uri.resolve((String) v.get("url")).toString();
+                URI resolved = uri.resolve((String) v.get("url"));
+                checkSecure(resolved);
+                var.url = resolved.toString();
                 if (v.get("files") instanceof Number n) var.files = n.longValue();
                 if (v.get("bytes") instanceof Number n) var.bytes = n.longValue();
                 pack.variants.add(var);
@@ -150,6 +152,35 @@ public final class Installer {
             if (pack.name != null && !pack.variants.isEmpty()) packs.add(pack);
         }
         return packs;
+    }
+
+    @SuppressWarnings("unchecked")
+    private static void checkIndexRevisionAntiRollback(URI indexUri, long revision) throws SecurityViolationException {
+        String key = indexUri.normalize().toString();
+        Path stateFile = Path.of(System.getProperty("user.home"), ".packsync", "index-revisions.json");
+        Map<String, Object> revs = new LinkedHashMap<>();
+        try {
+            if (Files.isRegularFile(stateFile)) {
+                Map<String, Object> loaded = Json.parseObject(Files.readString(stateFile, StandardCharsets.UTF_8));
+                revs.putAll(loaded);
+            }
+        } catch (IOException | IllegalArgumentException ignored) {
+        }
+        Object prevObj = revs.get(key);
+        if (prevObj instanceof Number n && revision < n.longValue()) {
+            throw new SecurityViolationException(
+                    "Index rollback detected for " + key + ": server offered revision " + revision
+                            + ", but this installation already verified revision " + n.longValue());
+        }
+        long best = prevObj instanceof Number n ? Math.max(n.longValue(), revision) : revision;
+        revs.put(key, best);
+        try {
+            Files.createDirectories(stateFile.getParent());
+            Path tmp = stateFile.resolveSibling("index-revisions.json.tmp");
+            Files.writeString(tmp, Json.write(revs), StandardCharsets.UTF_8);
+            Sync.moveWithRetry(tmp, stateFile);
+        } catch (IOException ignored) {
+        }
     }
 
     /** Names from the server become folder names and launcher settings: no separators, "..", spaces or line breaks. */
@@ -219,26 +250,53 @@ public final class Installer {
      * level goes into mods/. Files a previous offline install put there that the new zip no longer has are deleted;
      * other files (the player's own mods, worlds, options) are left alone.
      */
+    private static final int MAX_OFFLINE_ENTRIES = 20_000;
+    private static final long MAX_OFFLINE_ENTRY_BYTES = 512L * 1024 * 1024;
+    private static final long MAX_OFFLINE_TOTAL_BYTES = 4L * 1024 * 1024 * 1024;
+
     static int unpackZip(Path zip, Path game, Listener l) throws IOException {
         Path root = game.toAbsolutePath().normalize();
         List<String> written = new ArrayList<>();
+        long totalExtracted = 0L;
         try (ZipFile z = new ZipFile(zip.toFile())) {
             List<ZipEntry> entries = z.stream().filter(e -> !e.isDirectory()).map(e -> (ZipEntry) e).toList();
+            if (entries.size() > MAX_OFFLINE_ENTRIES) {
+                throw new IOException("Too many entries in " + zip.getFileName() + " (max " + MAX_OFFLINE_ENTRIES + ")");
+            }
             int done = 0;
             l.progress(0, entries.size());
+            byte[] buf = new byte[64 * 1024];
             for (ZipEntry e : entries) {
                 String name = e.getName().replace('\\', '/');
                 if (!name.contains("/") && name.toLowerCase(Locale.ROOT).endsWith(".jar")) name = "mods/" + name;
                 Path out = root.resolve(name).normalize();
                 if (!out.startsWith(root) || out.equals(root) || name.startsWith("/") || name.contains(":"))
                     throw new IOException("Unsafe path in " + zip.getFileName() + ": " + e.getName());
+                String relPosix = root.relativize(out).toString().replace('\\', '/');
+                String firstSeg = relPosix.split("/", 2)[0];
+                if (firstSeg.equalsIgnoreCase(".packsync")) {
+                    throw new IOException("Reserved .packsync path in " + zip.getFileName() + ": " + e.getName());
+                }
                 Files.createDirectories(out.getParent());
                 Path tmp = out.resolveSibling(out.getFileName() + ".packsync-tmp");
-                try (InputStream in = z.getInputStream(e)) {
-                    Files.copy(in, tmp, StandardCopyOption.REPLACE_EXISTING);
+                long entryBytes = 0L;
+                try (InputStream in = z.getInputStream(e);
+                     var fos = Files.newOutputStream(tmp)) {
+                    int n;
+                    while ((n = in.read(buf)) > 0) {
+                        entryBytes += n;
+                        totalExtracted += n;
+                        if (entryBytes > MAX_OFFLINE_ENTRY_BYTES || totalExtracted > MAX_OFFLINE_TOTAL_BYTES) {
+                            throw new IOException("Zip entry exceeds maximum extraction size: " + e.getName());
+                        }
+                        fos.write(buf, 0, n);
+                    }
+                } catch (IOException ex) {
+                    try { Files.deleteIfExists(tmp); } catch (IOException ignored) { }
+                    throw ex;
                 }
-                Files.move(tmp, out, StandardCopyOption.REPLACE_EXISTING);
-                written.add(root.relativize(out).toString().replace('\\', '/'));
+                Sync.moveWithRetry(tmp, out);
+                written.add(relPosix);
                 l.progress(++done, entries.size());
             }
         }
@@ -641,7 +699,7 @@ public final class Installer {
         try {
             Path jar = tmp.resolve("installer.jar");
             l.log("Downloading " + url);
-            Files.write(jar, get(URI.create(url)));
+            Files.write(jar, get(URI.create(url), 128 * 1024 * 1024));
             String id = versionIdOf(jar);
             if (Files.exists(mc.resolve("versions").resolve(id).resolve(id + ".json"))) {
                 l.log(id + " is already installed");
@@ -671,8 +729,11 @@ public final class Installer {
             ZipEntry e = z.getEntry("version.json");
             if (e == null) throw new IOException("Not a Forge/NeoForge installer (no version.json)");
             try (InputStream in = z.getInputStream(e)) {
-                Object id = Json.parseObject(new String(in.readAllBytes(), StandardCharsets.UTF_8)).get("id");
-                if (!(id instanceof String s) || s.isBlank()) throw new IOException("version.json has no id");
+                byte[] raw = Sync.readBounded(in, 4 * 1024 * 1024, "version.json");
+                Object id = Json.parseObject(new String(raw, StandardCharsets.UTF_8)).get("id");
+                if (!(id instanceof String s) || s.isBlank() || s.contains("/") || s.contains("\\")
+                        || s.contains("..") || s.chars().anyMatch(c -> c < 0x20))
+                    throw new IOException("version.json has invalid id");
                 return s;
             }
         }
@@ -987,14 +1048,28 @@ public final class Installer {
     }
 
     static byte[] get(URI uri) throws IOException, InterruptedException {
+        return get(uri, 32 * 1024 * 1024);
+    }
+
+    static byte[] get(URI uri, int maxBytes) throws IOException, InterruptedException {
         HttpRequest req = HttpRequest.newBuilder(uri)
                 .header("User-Agent", "packsync/" + Main.VERSION)
                 .header("Cache-Control", "no-cache")
                 .timeout(Duration.ofSeconds(120))
                 .GET().build();
-        HttpResponse<byte[]> r = HTTP.send(req, HttpResponse.BodyHandlers.ofByteArray());
-        if (r.statusCode() != 200) throw new IOException("HTTP " + r.statusCode() + " for " + uri);
-        return r.body();
+        HttpResponse<InputStream> r = HTTP.send(req, HttpResponse.BodyHandlers.ofInputStream());
+        if (r.statusCode() != 200) {
+            r.body().close();
+            throw new IOException("HTTP " + r.statusCode() + " for " + uri);
+        }
+        var cl = r.headers().firstValueAsLong("Content-Length");
+        if (cl.isPresent() && cl.getAsLong() > maxBytes) {
+            r.body().close();
+            throw new SecurityViolationException("Response exceeds maximum allowed size (" + maxBytes + " bytes): " + uri);
+        }
+        try (InputStream in = r.body()) {
+            return Sync.readBounded(in, maxBytes, uri.toString());
+        }
     }
 
     private static void deleteTree(Path dir) {

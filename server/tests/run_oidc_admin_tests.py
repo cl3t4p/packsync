@@ -203,7 +203,14 @@ def oidc_login(opener, server_url: str):
     return st3, hdrs3, body3
 
 
-def start_server(data: Path, port: int, pub_keys: Path, idp: MockAuthentikIdP, key_bindings: str | None = None):
+def start_server(
+    data: Path,
+    port: int,
+    pub_keys: Path,
+    idp: MockAuthentikIdP,
+    key_bindings: str | None = None,
+    allow_key_management: bool = False,
+):
     cmd = [
         str(SRV), "serve",
         "--data", str(data),
@@ -219,6 +226,8 @@ def start_server(data: Path, port: int, pub_keys: Path, idp: MockAuthentikIdP, k
     ]
     if key_bindings:
         cmd += ["--key-bindings", key_bindings]
+    if allow_key_management:
+        cmd += ["--allow-key-management"]
     proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     for _ in range(60):
         try:
@@ -379,7 +388,7 @@ def main():
         print("[7] Bob mints CLI token and pushes an update signed with Bob's separate key...")
         idp.put_groups_in_userinfo_only = False
         idp.next_user = {"sub": "bob-sub", "preferred_username": "bob", "email": "bob@example.com", "groups": ["packsync-maintainers"]}
-        _, op_bob = make_opener()
+        cj_bob, op_bob = make_opener()
         st, hdrs, _ = oidc_login(op_bob, base)
         assert st in (302, 307) and hdrs["location"] == "/admin"
         st, _, me_bob_b = req_raw(op_bob, f"{base}/api/admin/me")
@@ -623,13 +632,26 @@ def main():
         st, _, sr2 = req_raw(op_bob, f"{base}/api/admin/packs/search?q=custommod")
         assert st == 200 and json.loads(sr2)["hits"] == []
 
-        # 12. Dynamic Public Key Management from Admin UI (add Charlie -> verify -> download -> remove)
-        print("[12] Testing dynamic public key add/download/remove from Admin UI...")
+        # 12. Dynamic Public Key Management guard (disabled by default; opt-in with --allow-key-management)
+        print("[12] Testing key management disabled by default + opt-in with --allow-key-management...")
         key_charlie = tmp / "charlie.key"
         pub_charlie = tmp / "charlie-pub.json"
         run([str(SRV), "keygen", "--out", str(key_charlie), "--pub-out", str(pub_charlie),
              "--label", "charlie", "--passphrase-env", "PACKSYNC_TEST_PASS"])
         charlie_kid = json.loads(pub_charlie.read_text())["keys"][0]["key_id"]
+
+        # Default server MUST refuse runtime key mutations with 403
+        st, _, add_blocked = req_raw(
+            op_bob, f"{base}/api/admin/keys", method="POST",
+            data=json.dumps({"key_json": pub_charlie.read_text(), "label": "charlie-ui"}).encode(),
+            headers={"Content-Type": "application/json", "X-CSRF-Token": csrf_bob},
+        )
+        assert st == 403 and b"disabled" in add_blocked, (st, add_blocked)
+
+        # Restart with --allow-key-management and verify OIDC session can add/download/remove
+        srv.terminate()
+        srv.wait(timeout=5)
+        srv = start_server(data, port, pub_bundle, idp, key_bindings=f"alice={alice_kid},bob={bob_kid}", allow_key_management=True)
 
         st, _, add_r = req_raw(
             op_bob, f"{base}/api/admin/keys", method="POST",
@@ -647,7 +669,87 @@ def main():
         )
         assert st == 200, (st, rm_r)
 
-        print("\nALL 12 OIDC + ADMIN UI + PACK BUILDER + FTS5 + KEY MGMT TESTS PASSED!")
+        # 13. Security regression tests (XSS escaping, CSP/headers, CLI token scoping, signed aux files, logout revocation, loader SSRF, offline sign index validation)
+        print("[13] Running security regression tests (XSS, headers, CLI token scope, signed aux files, logout revocation, offline sign)...")
+
+        # 13a. Reflected XSS in /auth/callback is HTML-escaped and carries strict CSP + X-Frame-Options
+        xss_url = f"{base}/auth/callback?error=" + urllib.parse.quote("<script>alert(1)</script>") + "&error_description=" + urllib.parse.quote("<img src=x onerror=alert(2)>")
+        st, hdrs, body = req_raw(op_anon, xss_url)
+        assert st == 403, st
+        assert b"<script>" not in body and b"&lt;script&gt;" in body, body
+        assert b"<img " not in body and b"&lt;img " in body, body
+        assert hdrs.get("x-frame-options") == "DENY", hdrs
+        assert "default-src 'none'" in hdrs.get("content-security-policy", ""), hdrs
+
+        # 13b. Tampered packsync-installer.jar inside validly signed .psbundle MUST be rejected!
+        fresh_inst_b = tmp / "fresh_inst.psbundle"
+        run([
+            str(SRV), "bundle", str(pack1),
+            "--base-url", base, "--server", base,
+            "--key", str(key_bob), "--pub", str(pub_bundle),
+            "--client-jar", str(JAR), "--out", str(fresh_inst_b),
+            "--passphrase-env", "PACKSYNC_TEST_PASS",
+        ])
+        tampered_inst_b = tmp / "tampered_inst.psbundle"
+        with zipfile.ZipFile(fresh_inst_b) as zin, zipfile.ZipFile(tampered_inst_b, "w") as zout:
+            for item in zin.infolist():
+                d = zin.read(item.filename)
+                if item.filename == "packsync-installer.jar":
+                    d = d + b"EVIL"
+                zout.writestr(item, d)
+        st, _, err_inst = req_raw(
+            op_bob, f"{base}/api/admin/bundle/preview", method="POST",
+            data=tampered_inst_b.read_bytes(),
+            headers={"Content-Type": "application/octet-stream", "X-CSRF-Token": csrf_bob},
+        )
+        assert st == 400 and b"SHA-256 mismatch" in err_inst, (st, err_inst)
+
+        # 13c. CLI token scoping: allowed on blobs/check & status, FORBIDDEN on keys/gc/drafts/tokens/bundle
+        st, _, tok2_b = req_raw(
+            op_bob, f"{base}/api/admin/tokens", method="POST",
+            data=json.dumps({"label": "scope-test", "ttl_mins": 15}).encode(),
+            headers={"Content-Type": "application/json", "X-CSRF-Token": csrf_bob},
+        )
+        assert st == 200
+        scoped_tok = json.loads(tok2_b)["token"]
+        cli_hdr = {"Authorization": f"Bearer {scoped_tok}", "Content-Type": "application/json"}
+        st, _, _ = req_raw(op_anon, f"{base}/api/admin/blobs/check", method="POST", data=b'{"hashes":[]}', headers=cli_hdr)
+        assert st == 200, st
+        for forbidden_method, forbidden_path, payload in [
+            ("POST", "/api/admin/keys", json.dumps({"key_json": pub_charlie.read_text()}).encode()),
+            ("POST", "/api/admin/gc", b'{"grace_secs":3600,"dry_run":true}'),
+            ("GET", "/api/admin/drafts", None),
+            ("POST", "/api/admin/tokens", b'{"label":"nested"}'),
+            ("POST", "/api/admin/bundle/preview", b"not-a-zip"),
+        ]:
+            st, _, fb = req_raw(op_anon, f"{base}{forbidden_path}", method=forbidden_method, data=payload, headers=cli_hdr)
+            assert st == 403, f"Expected 403 for CLI token on {forbidden_method} {forbidden_path}, got {st}: {fb}"
+
+        # 13d. Path traversal in /api/admin/versions/loader rejected with 400
+        st, _, _ = req_raw(op_bob, f"{base}/api/admin/versions/loader?loader=fabric&minecraft=../../etc")
+        assert st == 400, st
+
+        # 13e. Offline `sign` rejects tampered index_payload (javascript: URL)
+        bad_prop = json.loads(unsigned_path.read_text())
+        bad_prop["index_payload"]["installer"] = "javascript:alert(1)"
+        bad_prop_path = tmp / "bad_prop.psunsigned"
+        bad_prop_path.write_text(json.dumps(bad_prop))
+        r_bad_sign = run(
+            [str(SRV), "sign", str(bad_prop_path), "--key", str(key_bob), "--pub", str(pub_bundle),
+             "--yes", "--passphrase-env", "PACKSYNC_TEST_PASS"],
+            check=False,
+        )
+        assert r_bad_sign.returncode != 0, "sign MUST reject javascript: URL in index_payload"
+
+        # 13f. Server-side session revocation on /auth/logout: replaying saved cookie returns 401!
+        saved_cookie = "; ".join(f"{c.name}={c.value}" for c in cj_bob if c.name == "packsync_session")
+        assert saved_cookie, "expected packsync_session cookie"
+        st, _, _ = req_raw(op_bob, f"{base}/auth/logout", method="POST", headers={"X-CSRF-Token": csrf_bob})
+        assert st == 200, st
+        st, _, _ = req_raw(op_anon, f"{base}/api/admin/me", headers={"Cookie": saved_cookie})
+        assert st == 401, f"Stolen cookie after logout MUST be rejected with 401, got {st}"
+
+        print("\nALL 13 OIDC + ADMIN UI + PACK BUILDER + FTS5 + KEY MGMT + SECURITY REGRESSION TESTS PASSED!")
     finally:
         if srv is not None:
             srv.terminate()

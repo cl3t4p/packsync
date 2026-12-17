@@ -333,14 +333,16 @@ impl HybridKeyPair {
             return Err("decrypted private key has unexpected length".into());
         }
 
-        let ed_seed: [u8; ED25519_SK_LEN] = pt[..ED25519_SK_LEN].try_into().unwrap();
+        let ed_seed: Zeroizing<[u8; ED25519_SK_LEN]> =
+            Zeroizing::new(pt[..ED25519_SK_LEN].try_into().unwrap());
         let ed_sk = SigningKey::from_bytes(&ed_seed);
         if ed_sk.verifying_key().to_bytes() != ed_pk {
             return Err("decrypted Ed25519 key does not match public key".into());
         }
-        let ml_sk_arr: [u8; MLDSA87_SK_LEN] = pt[ED25519_SK_LEN..].try_into().unwrap();
+        let ml_sk_arr: Zeroizing<[u8; MLDSA87_SK_LEN]> =
+            Zeroizing::new(pt[ED25519_SK_LEN..].try_into().unwrap());
         // Validate ML-DSA secret key structure
-        let _ = ml_dsa_87::PrivateKey::try_from_bytes(ml_sk_arr)
+        let _ = ml_dsa_87::PrivateKey::try_from_bytes(*ml_sk_arr)
             .map_err(|e| format!("invalid ML-DSA-87 secret key: {e}"))?;
 
         Ok(Self {
@@ -357,12 +359,13 @@ impl HybridKeyPair {
         let framed = ed25519_framed(ctx, payload)?;
         let ed_sig = self.ed_sk.sign(&framed);
 
-        let ml_sk_arr: [u8; MLDSA87_SK_LEN] = self
-            .ml_sk_bytes
-            .as_slice()
-            .try_into()
-            .map_err(|_| "internal ML-DSA-87 key length error".to_string())?;
-        let ml_sk = ml_dsa_87::PrivateKey::try_from_bytes(ml_sk_arr)
+        let ml_sk_arr: Zeroizing<[u8; MLDSA87_SK_LEN]> = Zeroizing::new(
+            self.ml_sk_bytes
+                .as_slice()
+                .try_into()
+                .map_err(|_| "internal ML-DSA-87 key length error".to_string())?,
+        );
+        let ml_sk = ml_dsa_87::PrivateKey::try_from_bytes(*ml_sk_arr)
             .map_err(|e| format!("ML-DSA-87 sk decode: {e}"))?;
         let ml_sig = ml_sk
             .try_sign(payload, ctx.as_bytes())
@@ -493,6 +496,17 @@ pub fn verify_envelope(
     ctx: &str,
     trusted: &[HybridPublicKey],
 ) -> Result<(Vec<u8>, String), String> {
+    verify_envelope_for_key(envelope, ctx, trusted, None)
+}
+
+/// Verifies a signed envelope against `trusted` keys, optionally requiring a specific `required_key_id`
+/// (which also handles dual-signed envelopes during key rotation cleanly).
+pub fn verify_envelope_for_key(
+    envelope: &SignedEnvelope,
+    ctx: &str,
+    trusted: &[HybridPublicKey],
+    required_key_id: Option<&str>,
+) -> Result<(Vec<u8>, String), String> {
     if envelope.format != ENVELOPE_FORMAT {
         return Err(format!("unsupported envelope format '{}'", envelope.format));
     }
@@ -503,13 +517,28 @@ pub fn verify_envelope(
         return Err("signed envelope has no signatures".into());
     }
     let mut last_err = "no signature matched a trusted key".to_string();
+    let mut verified_other_key: Option<String> = None;
     for sig in &envelope.signatures {
         if let Some(pk) = trusted.iter().find(|k| k.key_id == sig.key_id) {
             match pk.verify_entry(&payload, ctx, sig) {
-                Ok(()) => return Ok((payload, pk.key_id.clone())),
+                Ok(()) => {
+                    if let Some(req) = required_key_id {
+                        if pk.key_id.eq_ignore_ascii_case(req) {
+                            return Ok((payload, pk.key_id.clone()));
+                        }
+                        verified_other_key = Some(pk.key_id.clone());
+                    } else {
+                        return Ok((payload, pk.key_id.clone()));
+                    }
+                }
                 Err(e) => last_err = format!("key {}: {e}", sig.key_id),
             }
         }
+    }
+    if let (Some(req), Some(other)) = (required_key_id, verified_other_key) {
+        return Err(format!(
+            "signed by key '{other}', but your account is bound to key '{req}'"
+        ));
     }
     Err(last_err)
 }

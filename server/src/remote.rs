@@ -1,6 +1,6 @@
 use crate::crypto::{
     CTX_INDEX, CTX_MANIFEST, HybridKeyPair, HybridPublicKey, SignedEnvelope, sign_envelope,
-    verify_envelope,
+    verify_envelope, verify_envelope_for_key,
 };
 use crate::external::resolve_external_urls;
 use crate::mods::check_mods;
@@ -26,7 +26,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::{self, File};
-use std::io::{Cursor, Read, Write};
+use std::io::{Cursor, Read, Seek, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 use zip::write::SimpleFileOptions;
@@ -98,16 +98,21 @@ pub struct ReleasePreview {
     pub launcher_bundles: usize,
 }
 
+const MAX_BUNDLE_ENTRIES: usize = 20_000;
+const MAX_META_ENTRY_BYTES: u64 = 32 * 1024 * 1024; // 32 MiB for bundle.json / index.json / manifest.json
+const MAX_BLOB_ENTRY_BYTES: u64 = 512 * 1024 * 1024; // 512 MiB per blob or aux file
+const MAX_TOTAL_UNCOMPRESSED_BYTES: u64 = 2 * 1024 * 1024 * 1024; // 2 GiB total decompressed cap
+
 struct VerifiedBundle {
     meta: BundleMeta,
     index_envelope: SignedEnvelope,
     index_payload: IndexPayload,
     index_key_id: String,
     manifests: Vec<(String, String, SignedEnvelope, ManifestPayload, String)>,
-    /// Verified blobs from bundle: sha256 -> raw bytes
-    blobs: HashMap<String, Vec<u8>>,
-    /// Optional auxiliary files (mrpack, prism.zip, packsync-installer.jar)
-    aux_files: Vec<(PathBuf, Vec<u8>)>,
+    /// Verified blob zip entry names & sizes: (sha256, zip_entry_name)
+    blob_entries: Vec<(String, String)>,
+    /// Verified auxiliary files (mrpack, prism.zip, packsync-installer.jar): (rel_dest_path, zip_entry_name)
+    aux_entries: Vec<(PathBuf, String)>,
     preview: ReleasePreview,
 }
 
@@ -129,13 +134,80 @@ fn check_not_expired(expires: Option<&str>, what: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn check_key_binding(required_key_id: Option<&str>, signer_key_id: &str, what: &str) -> Result<(), String> {
-    if let Some(req) = required_key_id
-        && !req.eq_ignore_ascii_case(signer_key_id)
+fn check_http_url(raw: &str, what: &str) -> Result<(), String> {
+    let parsed = url::Url::parse(raw).map_err(|e| format!("{what}: invalid URL '{raw}': {e}"))?;
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| format!("{what}: URL '{raw}' has no host"))?;
+    let is_local = host.eq_ignore_ascii_case("localhost")
+        || host == "127.0.0.1"
+        || host == "[::1]"
+        || host == "::1";
+    match parsed.scheme() {
+        "https" => Ok(()),
+        "http" if is_local => Ok(()),
+        "http" => Err(format!(
+            "{what}: refusing non-HTTPS URL '{raw}' (only https:// or loopback http:// allowed)"
+        )),
+        other => Err(format!("{what}: disallowed URL scheme '{other}' in '{raw}'")),
+    }
+}
+
+fn validate_index_payload(idx: &IndexPayload) -> Result<(), String> {
+    if idx.schema != 2 {
+        return Err(format!("packs/index.json: unsupported schema {}", idx.schema));
+    }
+    if idx.revision < 1 {
+        return Err("packs/index.json: revision must be >= 1".into());
+    }
+    check_not_expired(idx.expires.as_deref(), "packs/index.json")?;
+    if let Some(ref inst) = idx.installer {
+        check_http_url(inst, "packs/index.json installer")?;
+    }
+    if let Some(ref sha) = idx.installer_sha256
+        && !SHA256_RE.is_match(sha)
     {
-        return Err(format!(
-            "{what}: signed by key '{signer_key_id}', but your account is bound to key '{req}'"
-        ));
+        return Err(format!("packs/index.json: invalid installer_sha256 '{sha}'"));
+    }
+    let mut seen_packs = HashSet::new();
+    for p in &idx.packs {
+        if !PACK_RE.is_match(&p.name) {
+            return Err(format!("packs/index.json: invalid pack name '{}'", p.name));
+        }
+        if !seen_packs.insert(p.name.clone()) {
+            return Err(format!("packs/index.json: duplicate pack '{}'", p.name));
+        }
+        for (vn, vi) in &p.variants {
+            if !VARIANT_RE.is_match(vn) {
+                return Err(format!(
+                    "packs/index.json: invalid variant name '{}/{}'",
+                    p.name, vn
+                ));
+            }
+            check_http_url(&vi.url, &format!("packs/index.json {}/{vn} url", p.name))?;
+            if let Some(ref mr) = vi.mrpack {
+                check_http_url(mr, &format!("packs/index.json {}/{vn} mrpack", p.name))?;
+            }
+            if let Some(ref sha) = vi.mrpack_sha256
+                && !SHA256_RE.is_match(sha)
+            {
+                return Err(format!(
+                    "packs/index.json: invalid mrpack_sha256 for '{}/{vn}'",
+                    p.name
+                ));
+            }
+            if let Some(ref pr) = vi.prism {
+                check_http_url(pr, &format!("packs/index.json {}/{vn} prism", p.name))?;
+            }
+            if let Some(ref sha) = vi.prism_sha256
+                && !SHA256_RE.is_match(sha)
+            {
+                return Err(format!(
+                    "packs/index.json: invalid prism_sha256 for '{}/{vn}'",
+                    p.name
+                ));
+            }
+        }
     }
     Ok(())
 }
@@ -176,6 +248,7 @@ fn validate_manifest_payload(
         if !SHA256_RE.is_match(&f.sha256) {
             return Err(format!("{pack}/{variant}: bad sha256 for '{}'", f.path));
         }
+        check_http_url(&f.url, &format!("{pack}/{variant} file '{}'", f.path))?;
         if !seen.insert(f.path.to_ascii_lowercase()) {
             return Err(format!("{pack}/{variant}: duplicate path '{}'", f.path));
         }
@@ -186,8 +259,70 @@ fn validate_manifest_payload(
     Ok(())
 }
 
-fn verify_bundle_internal(
-    bundle_bytes: &[u8],
+fn read_limited_bytes<R: Read>(mut reader: R, max_bytes: u64, what: &str) -> Result<Vec<u8>, String> {
+    let mut buf = Vec::new();
+    reader
+        .by_ref()
+        .take(max_bytes + 1)
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("read {what}: {e}"))?;
+    if buf.len() as u64 > max_bytes {
+        return Err(format!(
+            "{what} exceeds maximum uncompressed size limit ({max_bytes} bytes)"
+        ));
+    }
+    Ok(buf)
+}
+
+fn hash_limited_stream<R: Read>(
+    mut reader: R,
+    max_bytes: u64,
+    total_budget: &mut u64,
+    what: &str,
+) -> Result<(String, u64), String> {
+    let mut h = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    let mut size = 0u64;
+    loop {
+        let n = reader
+            .read(&mut buf)
+            .map_err(|e| format!("read {what}: {e}"))?;
+        if n == 0 {
+            break;
+        }
+        size += n as u64;
+        if size > max_bytes {
+            return Err(format!(
+                "{what} exceeds maximum uncompressed size ({max_bytes} bytes)"
+            ));
+        }
+        *total_budget = total_budget
+            .checked_add(n as u64)
+            .ok_or_else(|| "bundle uncompressed size overflow".to_string())?;
+        if *total_budget > MAX_TOTAL_UNCOMPRESSED_BYTES {
+            return Err(format!(
+                "bundle total uncompressed size exceeds limit ({MAX_TOTAL_UNCOMPRESSED_BYTES} bytes)"
+            ));
+        }
+        h.update(&buf[..n]);
+    }
+    Ok((hex::encode(h.finalize()), size))
+}
+
+fn read_zip_entry_opt<R: Read + Seek>(
+    z: &mut ZipArchive<R>,
+    name: &str,
+    max_bytes: u64,
+) -> Result<Option<Vec<u8>>, String> {
+    match z.by_name(name) {
+        Ok(f) => Ok(Some(read_limited_bytes(f, max_bytes, &format!("'{name}' from zip"))?)),
+        Err(zip::result::ZipError::FileNotFound) => Ok(None),
+        Err(e) => Err(format!("open '{name}' from zip: {e}")),
+    }
+}
+
+fn verify_bundle_reader<R: Read + Seek>(
+    z: &mut ZipArchive<R>,
     data_dir: &Path,
     trusted_keys: &[HybridPublicKey],
     required_key_id: Option<&str>,
@@ -195,10 +330,14 @@ fn verify_bundle_internal(
     if trusted_keys.is_empty() {
         return Err("server has no trusted public keys configured".into());
     }
-    let mut z = ZipArchive::new(Cursor::new(bundle_bytes))
-        .map_err(|e| format!("invalid .psbundle archive: {e}"))?;
+    if z.len() > MAX_BUNDLE_ENTRIES {
+        return Err(format!(
+            "bundle contains too many zip entries ({} > {MAX_BUNDLE_ENTRIES})",
+            z.len()
+        ));
+    }
 
-    let meta_bytes = read_zip_entry_opt(&mut z, "bundle.json")?
+    let meta_bytes = read_zip_entry_opt(z, "bundle.json", MAX_META_ENTRY_BYTES)?
         .ok_or_else(|| "bundle missing bundle.json".to_string())?;
     let meta: BundleMeta = serde_json::from_slice(&meta_bytes)
         .map_err(|e| format!("parse bundle.json: {e}"))?;
@@ -209,20 +348,17 @@ fn verify_bundle_internal(
         return Err(format!("unsupported bundle action '{}'", meta.action));
     }
 
-    // 1. Verify signed packs/index.json
-    let idx_raw = read_zip_entry_opt(&mut z, "packs/index.json")?
+    // 1. Verify signed packs/index.json (with key binding aware dual-signature verification)
+    let idx_raw = read_zip_entry_opt(z, "packs/index.json", MAX_META_ENTRY_BYTES)?
         .ok_or_else(|| "bundle missing packs/index.json".to_string())?;
     let index_envelope: SignedEnvelope = serde_json::from_slice(&idx_raw)
         .map_err(|e| format!("parse packs/index.json envelope: {e}"))?;
-    let (idx_bytes, index_key_id) = verify_envelope(&index_envelope, CTX_INDEX, trusted_keys)
-        .map_err(|e| format!("packs/index.json signature INVALID: {e}"))?;
-    check_key_binding(required_key_id, &index_key_id, "packs/index.json")?;
+    let (idx_bytes, index_key_id) =
+        verify_envelope_for_key(&index_envelope, CTX_INDEX, trusted_keys, required_key_id)
+            .map_err(|e| format!("packs/index.json signature INVALID: {e}"))?;
     let index_payload: IndexPayload = serde_json::from_slice(&idx_bytes)
         .map_err(|e| format!("parse packs/index.json payload: {e}"))?;
-    if index_payload.schema != 2 {
-        return Err(format!("packs/index.json: unsupported schema {}", index_payload.schema));
-    }
-    check_not_expired(index_payload.expires.as_deref(), "packs/index.json")?;
+    validate_index_payload(&index_payload)?;
 
     let old_index = read_existing_index(&data_dir.join("packs/index.json"));
     let old_idx_rev = old_index.as_ref().map(|i| i.revision).unwrap_or(0);
@@ -233,31 +369,32 @@ fn verify_bundle_internal(
         ));
     }
 
-    // 2. Scan all entries in the zip strictly (reject unknown/traversal paths)
-    let mut blobs: HashMap<String, Vec<u8>> = HashMap::new();
+    // 2. Scan all entries in the zip strictly (bounded decompression; stream-hash blobs without buffering in RAM)
+    let mut total_uncompressed: u64 = (meta_bytes.len() + idx_raw.len()) as u64;
+    let mut blob_sizes: HashMap<String, u64> = HashMap::new();
+    let mut blob_entries: Vec<(String, String)> = Vec::new();
     let mut manifest_entries: Vec<(String, String, Vec<u8>)> = Vec::new();
-    let mut aux_files: Vec<(PathBuf, Vec<u8>)> = Vec::new();
-    let mut has_installer_jar = false;
-    let mut launcher_bundles = 0usize;
+    // (dest_rel_path, zip_name, actual_sha256, aux_kind)
+    let mut aux_candidates: Vec<(PathBuf, String, String, Option<(String, String, String)>)> = Vec::new();
+    let mut seen_zip_names = HashSet::new();
 
     for i in 0..z.len() {
-        let mut entry = z
+        let entry = z
             .by_index(i)
             .map_err(|e| format!("read zip entry {i}: {e}"))?;
         if entry.is_dir() {
             continue;
         }
         let name = entry.name().to_string();
+        if !seen_zip_names.insert(name.clone()) {
+            return Err(format!("duplicate entry in bundle: '{name}'"));
+        }
         if name == "bundle.json" || name == "packs/index.json" {
             continue;
         }
         if name.contains("..") || name.starts_with('/') || name.contains('\\') {
             return Err(format!("unsafe path inside bundle: '{name}'"));
         }
-        let mut buf = Vec::new();
-        entry
-            .read_to_end(&mut buf)
-            .map_err(|e| format!("read '{name}' from bundle: {e}"))?;
 
         let parts: Vec<&str> = name.split('/').collect();
         if parts.len() == 2 && parts[0] == "blobs" {
@@ -265,13 +402,19 @@ fn verify_bundle_internal(
             if !SHA256_RE.is_match(sha) {
                 return Err(format!("invalid blob name in bundle: '{name}'"));
             }
-            let actual = hex::encode(Sha256::digest(&buf));
+            let (actual, sz) = hash_limited_stream(
+                entry,
+                MAX_BLOB_ENTRY_BYTES,
+                &mut total_uncompressed,
+                &format!("bundle blob '{name}'"),
+            )?;
             if actual != sha {
                 return Err(format!(
                     "CORRUPT BLOB in bundle: blobs/{sha} actually hashes to {actual}"
                 ));
             }
-            blobs.insert(sha.to_string(), buf);
+            blob_sizes.insert(sha.to_string(), sz);
+            blob_entries.push((sha.to_string(), name));
         } else if parts.len() == 4
             && parts[0] == "packs"
             && PACK_RE.is_match(parts[1])
@@ -279,17 +422,47 @@ fn verify_bundle_internal(
         {
             match parts[3] {
                 "manifest.json" => {
+                    let buf = read_limited_bytes(
+                        entry,
+                        MAX_META_ENTRY_BYTES,
+                        &format!("manifest '{name}'"),
+                    )?;
+                    total_uncompressed = total_uncompressed
+                        .checked_add(buf.len() as u64)
+                        .ok_or_else(|| "bundle uncompressed size overflow".to_string())?;
+                    if total_uncompressed > MAX_TOTAL_UNCOMPRESSED_BYTES {
+                        return Err("bundle total uncompressed size exceeds limit".into());
+                    }
                     manifest_entries.push((parts[1].to_string(), parts[2].to_string(), buf));
                 }
                 "pack.mrpack" | "prism.zip" => {
-                    launcher_bundles += 1;
-                    aux_files.push((PathBuf::from(&name), buf));
+                    let (actual, _) = hash_limited_stream(
+                        entry,
+                        MAX_BLOB_ENTRY_BYTES,
+                        &mut total_uncompressed,
+                        &format!("launcher bundle '{name}'"),
+                    )?;
+                    aux_candidates.push((
+                        PathBuf::from(&name),
+                        name.clone(),
+                        actual,
+                        Some((
+                            parts[1].to_string(),
+                            parts[2].to_string(),
+                            parts[3].to_string(),
+                        )),
+                    ));
                 }
                 _ => return Err(format!("unexpected file in bundle: '{name}'")),
             }
         } else if name == "packsync-installer.jar" {
-            has_installer_jar = true;
-            aux_files.push((PathBuf::from("packsync-installer.jar"), buf));
+            let (actual, _) = hash_limited_stream(
+                entry,
+                MAX_BLOB_ENTRY_BYTES,
+                &mut total_uncompressed,
+                "packsync-installer.jar",
+            )?;
+            aux_candidates.push((PathBuf::from("packsync-installer.jar"), name, actual, None));
         } else {
             return Err(format!("unexpected file in bundle: '{name}'"));
         }
@@ -300,19 +473,25 @@ fn verify_bundle_internal(
     let blobs_dir = data_dir.join("blobs");
     let mut manifests = Vec::with_capacity(manifest_entries.len());
     let mut variant_previews = Vec::with_capacity(manifest_entries.len());
+    let mut signed_variants: HashSet<(String, String)> = HashSet::new();
     let mut reused_set = HashSet::new();
-    let mut new_set = HashSet::new();
 
     for (pack, variant, raw) in manifest_entries {
         let env: SignedEnvelope = serde_json::from_slice(&raw)
             .map_err(|e| format!("{pack}/{variant}: parse manifest envelope: {e}"))?;
-        let (payload_bytes, kid) = verify_envelope(&env, CTX_MANIFEST, trusted_keys)
-            .map_err(|e| format!("{pack}/{variant} signature INVALID: {e}"))?;
-        check_key_binding(required_key_id, &kid, &format!("{pack}/{variant}"))?;
+        let (payload_bytes, kid) =
+            verify_envelope_for_key(&env, CTX_MANIFEST, trusted_keys, required_key_id)
+                .map_err(|e| format!("{pack}/{variant} signature INVALID: {e}"))?;
         let payload: ManifestPayload = serde_json::from_slice(&payload_bytes)
             .map_err(|e| format!("{pack}/{variant}: parse manifest payload: {e}"))?;
 
-        let old = read_existing_manifest(&data_dir.join("packs").join(&pack).join(&variant).join("manifest.json"));
+        let old = read_existing_manifest(
+            &data_dir
+                .join("packs")
+                .join(&pack)
+                .join(&variant)
+                .join("manifest.json"),
+        );
         validate_manifest_payload(&pack, &variant, &payload, old.as_ref())?;
 
         // Check every local blob referenced by this manifest exists in bundle OR data/blobs/
@@ -320,16 +499,13 @@ fn verify_bundle_internal(
             if f.url.ends_with(&format!("/files/{}", f.sha256)) {
                 if blobs_dir.join(&f.sha256).is_file() {
                     reused_set.insert(f.sha256.clone());
-                } else if let Some(b) = blobs.get(&f.sha256) {
-                    if b.len() as u64 != f.size {
+                } else if let Some(&bsz) = blob_sizes.get(&f.sha256) {
+                    if bsz != f.size {
                         return Err(format!(
-                            "{pack}/{variant}: blob {} size mismatch (manifest says {}, blob is {})",
-                            f.sha256,
-                            f.size,
-                            b.len()
+                            "{pack}/{variant}: blob {} size mismatch (manifest says {}, blob is {bsz})",
+                            f.sha256, f.size
                         ));
                     }
-                    new_set.insert(f.sha256.clone());
                 } else {
                     return Err(format!(
                         "{pack}/{variant}: missing blob {} for '{}' (neither on server nor in bundle)",
@@ -355,10 +531,70 @@ fn verify_bundle_internal(
             updated,
             removed,
         });
+        signed_variants.insert((pack.clone(), variant.clone()));
         manifests.push((pack, variant, env, payload, kid));
     }
 
-    // 4. Verify removed_variants / removed_packs are NOT still listed in the signed index.json
+    // 4. Cryptographically verify EVERY auxiliary file (packsync-installer.jar, pack.mrpack, prism.zip)
+    //    against the SHA-256 digest inside the signed index_payload!
+    let mut aux_entries = Vec::with_capacity(aux_candidates.len());
+    let mut has_installer_jar = false;
+    let mut launcher_bundles = 0usize;
+
+    for (dest_rel, zip_name, actual_sha, kind) in aux_candidates {
+        match kind {
+            None => {
+                // packsync-installer.jar
+                let expected = index_payload.installer_sha256.as_deref().ok_or_else(|| {
+                    "bundle contains packsync-installer.jar, but signed packs/index.json has no installer_sha256"
+                        .to_string()
+                })?;
+                if !actual_sha.eq_ignore_ascii_case(expected) {
+                    return Err(format!(
+                        "packsync-installer.jar SHA-256 mismatch: signed index expects {expected}, bundle has {actual_sha}"
+                    ));
+                }
+                has_installer_jar = true;
+                aux_entries.push((dest_rel, zip_name));
+            }
+            Some((pack, variant, fname)) => {
+                if !signed_variants.contains(&(pack.clone(), variant.clone())) {
+                    return Err(format!(
+                        "bundle contains '{zip_name}', but {pack}/{variant} is not among this bundle's signed manifests"
+                    ));
+                }
+                let vi = index_payload
+                    .packs
+                    .iter()
+                    .find(|p| p.name == pack)
+                    .and_then(|p| p.variants.get(&variant))
+                    .ok_or_else(|| {
+                        format!(
+                            "bundle contains '{zip_name}', but {pack}/{variant} is not in signed packs/index.json"
+                        )
+                    })?;
+                let expected = match fname.as_str() {
+                    "pack.mrpack" => vi.mrpack_sha256.as_deref(),
+                    "prism.zip" => vi.prism_sha256.as_deref(),
+                    _ => None,
+                }
+                .ok_or_else(|| {
+                    format!(
+                        "bundle contains '{zip_name}', but signed packs/index.json has no matching SHA-256 hash"
+                    )
+                })?;
+                if !actual_sha.eq_ignore_ascii_case(expected) {
+                    return Err(format!(
+                        "{zip_name} SHA-256 mismatch: signed index expects {expected}, bundle has {actual_sha}"
+                    ));
+                }
+                launcher_bundles += 1;
+                aux_entries.push((dest_rel, zip_name));
+            }
+        }
+    }
+
+    // 5. Verify removed_variants / removed_packs are NOT still listed in the signed index.json
     for (p, v) in &meta.removed_variants {
         if !PACK_RE.is_match(p) || !VARIANT_RE.is_match(v) {
             return Err(format!("invalid removed_variant '{p}/{v}'"));
@@ -385,10 +621,10 @@ fn verify_bundle_internal(
     // Only blobs not already on disk count as new
     let mut new_blobs_bytes = 0u64;
     let mut new_blobs_count = 0usize;
-    for (sha, bytes) in &blobs {
+    for (sha, sz) in &blob_sizes {
         if !blobs_dir.join(sha).is_file() {
             new_blobs_count += 1;
-            new_blobs_bytes += bytes.len() as u64;
+            new_blobs_bytes += *sz;
         }
     }
 
@@ -414,24 +650,14 @@ fn verify_bundle_internal(
         index_payload,
         index_key_id,
         manifests,
-        blobs,
-        aux_files,
+        blob_entries,
+        aux_entries,
         preview,
     })
 }
 
-pub fn preview_psbundle(
-    bundle_bytes: &[u8],
-    data_dir: &Path,
-    trusted_keys: &[HybridPublicKey],
-    required_key_id: Option<&str>,
-) -> Result<ReleasePreview, String> {
-    let verified = verify_bundle_internal(bundle_bytes, data_dir, trusted_keys, required_key_id)?;
-    Ok(verified.preview)
-}
-
-pub fn apply_psbundle(
-    bundle_bytes: &[u8],
+fn apply_bundle_reader<R: Read + Seek>(
+    z: &mut ZipArchive<R>,
     data_dir: &Path,
     trusted_keys: &[HybridPublicKey],
     required_key_id: Option<&str>,
@@ -440,7 +666,7 @@ pub fn apply_psbundle(
 ) -> Result<ReleasePreview, String> {
     let _lock = PublishLock::acquire(data_dir)?;
     // Re-verify under exclusive lock so revision monotonicity is race-free
-    let verified = verify_bundle_internal(bundle_bytes, data_dir, trusted_keys, required_key_id)?;
+    let verified = verify_bundle_reader(z, data_dir, trusted_keys, required_key_id)?;
 
     let blobs_dir = data_dir.join("blobs");
     let tmp_dir = data_dir.join("tmp");
@@ -448,20 +674,45 @@ pub fn apply_psbundle(
     fs::create_dir_all(&blobs_dir).map_err(|e| format!("create blobs dir: {e}"))?;
     fs::create_dir_all(&tmp_dir).map_err(|e| format!("create tmp dir: {e}"))?;
 
-    // 1. Ingest ALL new blobs atomically BEFORE touching any manifest
+    // 1. Stream ALL new blobs directly from zip to disk atomically BEFORE touching any manifest
     let mut wrote_any_blob = false;
-    for (sha, bytes) in &verified.blobs {
+    for (sha, zip_name) in &verified.blob_entries {
         let dest = blobs_dir.join(sha);
         if dest.exists() {
             continue;
         }
+        let mut entry = z
+            .by_name(zip_name)
+            .map_err(|e| format!("re-open '{zip_name}': {e}"))?;
         let mut tmp = tempfile::Builder::new()
             .prefix(".blob-")
             .tempfile_in(&tmp_dir)
             .map_err(|e| format!("create temp blob: {e}"))?;
-        tmp.write_all(bytes)
-            .and_then(|_| tmp.as_file().sync_all())
-            .map_err(|e| format!("write/fsync blob {sha}: {e}"))?;
+        let mut hasher = Sha256::new();
+        let mut buf = [0u8; 64 * 1024];
+        let mut written = 0u64;
+        loop {
+            let n = entry
+                .read(&mut buf)
+                .map_err(|e| format!("read '{zip_name}': {e}"))?;
+            if n == 0 {
+                break;
+            }
+            written += n as u64;
+            if written > MAX_BLOB_ENTRY_BYTES {
+                return Err(format!("blob '{zip_name}' exceeded size limit during extract"));
+            }
+            hasher.update(&buf[..n]);
+            tmp.write_all(&buf[..n])
+                .map_err(|e| format!("write blob {sha}: {e}"))?;
+        }
+        let actual = hex::encode(hasher.finalize());
+        if actual != *sha {
+            return Err(format!("blob {sha} hash mismatch on extract ({actual})"));
+        }
+        tmp.as_file()
+            .sync_all()
+            .map_err(|e| format!("fsync blob {sha}: {e}"))?;
         match tmp.persist_noclobber(&dest) {
             Ok(_) => wrote_any_blob = true,
             Err(e) if e.error.kind() == std::io::ErrorKind::AlreadyExists => {}
@@ -472,9 +723,13 @@ pub fn apply_psbundle(
         fsync_dir(&blobs_dir)?;
     }
 
-    // 2. Write optional launcher bundles & installer jar
-    for (rel, bytes) in &verified.aux_files {
-        atomic_write_bytes(&data_dir.join(rel), bytes)?;
+    // 2. Write cryptographically verified auxiliary files (launcher bundles & installer jar)
+    for (rel, zip_name) in &verified.aux_entries {
+        let entry = z
+            .by_name(zip_name)
+            .map_err(|e| format!("re-open '{zip_name}': {e}"))?;
+        let bytes = read_limited_bytes(entry, MAX_BLOB_ENTRY_BYTES, zip_name)?;
+        atomic_write_bytes(&data_dir.join(rel), &bytes)?;
     }
 
     // 3. Write signed manifests atomically
@@ -529,6 +784,58 @@ pub fn apply_psbundle(
     Ok(verified.preview)
 }
 
+#[allow(dead_code)]
+pub fn preview_psbundle(
+    bundle_bytes: &[u8],
+    data_dir: &Path,
+    trusted_keys: &[HybridPublicKey],
+    required_key_id: Option<&str>,
+) -> Result<ReleasePreview, String> {
+    let mut z = ZipArchive::new(Cursor::new(bundle_bytes))
+        .map_err(|e| format!("invalid .psbundle archive: {e}"))?;
+    let verified = verify_bundle_reader(&mut z, data_dir, trusted_keys, required_key_id)?;
+    Ok(verified.preview)
+}
+
+pub fn preview_psbundle_file(
+    bundle_path: &Path,
+    data_dir: &Path,
+    trusted_keys: &[HybridPublicKey],
+    required_key_id: Option<&str>,
+) -> Result<ReleasePreview, String> {
+    let f = File::open(bundle_path).map_err(|e| format!("open bundle: {e}"))?;
+    let mut z = ZipArchive::new(f).map_err(|e| format!("invalid .psbundle archive: {e}"))?;
+    let verified = verify_bundle_reader(&mut z, data_dir, trusted_keys, required_key_id)?;
+    Ok(verified.preview)
+}
+
+#[allow(dead_code)]
+pub fn apply_psbundle(
+    bundle_bytes: &[u8],
+    data_dir: &Path,
+    trusted_keys: &[HybridPublicKey],
+    required_key_id: Option<&str>,
+    actor_user: &str,
+    auth_via: &str,
+) -> Result<ReleasePreview, String> {
+    let mut z = ZipArchive::new(Cursor::new(bundle_bytes))
+        .map_err(|e| format!("invalid .psbundle archive: {e}"))?;
+    apply_bundle_reader(&mut z, data_dir, trusted_keys, required_key_id, actor_user, auth_via)
+}
+
+pub fn apply_psbundle_file(
+    bundle_path: &Path,
+    data_dir: &Path,
+    trusted_keys: &[HybridPublicKey],
+    required_key_id: Option<&str>,
+    actor_user: &str,
+    auth_via: &str,
+) -> Result<ReleasePreview, String> {
+    let f = File::open(bundle_path).map_err(|e| format!("open bundle: {e}"))?;
+    let mut z = ZipArchive::new(f).map_err(|e| format!("invalid .psbundle archive: {e}"))?;
+    apply_bundle_reader(&mut z, data_dir, trusted_keys, required_key_id, actor_user, auth_via)
+}
+
 /// Verifies and atomically commits a direct `POST /api/admin/publish` request (after blobs were uploaded via PUT).
 pub fn apply_commit_request(
     req: PublishCommitRequest,
@@ -550,15 +857,12 @@ pub fn apply_commit_request(
     let packs_dir = data_dir.join("packs");
 
     // 1. Verify signed index.json
-    let (idx_bytes, index_key_id) = verify_envelope(&req.index_envelope, CTX_INDEX, trusted_keys)
-        .map_err(|e| format!("packs/index.json signature INVALID: {e}"))?;
-    check_key_binding(required_key_id, &index_key_id, "packs/index.json")?;
+    let (idx_bytes, index_key_id) =
+        verify_envelope_for_key(&req.index_envelope, CTX_INDEX, trusted_keys, required_key_id)
+            .map_err(|e| format!("packs/index.json signature INVALID: {e}"))?;
     let index_payload: IndexPayload = serde_json::from_slice(&idx_bytes)
         .map_err(|e| format!("parse index payload: {e}"))?;
-    if index_payload.schema != 2 {
-        return Err(format!("packs/index.json: unsupported schema {}", index_payload.schema));
-    }
-    check_not_expired(index_payload.expires.as_deref(), "packs/index.json")?;
+    validate_index_payload(&index_payload)?;
 
     let old_idx_rev = read_existing_index(&packs_dir.join("index.json"))
         .map(|i| i.revision)
@@ -581,9 +885,9 @@ pub fn apply_commit_request(
         if !PACK_RE.is_match(&m.pack) || !VARIANT_RE.is_match(&m.variant) {
             return Err(format!("invalid pack/variant '{}/{}'", m.pack, m.variant));
         }
-        let (pbytes, kid) = verify_envelope(&m.envelope, CTX_MANIFEST, trusted_keys)
-            .map_err(|e| format!("{}/{} signature INVALID: {e}", m.pack, m.variant))?;
-        check_key_binding(required_key_id, &kid, &format!("{}/{}", m.pack, m.variant))?;
+        let (pbytes, kid) =
+            verify_envelope_for_key(&m.envelope, CTX_MANIFEST, trusted_keys, required_key_id)
+                .map_err(|e| format!("{}/{} signature INVALID: {e}", m.pack, m.variant))?;
         let payload: ManifestPayload = serde_json::from_slice(&pbytes)
             .map_err(|e| format!("{}/{} parse payload: {e}", m.pack, m.variant))?;
         let old = read_existing_manifest(
@@ -713,22 +1017,6 @@ pub fn apply_commit_request(
     Ok(preview)
 }
 
-fn read_zip_entry_opt<R: Read + std::io::Seek>(
-    z: &mut ZipArchive<R>,
-    name: &str,
-) -> Result<Option<Vec<u8>>, String> {
-    match z.by_name(name) {
-        Ok(mut f) => {
-            let mut buf = Vec::new();
-            f.read_to_end(&mut buf)
-                .map_err(|e| format!("read '{name}' from zip: {e}"))?;
-            Ok(Some(buf))
-        }
-        Err(zip::result::ZipError::FileNotFound) => Ok(None),
-        Err(e) => Err(format!("open '{name}' from zip: {e}")),
-    }
-}
-
 // =============================================================================
 // Client-side offline signing commands: `bundle`, `bundle-unpublish`, `push`, `push-unpublish`
 // =============================================================================
@@ -741,7 +1029,36 @@ fn remote_agent() -> ureq::Agent {
     ureq::Agent::new_with_config(cfg)
 }
 
-fn fetch_remote_index(agent: &ureq::Agent, server_url: &str) -> Result<Option<IndexPayload>, String> {
+fn verify_remote_envelope(
+    env: &SignedEnvelope,
+    ctx: &str,
+    trusted_keys: Option<&[HybridPublicKey]>,
+    fallback_keys: &[HybridPublicKey],
+    what: &str,
+) -> Result<Vec<u8>, String> {
+    if let Some(keys) = trusted_keys {
+        let (bytes, _kid) = verify_envelope(env, ctx, keys)
+            .map_err(|e| format!("remote {what} signature INVALID against --pub trusted keys: {e}"))?;
+        return Ok(bytes);
+    }
+    if !fallback_keys.is_empty()
+        && let Ok((bytes, _kid)) = verify_envelope(env, ctx, fallback_keys)
+    {
+        return Ok(bytes);
+    }
+    eprintln!(
+        "  SECURITY WARNING: remote {what} could not be verified with local key alone; pass --pub packsync-keys.json to enforce signature verification!"
+    );
+    base64::Engine::decode(&base64::engine::general_purpose::STANDARD, &env.payload_b64)
+        .map_err(|e| format!("decode remote {what} payload: {e}"))
+}
+
+fn fetch_remote_index(
+    agent: &ureq::Agent,
+    server_url: &str,
+    trusted_keys: Option<&[HybridPublicKey]>,
+    fallback_keys: &[HybridPublicKey],
+) -> Result<Option<IndexPayload>, String> {
     let url = format!("{}/packs/index.json", server_url.trim_end_matches('/'));
     let mut resp = agent
         .get(&url)
@@ -759,10 +1076,10 @@ fn fetch_remote_index(agent: &ureq::Agent, server_url: &str) -> Result<Option<In
         .body_mut()
         .read_json()
         .map_err(|e| format!("parse remote index envelope: {e}"))?;
-    let raw = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, &env.payload_b64)
-        .map_err(|e| format!("decode remote index payload: {e}"))?;
+    let raw = verify_remote_envelope(&env, CTX_INDEX, trusted_keys, fallback_keys, "packs/index.json")?;
     let idx: IndexPayload =
         serde_json::from_slice(&raw).map_err(|e| format!("parse remote index JSON: {e}"))?;
+    validate_index_payload(&idx)?;
     Ok(Some(idx))
 }
 
@@ -771,6 +1088,8 @@ fn fetch_remote_manifest(
     server_url: &str,
     pack: &str,
     variant: &str,
+    trusted_keys: Option<&[HybridPublicKey]>,
+    fallback_keys: &[HybridPublicKey],
 ) -> Result<Option<ManifestPayload>, String> {
     let url = format!(
         "{}/packs/{pack}/{variant}/manifest.json",
@@ -792,10 +1111,21 @@ fn fetch_remote_manifest(
         .body_mut()
         .read_json()
         .map_err(|e| format!("parse remote manifest {pack}/{variant}: {e}"))?;
-    let raw = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, &env.payload_b64)
-        .map_err(|e| format!("decode remote manifest {pack}/{variant}: {e}"))?;
+    let raw = verify_remote_envelope(
+        &env,
+        CTX_MANIFEST,
+        trusted_keys,
+        fallback_keys,
+        &format!("{pack}/{variant} manifest.json"),
+    )?;
     let mf: ManifestPayload =
         serde_json::from_slice(&raw).map_err(|e| format!("parse remote manifest JSON: {e}"))?;
+    if mf.pack != pack || mf.variant != variant {
+        return Err(format!(
+            "remote manifest scope mismatch for {pack}/{variant} (got {}/{})",
+            mf.pack, mf.variant
+        ));
+    }
     Ok(Some(mf))
 }
 
@@ -839,14 +1169,22 @@ struct PreparedOfflineRelease {
     manifests: Vec<(String, String, SignedEnvelope, ManifestPayload)>,
     removed_variants: Vec<(String, String)>,
     local_blobs: HashMap<String, PathBuf>,
-    packs_meta: Vec<(PackConfig, Option<BTreeMap<String, String>>)>,
+    /// Pre-generated aux files whose SHA-256 hashes are already signed in `index_envelope`
+    aux_files: Vec<(String, PathBuf)>,
+    _aux_tmp: Option<tempfile::TempDir>,
 }
 
+fn signer_public_keys(signers: &[&HybridKeyPair]) -> Vec<HybridPublicKey> {
+    signers.iter().filter_map(|s| s.to_public().ok()).collect()
+}
+
+#[allow(clippy::too_many_arguments)]
 fn prepare_offline_release(
     sources: &[PathBuf],
     public_base_url: &str,
     server_url: Option<&str>,
     signers: &[&HybridKeyPair],
+    trusted_keys: Option<&[HybridPublicKey]>,
     client_jar: Option<&Path>,
     insecure_dev: bool,
     index_expires_days: Option<u64>,
@@ -856,8 +1194,9 @@ fn prepare_offline_release(
         return Err("at least one pack source folder is required".into());
     }
     let agent = remote_agent();
+    let fallback_pks = signer_public_keys(signers);
     let remote_index = if let Some(srv) = server_url {
-        fetch_remote_index(&agent, srv)?
+        fetch_remote_index(&agent, srv, trusted_keys, &fallback_pks)?
     } else {
         None
     };
@@ -931,10 +1270,15 @@ fn prepare_offline_release(
         file_hashes.insert(p, (sha, sz));
     }
 
+    let aux_tmp = if client_jar.is_some() {
+        Some(tempfile::tempdir().map_err(|e| format!("tempdir: {e}"))?)
+    } else {
+        None
+    };
+    let mut aux_files: Vec<(String, PathBuf)> = Vec::new();
     let mut manifests = Vec::new();
     let mut removed_variants = Vec::new();
     let mut updated_pack_infos = Vec::new();
-    let mut packs_meta = Vec::new();
 
     for (pack, variants, variant_files, external) in prepared_packs {
         let name = &pack.name;
@@ -978,7 +1322,7 @@ fn prepare_offline_release(
             entries.sort_by(|a, b| a.path.cmp(&b.path));
 
             let old_remote = if let Some(srv) = server_url {
-                fetch_remote_manifest(&agent, srv, name, vn)?
+                fetch_remote_manifest(&agent, srv, name, vn, trusted_keys, &fallback_pks)?
             } else {
                 None
             };
@@ -1010,15 +1354,28 @@ fn prepare_offline_release(
 
             let murl = format!("{public_url}/packs/{name}/{vn}/manifest.json");
             let mut vinfo = IndexVariantInfo {
-                url: murl,
+                url: murl.clone(),
                 files: payload.files.len(),
                 bytes: total_bytes,
                 mrpack: None,
+                mrpack_sha256: None,
                 prism: None,
+                prism_sha256: None,
             };
-            if client_jar.is_some() && deps_opt.is_some() {
+            if let (Some(jar), Some(deps), Some(tdir)) = (client_jar, &deps_opt, &aux_tmp) {
+                let mr = tdir.path().join(format!("{name}-{vn}.mrpack"));
+                write_mrpack(&mr, name, vn, deps, jar, &murl, &format!("{vn}-r{next_rev}"))?;
+                let (mr_sha, _) = sha256_file(&mr)?;
                 vinfo.mrpack = Some(format!("{public_url}/packs/{name}/{vn}/pack.mrpack"));
+                vinfo.mrpack_sha256 = Some(mr_sha);
+                aux_files.push((format!("packs/{name}/{vn}/pack.mrpack"), mr));
+
+                let pr = tdir.path().join(format!("{name}-{vn}-prism.zip"));
+                write_prism_zip(&pr, name, vn, deps, jar, &murl)?;
+                let (pr_sha, _) = sha256_file(&pr)?;
                 vinfo.prism = Some(format!("{public_url}/packs/{name}/{vn}/prism.zip"));
+                vinfo.prism_sha256 = Some(pr_sha);
+                aux_files.push((format!("packs/{name}/{vn}/prism.zip"), pr));
             }
             var_infos.insert(vn.clone(), vinfo);
             manifests.push((name.clone(), vn.clone(), envelope, payload));
@@ -1031,7 +1388,6 @@ fn prepare_offline_release(
             description: pack.description.clone(),
             variants: var_infos,
         });
-        packs_meta.push((pack, deps_opt));
     }
 
     // Merge with other packs already on the remote server
@@ -1045,10 +1401,20 @@ fn prepare_offline_release(
     }
     merged_packs.sort_by(|a, b| a.name.cmp(&b.name));
 
-    let installer_url = if client_jar.is_some() {
-        Some(format!("{public_url}/packsync-installer.jar"))
+    let (installer_url, installer_sha256) = if let (Some(jar), Some(tdir)) = (client_jar, &aux_tmp) {
+        let inst = tdir.path().join("packsync-installer.jar");
+        write_installer_jar(&inst, jar, &public_url)?;
+        let (inst_sha, _) = sha256_file(&inst)?;
+        aux_files.push(("packsync-installer.jar".to_string(), inst));
+        (
+            Some(format!("{public_url}/packsync-installer.jar")),
+            Some(inst_sha),
+        )
     } else {
-        remote_index.as_ref().and_then(|i| i.installer.clone())
+        (
+            remote_index.as_ref().and_then(|i| i.installer.clone()),
+            remote_index.as_ref().and_then(|i| i.installer_sha256.clone()),
+        )
     };
     let idx_rev = remote_index.as_ref().map(|i| i.revision + 1).unwrap_or(1);
     let (idx_gen, idx_exp) = iso_now_plus_days(index_expires_days);
@@ -1058,6 +1424,7 @@ fn prepare_offline_release(
         generated: idx_gen,
         expires: idx_exp,
         installer: installer_url,
+        installer_sha256,
         packs: merged_packs,
     };
     let idx_bytes =
@@ -1070,7 +1437,8 @@ fn prepare_offline_release(
         manifests,
         removed_variants,
         local_blobs,
-        packs_meta,
+        aux_files,
+        _aux_tmp: aux_tmp,
     })
 }
 
@@ -1081,6 +1449,7 @@ pub struct BundleOptions<'a> {
     pub server_url: Option<String>,
     pub token: Option<String>,
     pub signers: Vec<&'a HybridKeyPair>,
+    pub trusted_keys: Option<Vec<HybridPublicKey>>,
     pub client_jar: Option<PathBuf>,
     pub insecure_dev: bool,
     pub index_expires_days: Option<u64>,
@@ -1092,6 +1461,7 @@ pub fn run_bundle(opts: BundleOptions<'_>) -> Result<(), String> {
         &opts.public_base_url,
         opts.server_url.as_deref(),
         &opts.signers,
+        opts.trusted_keys.as_deref(),
         opts.client_jar.as_deref(),
         opts.insecure_dev,
         opts.index_expires_days,
@@ -1120,7 +1490,6 @@ pub fn run_bundle(opts: BundleOptions<'_>) -> Result<(), String> {
         removed_packs: Vec::new(),
     };
 
-    let tmp_dir = tempfile::tempdir().map_err(|e| format!("tempdir: {e}"))?;
     let mut zw = ZipWriter::new(
         File::create(&opts.out).map_err(|e| format!("create {}: {e}", opts.out.display()))?,
     );
@@ -1151,30 +1520,18 @@ pub fn run_bundle(opts: BundleOptions<'_>) -> Result<(), String> {
         &(serde_json::to_string_pretty(&prep.index_envelope).unwrap() + "\n").into_bytes(),
     )?;
 
-    for (pack, variant, env, payload) in &prep.manifests {
+    for (pack, variant, env, _) in &prep.manifests {
         write_entry(
             &mut zw,
             &format!("packs/{pack}/{variant}/manifest.json"),
             deflated,
             &(serde_json::to_string_pretty(env).unwrap() + "\n").into_bytes(),
         )?;
-        if let Some(ref jar) = opts.client_jar
-            && let Some((_, Some(deps))) = prep.packs_meta.iter().find(|(p, _)| &p.name == pack)
-        {
-            let murl = format!("{}/packs/{pack}/{variant}/manifest.json", prep.public_url);
-            let mr = tmp_dir.path().join(format!("{pack}-{variant}.mrpack"));
-            write_mrpack(&mr, pack, variant, deps, jar, &murl, &format!("{variant}-r{}", payload.revision))?;
-            write_entry(&mut zw, &format!("packs/{pack}/{variant}/pack.mrpack"), stored, &fs::read(&mr).map_err(|e| e.to_string())?)?;
-            let pr = tmp_dir.path().join(format!("{pack}-{variant}-prism.zip"));
-            write_prism_zip(&pr, pack, variant, deps, jar, &murl)?;
-            write_entry(&mut zw, &format!("packs/{pack}/{variant}/prism.zip"), stored, &fs::read(&pr).map_err(|e| e.to_string())?)?;
-        }
     }
 
-    if let Some(ref jar) = opts.client_jar {
-        let inst = tmp_dir.path().join("packsync-installer.jar");
-        write_installer_jar(&inst, jar, &prep.public_url)?;
-        write_entry(&mut zw, "packsync-installer.jar", stored, &fs::read(&inst).map_err(|e| e.to_string())?)?;
+    for (zip_name, path) in &prep.aux_files {
+        let bytes = fs::read(path).map_err(|e| format!("read aux {}: {e}", path.display()))?;
+        write_entry(&mut zw, zip_name, stored, &bytes)?;
     }
 
     let mut sorted_blobs: Vec<(&String, &PathBuf)> = prep
@@ -1203,6 +1560,7 @@ pub fn run_bundle_unpublish(
     server_url: &str,
     out: &Path,
     signers: &[&HybridKeyPair],
+    trusted_keys: Option<&[HybridPublicKey]>,
     insecure_dev: bool,
 ) -> Result<(), String> {
     if !PACK_RE.is_match(pack_name) {
@@ -1210,7 +1568,8 @@ pub fn run_bundle_unpublish(
     }
     let public_url = validate_public_base_url(server_url, insecure_dev)?;
     let agent = remote_agent();
-    let mut idx = fetch_remote_index(&agent, &public_url)?
+    let fallback_pks = signer_public_keys(signers);
+    let mut idx = fetch_remote_index(&agent, &public_url, trusted_keys, &fallback_pks)?
         .ok_or_else(|| "remote server has no packs/index.json".to_string())?;
     let before = idx.packs.len();
     idx.packs.retain(|p| p.name != pack_name);
@@ -1252,6 +1611,7 @@ pub struct PushOptions<'a> {
     pub public_base_url: Option<String>,
     pub token: String,
     pub signers: Vec<&'a HybridKeyPair>,
+    pub trusted_keys: Option<Vec<HybridPublicKey>>,
     pub insecure_dev: bool,
     pub index_expires_days: Option<u64>,
 }
@@ -1266,6 +1626,7 @@ pub fn run_push(opts: PushOptions<'_>) -> Result<(), String> {
         base,
         Some(&opts.server_url),
         &opts.signers,
+        opts.trusted_keys.as_deref(),
         None,
         opts.insecure_dev,
         opts.index_expires_days,
@@ -1346,6 +1707,7 @@ pub fn run_push_unpublish(
     server_url: &str,
     token: &str,
     signers: &[&HybridKeyPair],
+    trusted_keys: Option<&[HybridPublicKey]>,
     insecure_dev: bool,
 ) -> Result<(), String> {
     if !PACK_RE.is_match(pack_name) {
@@ -1353,7 +1715,8 @@ pub fn run_push_unpublish(
     }
     let srv = validate_public_base_url(server_url, insecure_dev)?;
     let agent = remote_agent();
-    let mut idx = fetch_remote_index(&agent, &srv)?
+    let fallback_pks = signer_public_keys(signers);
+    let mut idx = fetch_remote_index(&agent, &srv, trusted_keys, &fallback_pks)?
         .ok_or_else(|| "remote server has no packs/index.json".to_string())?;
     let before = idx.packs.len();
     idx.packs.retain(|p| p.name != pack_name);

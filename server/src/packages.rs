@@ -210,12 +210,22 @@ pub fn write_installer_jar(dest: &Path, client_jar: &Path, public_url: &str) -> 
     })
 }
 
-fn escape_html(s: &str) -> String {
+pub fn escape_html(s: &str) -> String {
     s.replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;")
         .replace('"', "&quot;")
         .replace('\'', "&#39;")
+}
+
+/// Only allows http(s):// or same-origin relative paths (blocks javascript:, data:, etc.).
+fn safe_href(u: &str) -> Option<&str> {
+    let t = u.trim();
+    if t.starts_with("https://") || t.starts_with("http://") || (t.starts_with('/') && !t.starts_with("//")) {
+        Some(t)
+    } else {
+        None
+    }
 }
 
 /// Renders a static read-only `data/index.html` catalog from the inner index JSON and signing key IDs.
@@ -249,13 +259,15 @@ pub fn write_index_html(dest: &Path, index_inner: &Value, key_ids: &[String]) ->
                     let mb = (bytes as f64) / 1_000_000.0;
                     let arg = format!("-javaagent:packsync.jar={url}");
                     let mut links = Vec::new();
-                    if let Some(mr) = v.get("mrpack").and_then(Value::as_str) {
+                    if let Some(mr) = v.get("mrpack").and_then(Value::as_str).and_then(safe_href) {
                         links.push(format!("<a class='btn sm' href='{}'>Modrinth (.mrpack)</a>", escape_html(mr)));
                     }
-                    if let Some(pr) = v.get("prism").and_then(Value::as_str) {
+                    if let Some(pr) = v.get("prism").and_then(Value::as_str).and_then(safe_href) {
                         links.push(format!("<a class='btn sm' href='{}'>Prism (.zip)</a>", escape_html(pr)));
                     }
-                    links.push(format!("<a class='btn sm' href='{}'>Manifest</a>", escape_html(url)));
+                    if let Some(safe_url) = safe_href(url) {
+                        links.push(format!("<a class='btn sm' href='{}'>Manifest</a>", escape_html(safe_url)));
+                    }
                     cards.push_str(&format!(
                         "<tr><td class='nowrap'><b>{}</b></td><td class='nowrap muted'>{} files &middot; {:.1} MB</td>\
                          <td><div class='arg-row'><code>{}</code><button type='button' class='btn sm' data-copy='{}' data-copy-label='Copied JVM argument for {}/{}'>Copy</button></div></td>\
@@ -281,6 +293,7 @@ pub fn write_index_html(dest: &Path, index_inner: &Value, key_ids: &[String]) ->
     let installer_banner = index_inner
         .get("installer")
         .and_then(Value::as_str)
+        .and_then(safe_href)
         .map(|u| {
             format!(
                 "<div class='banner'><div><b>Automatic Installer (Windows / Linux / macOS)</b>\
@@ -362,4 +375,20 @@ pub fn write_index_html(dest: &Path, index_inner: &Value, key_ids: &[String]) ->
          </script></body></html>\n"
     );
     atomic_write_bytes(dest, html.as_bytes())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn safe_href_blocks_javascript_and_data_urls() {
+        assert_eq!(safe_href("https://packs.example.com/a"), Some("https://packs.example.com/a"));
+        assert_eq!(safe_href("http://127.0.0.1:8080/a"), Some("http://127.0.0.1:8080/a"));
+        assert_eq!(safe_href("/packs/index.json"), Some("/packs/index.json"));
+        assert_eq!(safe_href("javascript:alert(1)"), None);
+        assert_eq!(safe_href("JAVASCRIPT:alert(1)"), None);
+        assert_eq!(safe_href("data:text/html,<script>alert(1)</script>"), None);
+        assert_eq!(safe_href("//evil.example.com/x"), None);
+    }
 }

@@ -5,14 +5,18 @@ use crate::oidc::{
     AuthIdentity, AuthManager, OIDC_TX_COOKIE, SESSION_COOKIE, constant_time_eq, extract_cookie,
 };
 use crate::publish::{ManifestPayload, read_existing_index, read_existing_manifest};
-use crate::remote::{PublishCommitRequest, apply_commit_request, apply_psbundle, preview_psbundle};
+use crate::packages::escape_html;
+use crate::remote::{
+    PublishCommitRequest, apply_commit_request, apply_psbundle_file, preview_psbundle_file,
+};
 use crate::storage::{AuditLogEntry, append_audit_log, decode_envelope_payload, fsync_dir, gc_data_report, verify_data_report};
 use crate::validate::{PACK_RE, SHA256_RE, VARIANT_RE};
 use axum::{
-    Json, Router,
+    Extension, Json, Router,
     body::Body,
     extract::{DefaultBodyLimit, Path as AxumPath, Query, State},
     http::{HeaderMap, HeaderValue, Method, Request, StatusCode, header},
+    middleware::{self, Next},
     response::{Html, IntoResponse, Redirect, Response},
     routing::{delete, get, post, put},
 };
@@ -29,12 +33,17 @@ use tokio_util::io::ReaderStream;
 
 const ADMIN_UI_HTML: &str = include_str!("admin_ui.html");
 
+const MAX_BUNDLE_UPLOAD_BYTES: u64 = 2 * 1024 * 1024 * 1024; // 2 GiB
+const MAX_BLOB_UPLOAD_BYTES: u64 = 512 * 1024 * 1024; // 512 MiB
+const MAX_DRAFT_UPLOAD_BYTES: u64 = 256 * 1024 * 1024; // 256 MiB
+
 pub struct ServeConfig {
     pub data_dir: PathBuf,
     pub listen: String,
     pub auth: Option<Arc<AuthManager>>,
     pub trusted_keys: Vec<HybridPublicKey>,
     pub pub_keys_path: Option<PathBuf>,
+    pub allow_key_management: bool,
 }
 
 struct AppState {
@@ -42,7 +51,59 @@ struct AppState {
     auth: Option<Arc<AuthManager>>,
     trusted_keys: std::sync::RwLock<Vec<HybridPublicKey>>,
     pub_keys_path: Option<PathBuf>,
+    allow_key_management: bool,
     mc_versions_cache: std::sync::RwLock<Option<Vec<String>>>,
+}
+
+struct TempFileGuard(PathBuf);
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+async fn stream_body_to_temp(
+    data_dir: &Path,
+    prefix: &str,
+    max_bytes: u64,
+    body: Body,
+) -> Result<(TempFileGuard, String, u64), Response> {
+    let tmp_dir = data_dir.join("tmp");
+    if let Err(e) = tokio::fs::create_dir_all(&tmp_dir).await {
+        return Err(json_error(StatusCode::INTERNAL_SERVER_ERROR, format!("mkdir tmp: {e}")));
+    }
+    let tmp_path = tmp_dir.join(format!(".{prefix}-{}", crate::oidc::random_b64url(12)));
+    let mut file = match tokio::fs::File::create(&tmp_path).await {
+        Ok(f) => f,
+        Err(e) => return Err(json_error(StatusCode::INTERNAL_SERVER_ERROR, format!("create tmp: {e}"))),
+    };
+    let guard = TempFileGuard(tmp_path);
+
+    let mut hasher = Sha256::new();
+    let mut size = 0u64;
+    let mut stream = body.into_data_stream();
+    while let Some(chunk) = stream.next().await {
+        let bytes = match chunk {
+            Ok(b) => b,
+            Err(e) => return Err(json_error(StatusCode::BAD_REQUEST, format!("read stream: {e}"))),
+        };
+        size = size.saturating_add(bytes.len() as u64);
+        if size > max_bytes {
+            return Err(json_error(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                format!("Upload exceeds maximum size ({max_bytes} bytes)"),
+            ));
+        }
+        hasher.update(&bytes);
+        if let Err(e) = file.write_all(&bytes).await {
+            return Err(json_error(StatusCode::INTERNAL_SERVER_ERROR, format!("write tmp: {e}")));
+        }
+    }
+    if let Err(e) = file.sync_all().await {
+        return Err(json_error(StatusCode::INTERNAL_SERVER_ERROR, format!("fsync tmp: {e}")));
+    }
+    drop(file);
+    Ok((guard, hex::encode(hasher.finalize()), size))
 }
 
 impl AppState {
@@ -279,6 +340,8 @@ fn authenticate(
         return Ok((
             Arc::clone(auth),
             AuthIdentity {
+                sid: Some(sess.sid),
+                sub: sess.sub,
                 user: sess.user,
                 email: sess.email,
                 groups: sess.groups,
@@ -289,6 +352,68 @@ fn authenticate(
     }
 
     Err(json_error(StatusCode::UNAUTHORIZED, "Authentication required"))
+}
+
+fn cli_token_allowed(method: &Method, path: &str) -> bool {
+    match (method, path) {
+        (&Method::GET, "/api/admin/me")
+        | (&Method::GET, "/api/admin/status")
+        | (&Method::GET, "/api/admin/packs/search")
+        | (&Method::POST, "/api/admin/blobs/check")
+        | (&Method::POST, "/api/admin/publish") => true,
+        (&Method::PUT, p) if p.starts_with("/api/admin/blobs/") => true,
+        _ => false,
+    }
+}
+
+/// Runs BEFORE any Axum body extractor on `/api/admin/*` and `/auth/logout` so unauthenticated
+/// or missing-CSRF requests are rejected on headers before buffering a single byte of body.
+async fn admin_auth_middleware(
+    State(st): State<Arc<AppState>>,
+    mut req: Request<Body>,
+    next: Next,
+) -> Response {
+    let method = req.method().clone();
+    let path = req.uri().path().to_string();
+    let require_csrf = !matches!(method, Method::GET | Method::HEAD | Method::OPTIONS);
+    let (auth, ident) = match authenticate(&st, req.headers(), require_csrf) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    if ident.via_cli_token && !cli_token_allowed(&method, &path) {
+        return json_error(
+            StatusCode::FORBIDDEN,
+            "CLI push tokens are scoped to blob upload, publish commit, and read-only status/search; use OIDC sign-in in /admin",
+        );
+    }
+    req.extensions_mut().insert((auth, ident));
+    next.run(req).await
+}
+
+async fn security_headers_middleware(req: Request<Body>, next: Next) -> Response {
+    let path = req.uri().path().to_string();
+    let mut resp = next.run(req).await;
+    let hdrs = resp.headers_mut();
+    hdrs.entry(header::X_CONTENT_TYPE_OPTIONS)
+        .or_insert_with(|| HeaderValue::from_static("nosniff"));
+    hdrs.entry(header::X_FRAME_OPTIONS)
+        .or_insert_with(|| HeaderValue::from_static("DENY"));
+    hdrs.entry(header::REFERRER_POLICY)
+        .or_insert_with(|| HeaderValue::from_static("no-referrer"));
+    if path.starts_with("/auth/") {
+        hdrs.entry(header::CONTENT_SECURITY_POLICY).or_insert_with(|| {
+            HeaderValue::from_static(
+                "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'",
+            )
+        });
+    } else if path == "/" || path == "/admin" {
+        hdrs.entry(header::CONTENT_SECURITY_POLICY).or_insert_with(|| {
+            HeaderValue::from_static(
+                "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' https: data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; object-src 'none'; form-action 'self'",
+            )
+        });
+    }
+    resp
 }
 
 // =============================================================================
@@ -331,11 +456,19 @@ async fn auth_callback(
     };
     if let Some(err) = q.error {
         let desc = q.error_description.unwrap_or_default();
-        return (
+        let clear_tx = auth.format_cookie(OIDC_TX_COOKIE, "", 0);
+        let mut resp = (
             StatusCode::FORBIDDEN,
-            Html(format!("<h1>Sign-in failed</h1><p>{err}: {desc}</p><p><a href='/auth/login'>Try again</a></p>")),
+            Html(format!(
+                "<!DOCTYPE html><meta charset='utf-8'><h1>Sign-in failed</h1><p>{}: {}</p><p><a href='/auth/login'>Try again</a></p>",
+                escape_html(&err),
+                escape_html(&desc)
+            )),
         )
             .into_response();
+        resp.headers_mut()
+            .append(header::SET_COOKIE, HeaderValue::from_str(&clear_tx).unwrap());
+        return resp;
     }
     let (Some(code), Some(state)) = (q.code, q.state) else {
         return text_status(StatusCode::BAD_REQUEST, "Missing code or state\n");
@@ -365,29 +498,44 @@ async fn auth_callback(
                 .append(header::SET_COOKIE, HeaderValue::from_str(&clear_tx).unwrap());
             resp
         }
-        Ok(Err(e)) if e.starts_with("FORBIDDEN:") => (
-            StatusCode::FORBIDDEN,
-            Html(format!(
-                "<h1>Access denied</h1><p>{e}</p><p><a href='/'>Return to public catalog</a></p>"
-            )),
-        )
-            .into_response(),
-        Ok(Err(e)) => (
-            StatusCode::UNAUTHORIZED,
-            Html(format!(
-                "<h1>Authentication failed</h1><p>{e}</p><p><a href='/auth/login'>Try again</a></p>"
-            )),
-        )
-            .into_response(),
+        Ok(Err(e)) if e.starts_with("FORBIDDEN:") => {
+            let clear_tx = auth.format_cookie(OIDC_TX_COOKIE, "", 0);
+            let mut resp = (
+                StatusCode::FORBIDDEN,
+                Html(format!(
+                    "<!DOCTYPE html><meta charset='utf-8'><h1>Access denied</h1><p>{}</p><p><a href='/'>Return to public catalog</a></p>",
+                    escape_html(&e)
+                )),
+            )
+                .into_response();
+            resp.headers_mut()
+                .append(header::SET_COOKIE, HeaderValue::from_str(&clear_tx).unwrap());
+            resp
+        }
+        Ok(Err(e)) => {
+            let clear_tx = auth.format_cookie(OIDC_TX_COOKIE, "", 0);
+            let mut resp = (
+                StatusCode::UNAUTHORIZED,
+                Html(format!(
+                    "<!DOCTYPE html><meta charset='utf-8'><h1>Authentication failed</h1><p>{}</p><p><a href='/auth/login'>Try again</a></p>",
+                    escape_html(&e)
+                )),
+            )
+                .into_response();
+            resp.headers_mut()
+                .append(header::SET_COOKIE, HeaderValue::from_str(&clear_tx).unwrap());
+            resp
+        }
         Err(_) => text_status(StatusCode::INTERNAL_SERVER_ERROR, "Internal error\n"),
     }
 }
 
-async fn auth_logout(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Response {
-    let (auth, _) = match authenticate(&st, &headers, true) {
-        Ok(v) => v,
-        Err(r) => return r,
-    };
+async fn auth_logout(
+    Extension((auth, ident)): Extension<(Arc<AuthManager>, AuthIdentity)>,
+) -> Response {
+    if let Some(ref sid) = ident.sid {
+        auth.revoke_session(sid);
+    }
     let clear = auth.format_cookie(SESSION_COOKIE, "", 0);
     let mut resp = Json(json!({ "ok": true })).into_response();
     resp.headers_mut()
@@ -418,11 +566,10 @@ async fn admin_ui(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Respon
         .into_response()
 }
 
-async fn api_me(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Response {
-    let (auth, ident) = match authenticate(&st, &headers, false) {
-        Ok(v) => v,
-        Err(r) => return r,
-    };
+async fn api_me(
+    State(st): State<Arc<AppState>>,
+    Extension((auth, ident)): Extension<(Arc<AuthManager>, AuthIdentity)>,
+) -> Response {
     Json(json!({
         "user": ident.user,
         "email": ident.email,
@@ -431,7 +578,8 @@ async fn api_me(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Response
         "via_cli_token": ident.via_cli_token,
         "required_group": auth.cfg.required_group,
         "public_base_url": auth.cfg.public_base_url,
-        "bound_key_id": auth.bound_key_for(&ident.user),
+        "bound_key_id": auth.bound_key_for_identity(&ident),
+        "key_management_enabled": st.allow_key_management,
     }))
     .into_response()
 }
@@ -651,8 +799,15 @@ async fn api_blob_put(
                 return json_error(StatusCode::BAD_REQUEST, format!("read stream: {e}"));
             }
         };
+        size = size.saturating_add(bytes.len() as u64);
+        if size > MAX_BLOB_UPLOAD_BYTES {
+            let _ = tokio::fs::remove_file(&tmp_path).await;
+            return json_error(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                format!("Blob exceeds maximum size ({MAX_BLOB_UPLOAD_BYTES} bytes)"),
+            );
+        }
         hasher.update(&bytes);
-        size += bytes.len() as u64;
         if let Err(e) = file.write_all(&bytes).await {
             let _ = tokio::fs::remove_file(&tmp_path).await;
             return json_error(StatusCode::INTERNAL_SERVER_ERROR, format!("write tmp: {e}"));
@@ -687,19 +842,21 @@ async fn api_blob_put(
 
 async fn api_bundle_preview(
     State(st): State<Arc<AppState>>,
-    headers: HeaderMap,
-    body: axum::body::Bytes,
+    Extension((auth, ident)): Extension<(Arc<AuthManager>, AuthIdentity)>,
+    req: Request<Body>,
 ) -> Response {
-    let (auth, ident) = match authenticate(&st, &headers, true) {
-        Ok(v) => v,
-        Err(r) => return r,
-    };
+    let (tmp_guard, _, _) =
+        match stream_body_to_temp(&st.data_dir, "bundle-prev", MAX_BUNDLE_UPLOAD_BYTES, req.into_body()).await {
+            Ok(v) => v,
+            Err(r) => return r,
+        };
     let data_dir = st.data_dir.clone();
     let keys = st.snapshot_keys();
-    let bound = auth.bound_key_for(&ident.user).map(ToString::to_string);
+    let bound = auth.bound_key_for_identity(&ident).map(ToString::to_string);
 
     let res = tokio::task::spawn_blocking(move || {
-        preview_psbundle(&body, &data_dir, &keys, bound.as_deref())
+        let _keep = &tmp_guard;
+        preview_psbundle_file(&tmp_guard.0, &data_dir, &keys, bound.as_deref())
     })
     .await;
     match res {
@@ -711,21 +868,23 @@ async fn api_bundle_preview(
 
 async fn api_bundle_apply(
     State(st): State<Arc<AppState>>,
-    headers: HeaderMap,
-    body: axum::body::Bytes,
+    Extension((auth, ident)): Extension<(Arc<AuthManager>, AuthIdentity)>,
+    req: Request<Body>,
 ) -> Response {
-    let (auth, ident) = match authenticate(&st, &headers, true) {
-        Ok(v) => v,
-        Err(r) => return r,
-    };
+    let (tmp_guard, _, _) =
+        match stream_body_to_temp(&st.data_dir, "bundle-apply", MAX_BUNDLE_UPLOAD_BYTES, req.into_body()).await {
+            Ok(v) => v,
+            Err(r) => return r,
+        };
     let data_dir = st.data_dir.clone();
     let keys = st.snapshot_keys();
-    let bound = auth.bound_key_for(&ident.user).map(ToString::to_string);
+    let bound = auth.bound_key_for_identity(&ident).map(ToString::to_string);
     let user = ident.user.clone();
     let via = if ident.via_cli_token { "cli-token" } else { "oidc-ui" }.to_string();
 
     let res = tokio::task::spawn_blocking(move || {
-        apply_psbundle(&body, &data_dir, &keys, bound.as_deref(), &user, &via)
+        let _keep = &tmp_guard;
+        apply_psbundle_file(&tmp_guard.0, &data_dir, &keys, bound.as_deref(), &user, &via)
     })
     .await;
     match res {
@@ -740,16 +899,12 @@ async fn api_bundle_apply(
 
 async fn api_publish_commit(
     State(st): State<Arc<AppState>>,
-    headers: HeaderMap,
+    Extension((auth, ident)): Extension<(Arc<AuthManager>, AuthIdentity)>,
     Json(req): Json<PublishCommitRequest>,
 ) -> Response {
-    let (auth, ident) = match authenticate(&st, &headers, true) {
-        Ok(v) => v,
-        Err(r) => return r,
-    };
     let data_dir = st.data_dir.clone();
     let keys = st.snapshot_keys();
-    let bound = auth.bound_key_for(&ident.user).map(ToString::to_string);
+    let bound = auth.bound_key_for_identity(&ident).map(ToString::to_string);
     let user = ident.user.clone();
     let via = if ident.via_cli_token { "cli-token" } else { "oidc-ui" }.to_string();
 
@@ -1132,16 +1287,21 @@ struct DraftUploadQuery {
 
 async fn api_draft_upload_file(
     State(st): State<Arc<AppState>>,
-    headers: HeaderMap,
     Query(q): Query<DraftUploadQuery>,
-    body: axum::body::Bytes,
+    req: Request<Body>,
 ) -> Response {
-    if let Err(r) = authenticate(&st, &headers, true) {
-        return r;
+    if let Err(e) = crate::validate::check_path(&q.path) {
+        return json_error(StatusCode::BAD_REQUEST, format!("Invalid path '{}': {e}", q.path));
     }
+    let (tmp_guard, sha256, size) =
+        match stream_body_to_temp(&st.data_dir, "draft", MAX_DRAFT_UPLOAD_BYTES, req.into_body()).await {
+            Ok(v) => v,
+            Err(r) => return r,
+        };
     let data_dir = st.data_dir.clone();
     let res = tokio::task::spawn_blocking(move || {
-        builder::ingest_custom_draft_file(&data_dir, &q.path, &body)
+        let _keep = &tmp_guard;
+        builder::ingest_custom_draft_file_from_path(&data_dir, &q.path, &tmp_guard.0, sha256, size)
     })
     .await;
     match res {
@@ -1307,13 +1467,18 @@ struct AddKeyReq {
 
 async fn api_keys_add(
     State(st): State<Arc<AppState>>,
-    headers: HeaderMap,
+    Extension((_auth, ident)): Extension<(Arc<AuthManager>, AuthIdentity)>,
     Json(req): Json<AddKeyReq>,
 ) -> Response {
-    let (_auth, ident) = match authenticate(&st, &headers, true) {
-        Ok(v) => v,
-        Err(r) => return r,
-    };
+    if !st.allow_key_management {
+        return json_error(
+            StatusCode::FORBIDDEN,
+            "Runtime public key management is disabled; manage packsync-keys.json offline and mount read-only (or enable --allow-key-management)",
+        );
+    }
+    if ident.via_cli_token {
+        return json_error(StatusCode::FORBIDDEN, "CLI tokens cannot modify trusted signing keys");
+    }
     let Some(ref pub_path) = st.pub_keys_path else {
         return json_error(StatusCode::BAD_REQUEST, "Server has no PACKSYNC_PUB_KEYS path configured");
     };
@@ -1366,13 +1531,18 @@ async fn api_keys_add(
 
 async fn api_keys_remove(
     State(st): State<Arc<AppState>>,
-    headers: HeaderMap,
+    Extension((_auth, ident)): Extension<(Arc<AuthManager>, AuthIdentity)>,
     AxumPath(key_id): AxumPath<String>,
 ) -> Response {
-    let (_auth, ident) = match authenticate(&st, &headers, true) {
-        Ok(v) => v,
-        Err(r) => return r,
-    };
+    if !st.allow_key_management {
+        return json_error(
+            StatusCode::FORBIDDEN,
+            "Runtime public key management is disabled; manage packsync-keys.json offline and mount read-only (or enable --allow-key-management)",
+        );
+    }
+    if ident.via_cli_token {
+        return json_error(StatusCode::FORBIDDEN, "CLI tokens cannot modify trusted signing keys");
+    }
     let Some(ref pub_path) = st.pub_keys_path else {
         return json_error(StatusCode::BAD_REQUEST, "Server has no PACKSYNC_PUB_KEYS path configured");
     };
@@ -1448,6 +1618,7 @@ pub fn run_serve(cfg: ServeConfig) -> Result<(), String> {
             auth: cfg.auth,
             trusted_keys: std::sync::RwLock::new(cfg.trusted_keys),
             pub_keys_path: cfg.pub_keys_path,
+            allow_key_management: cfg.allow_key_management,
             mc_versions_cache: std::sync::RwLock::new(None),
         });
 
@@ -1456,45 +1627,17 @@ pub fn run_serve(cfg: ServeConfig) -> Result<(), String> {
             let _ = auth.with_db(|c| search::rebuild_packs_fts(c, &state.data_dir, &state.snapshot_keys()));
         }
 
-        // Streaming / large-upload routes get no default 2MB body limit
+        // Streaming upload routes (authenticated BEFORE reading body via outer admin_auth_middleware)
         let upload_routes = Router::new()
             .route("/api/admin/blobs/{sha}", put(api_blob_put))
             .route("/api/admin/bundle/preview", post(api_bundle_preview))
             .route("/api/admin/bundle/apply", post(api_bundle_apply))
             .route("/api/admin/drafts/upload", post(api_draft_upload_file))
-            .layer(DefaultBodyLimit::max(2 * 1024 * 1024 * 1024)); // 2 GiB cap
+            .layer(DefaultBodyLimit::max(MAX_BUNDLE_UPLOAD_BYTES as usize));
 
-        let app = Router::new()
-            // Public read-only endpoints (HTTP §1)
-            .route("/", get(public_root).head(public_root).fallback(method_not_allowed_handler))
-            .route(
-                "/files/{sha}",
-                get(public_blob).head(public_blob).fallback(method_not_allowed_handler),
-            )
-            .route(
-                "/packs/index.json",
-                get(public_index_json)
-                    .head(public_index_json)
-                    .fallback(method_not_allowed_handler),
-            )
-            .route(
-                "/packsync-installer.jar",
-                get(public_installer_jar)
-                    .head(public_installer_jar)
-                    .fallback(method_not_allowed_handler),
-            )
-            .route(
-                "/packs/{pack}/{variant}/{file}",
-                get(public_pack_file)
-                    .head(public_pack_file)
-                    .fallback(method_not_allowed_handler),
-            )
-            // OIDC Auth
-            .route("/auth/login", get(auth_login))
-            .route("/auth/callback", get(auth_callback))
+        // All authenticated admin API & logout routes share pre-body auth + CSRF + CLI token scope middleware
+        let admin_api_routes = Router::new()
             .route("/auth/logout", post(auth_logout))
-            // Admin UI & JSON API
-            .route("/admin", get(admin_ui))
             .route("/api/admin/me", get(api_me))
             .route("/api/admin/status", get(api_status))
             .route("/api/admin/packs/search", get(api_packs_search))
@@ -1523,7 +1666,43 @@ pub fn run_serve(cfg: ServeConfig) -> Result<(), String> {
             .route("/api/admin/drafts/{name}", get(api_draft_get).put(api_draft_put).delete(api_draft_delete))
             .route("/api/admin/drafts/{name}/export-unsigned", post(api_draft_export_unsigned))
             .merge(upload_routes)
+            .route_layer(middleware::from_fn_with_state(
+                Arc::clone(&state),
+                admin_auth_middleware,
+            ));
+
+        let app = Router::new()
+            // Public read-only endpoints (HTTP §1)
+            .route("/", get(public_root).head(public_root).fallback(method_not_allowed_handler))
+            .route(
+                "/files/{sha}",
+                get(public_blob).head(public_blob).fallback(method_not_allowed_handler),
+            )
+            .route(
+                "/packs/index.json",
+                get(public_index_json)
+                    .head(public_index_json)
+                    .fallback(method_not_allowed_handler),
+            )
+            .route(
+                "/packsync-installer.jar",
+                get(public_installer_jar)
+                    .head(public_installer_jar)
+                    .fallback(method_not_allowed_handler),
+            )
+            .route(
+                "/packs/{pack}/{variant}/{file}",
+                get(public_pack_file)
+                    .head(public_pack_file)
+                    .fallback(method_not_allowed_handler),
+            )
+            // OIDC Auth & Admin UI
+            .route("/auth/login", get(auth_login))
+            .route("/auth/callback", get(auth_callback))
+            .route("/admin", get(admin_ui))
+            .merge(admin_api_routes)
             .fallback(fallback_handler)
+            .layer(middleware::from_fn(security_headers_middleware))
             .with_state(state);
 
         let listener = tokio::net::TcpListener::bind(&cfg.listen)

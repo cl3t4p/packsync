@@ -127,15 +127,23 @@ fn sha256_url(url_str: &str) -> Result<String, String> {
     if url_str.starts_with("https://") && !final_uri.starts_with("https://") {
         return Err(format!("urls: {url_str} redirected to plain HTTP ({final_uri})"));
     }
+    const MAX_EXTERNAL_FILE_BYTES: u64 = 512 * 1024 * 1024; // 512 MiB cap
     let mut reader = resp.body_mut().as_reader();
     let mut h = sha2::Sha256::new();
     let mut buf = [0u8; 64 * 1024];
+    let mut total = 0u64;
     loop {
         let n = reader
             .read(&mut buf)
             .map_err(|e| format!("urls: read failed for {url_str}: {e}"))?;
         if n == 0 {
             break;
+        }
+        total += n as u64;
+        if total > MAX_EXTERNAL_FILE_BYTES {
+            return Err(format!(
+                "urls: {url_str} exceeds maximum allowed size ({MAX_EXTERNAL_FILE_BYTES} bytes)"
+            ));
         }
         h.update(&buf[..n]);
     }

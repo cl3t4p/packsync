@@ -6,6 +6,18 @@ use std::path::{Path, PathBuf};
 use zip::ZipArchive;
 
 const IGNORE_DEPS: &[&str] = &["minecraft", "java", "fabricloader", "quilt_loader"];
+const MAX_MOD_META_BYTES: u64 = 2 * 1024 * 1024; // 2 MiB cap for fabric.mod.json / quilt.mod.json / mods.toml
+const MAX_NESTED_JAR_BYTES: u64 = 32 * 1024 * 1024; // 32 MiB cap per nested Jar-in-Jar
+const MAX_NESTED_JARS: usize = 64;
+
+fn read_bounded<R: Read>(r: R, limit: u64) -> Option<Vec<u8>> {
+    let mut buf = Vec::new();
+    r.take(limit + 1).read_to_end(&mut buf).ok()?;
+    if buf.len() as u64 > limit {
+        return None;
+    }
+    Some(buf)
+}
 
 #[derive(Debug, Clone)]
 pub enum ModLoader {
@@ -112,25 +124,24 @@ fn parse_quilt_json(bytes: &[u8]) -> Option<(String, HashSet<String>, HashSet<St
     Some((env, ids, deps, jij))
 }
 
-fn inspect_nested_jar(bytes: &[u8], depth: u8, ids: &mut HashSet<String>) {
-    if depth == 0 {
+fn inspect_nested_jar(bytes: &[u8], depth: u8, budget: &mut usize, ids: &mut HashSet<String>) {
+    if depth == 0 || *budget == 0 {
         return;
     }
+    *budget -= 1;
     let Ok(mut z) = ZipArchive::new(Cursor::new(bytes)) else {
         return;
     };
     let mut jij_paths = Vec::new();
-    if let Ok(mut f) = z.by_name("fabric.mod.json") {
-        let mut buf = Vec::new();
-        if f.read_to_end(&mut buf).is_ok()
+    if let Ok(f) = z.by_name("fabric.mod.json") {
+        if let Some(buf) = read_bounded(f, MAX_MOD_META_BYTES)
             && let Some((_, sub_ids, _, sub_jij)) = parse_fabric_json(&buf)
         {
             ids.extend(sub_ids);
             jij_paths.extend(sub_jij);
         }
-    } else if let Ok(mut f) = z.by_name("quilt.mod.json") {
-        let mut buf = Vec::new();
-        if f.read_to_end(&mut buf).is_ok()
+    } else if let Ok(f) = z.by_name("quilt.mod.json") {
+        if let Some(buf) = read_bounded(f, MAX_MOD_META_BYTES)
             && let Some((_, sub_ids, _, sub_jij)) = parse_quilt_json(&buf)
         {
             ids.extend(sub_ids);
@@ -138,12 +149,14 @@ fn inspect_nested_jar(bytes: &[u8], depth: u8, ids: &mut HashSet<String>) {
         }
     }
     for jp in jij_paths {
+        if *budget == 0 {
+            break;
+        }
         let clean = jp.trim_start_matches('/');
-        if let Ok(mut f) = z.by_name(clean) {
-            let mut nested = Vec::new();
-            if f.read_to_end(&mut nested).is_ok() {
-                inspect_nested_jar(&nested, depth - 1, ids);
-            }
+        if let Ok(f) = z.by_name(clean)
+            && let Some(nested) = read_bounded(f, MAX_NESTED_JAR_BYTES)
+        {
+            inspect_nested_jar(&nested, depth - 1, budget, ids);
         }
     }
 }
@@ -151,23 +164,27 @@ fn inspect_nested_jar(bytes: &[u8], depth: u8, ids: &mut HashSet<String>) {
 pub fn read_mod_metadata(jar_path: &Path) -> Option<ModMeta> {
     let f = File::open(jar_path).ok()?;
     let mut z = ZipArchive::new(f).ok()?;
+    let mut budget = MAX_NESTED_JARS;
 
     // Check Fabric
-    let fabric_buf = z.by_name("fabric.mod.json").ok().and_then(|mut entry| {
-        let mut buf = Vec::new();
-        entry.read_to_end(&mut buf).ok().map(|_| buf)
-    });
+    let fabric_buf = z
+        .by_name("fabric.mod.json")
+        .ok()
+        .and_then(|entry| read_bounded(entry, MAX_MOD_META_BYTES));
     if let Some(buf) = fabric_buf
         && let Some((env, mut ids, deps, jij)) = parse_fabric_json(&buf)
     {
         for jp in jij {
+            if budget == 0 {
+                break;
+            }
             let clean = jp.trim_start_matches('/');
-            let nested = z.by_name(clean).ok().and_then(|mut nf| {
-                let mut b = Vec::new();
-                nf.read_to_end(&mut b).ok().map(|_| b)
-            });
+            let nested = z
+                .by_name(clean)
+                .ok()
+                .and_then(|nf| read_bounded(nf, MAX_NESTED_JAR_BYTES));
             if let Some(b) = nested {
-                inspect_nested_jar(&b, 2, &mut ids);
+                inspect_nested_jar(&b, 2, &mut budget, &mut ids);
             }
         }
         return Some(ModMeta {
@@ -179,21 +196,24 @@ pub fn read_mod_metadata(jar_path: &Path) -> Option<ModMeta> {
     }
 
     // Check Quilt
-    let quilt_buf = z.by_name("quilt.mod.json").ok().and_then(|mut entry| {
-        let mut buf = Vec::new();
-        entry.read_to_end(&mut buf).ok().map(|_| buf)
-    });
+    let quilt_buf = z
+        .by_name("quilt.mod.json")
+        .ok()
+        .and_then(|entry| read_bounded(entry, MAX_MOD_META_BYTES));
     if let Some(buf) = quilt_buf
         && let Some((env, mut ids, deps, jij)) = parse_quilt_json(&buf)
     {
         for jp in jij {
+            if budget == 0 {
+                break;
+            }
             let clean = jp.trim_start_matches('/');
-            let nested = z.by_name(clean).ok().and_then(|mut nf| {
-                let mut b = Vec::new();
-                nf.read_to_end(&mut b).ok().map(|_| b)
-            });
+            let nested = z
+                .by_name(clean)
+                .ok()
+                .and_then(|nf| read_bounded(nf, MAX_NESTED_JAR_BYTES));
             if let Some(b) = nested {
-                inspect_nested_jar(&b, 2, &mut ids);
+                inspect_nested_jar(&b, 2, &mut budget, &mut ids);
             }
         }
         return Some(ModMeta {
@@ -206,9 +226,10 @@ pub fn read_mod_metadata(jar_path: &Path) -> Option<ModMeta> {
 
     // Check Forge / NeoForge
     for toml_name in ["META-INF/neoforge.mods.toml", "META-INF/mods.toml"] {
-        if let Ok(mut entry) = z.by_name(toml_name) {
-            let mut text = String::new();
-            if entry.read_to_string(&mut text).is_ok() {
+        if let Ok(entry) = z.by_name(toml_name) {
+            if let Some(bytes) = read_bounded(entry, MAX_MOD_META_BYTES)
+                && let Ok(text) = String::from_utf8(bytes)
+            {
                 let lower = text.to_ascii_lowercase();
                 let is_client_hint = lower.contains("displaytest=\"ignore_all_version\"")
                     || lower.contains("displaytest = \"ignore_all_version\"")

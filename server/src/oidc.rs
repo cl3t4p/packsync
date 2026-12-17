@@ -14,8 +14,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
-use std::fs;
-use std::os::unix::fs::PermissionsExt;
+use std::fs::{self, OpenOptions};
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration as StdDuration;
@@ -57,6 +57,10 @@ pub struct OidcTxState {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SessionData {
+    #[serde(default)]
+    pub sid: String,
+    #[serde(default)]
+    pub sub: Option<String>,
     pub user: String,
     pub email: Option<String>,
     pub groups: Vec<String>,
@@ -66,6 +70,8 @@ pub struct SessionData {
 
 #[derive(Debug, Clone)]
 pub struct AuthIdentity {
+    pub sid: Option<String>,
+    pub sub: Option<String>,
     pub user: String,
     pub email: Option<String>,
     pub groups: Vec<String>,
@@ -97,9 +103,16 @@ impl AuthManager {
             fs::create_dir_all(parent)
                 .map_err(|e| format!("create dir {}: {e}", parent.display()))?;
         }
+        if !db_path.exists() {
+            let _ = OpenOptions::new()
+                .create(true)
+                .write(true)
+                .mode(0o600)
+                .open(db_path);
+        }
+        let _ = fs::set_permissions(db_path, fs::Permissions::from_mode(0o600));
         let conn = Connection::open(db_path)
             .map_err(|e| format!("open token DB {}: {e}", db_path.display()))?;
-        let _ = fs::set_permissions(db_path, fs::Permissions::from_mode(0o600));
         conn.execute_batch(
             "PRAGMA journal_mode = WAL;
              PRAGMA synchronous = FULL;
@@ -115,9 +128,24 @@ impl AuthManager {
                  expires_at  INTEGER NOT NULL
              );
              CREATE INDEX IF NOT EXISTS idx_cli_tokens_user ON cli_tokens(user);
-             CREATE INDEX IF NOT EXISTS idx_cli_tokens_exp  ON cli_tokens(expires_at);",
+             CREATE INDEX IF NOT EXISTS idx_cli_tokens_exp  ON cli_tokens(expires_at);
+             CREATE TABLE IF NOT EXISTS sessions (
+                 sid        TEXT PRIMARY KEY,
+                 user       TEXT NOT NULL,
+                 created_at INTEGER NOT NULL,
+                 expires_at INTEGER NOT NULL
+             );
+             CREATE INDEX IF NOT EXISTS idx_sessions_exp ON sessions(expires_at);",
         )
         .map_err(|e| format!("init token DB schema: {e}"))?;
+        for suffix in ["-wal", "-shm"] {
+            let mut side = db_path.as_os_str().to_os_string();
+            side.push(suffix);
+            let sp = Path::new(&side);
+            if sp.exists() {
+                let _ = fs::set_permissions(sp, fs::Permissions::from_mode(0o600));
+            }
+        }
         crate::builder::init_drafts_table(&conn)?;
         crate::search::init_fts_tables(&conn)?;
 
@@ -182,6 +210,15 @@ impl AuthManager {
             .map(String::as_str)
     }
 
+    pub fn bound_key_for_identity(&self, ident: &AuthIdentity) -> Option<&str> {
+        if let Some(ref sub) = ident.sub
+            && let Some(k) = self.cfg.key_bindings.get(&sub.to_ascii_lowercase())
+        {
+            return Some(k.as_str());
+        }
+        self.bound_key_for(&ident.user)
+    }
+
     pub fn redirect_uri(&self) -> String {
         format!("{}/auth/callback", self.cfg.public_base_url.trim_end_matches('/'))
     }
@@ -211,6 +248,25 @@ impl AuthManager {
             .body_mut()
             .read_json()
             .map_err(|e| format!("parse OIDC discovery ({url}): {e}"))?;
+        // OIDC Discovery 1.0 §4.3: issuer MUST match configured issuer_url
+        if doc.issuer.trim_end_matches('/') != base {
+            return Err(format!(
+                "OIDC discovery issuer mismatch: expected '{base}', got '{}'",
+                doc.issuer
+            ));
+        }
+        // Validate discovered endpoint URLs enforce HTTPS (unless loopback/insecure_dev)
+        for (label, ep) in [
+            ("authorization_endpoint", Some(doc.authorization_endpoint.as_str())),
+            ("token_endpoint", Some(doc.token_endpoint.as_str())),
+            ("jwks_uri", Some(doc.jwks_uri.as_str())),
+            ("userinfo_endpoint", doc.userinfo_endpoint.as_deref()),
+        ] {
+            if let Some(raw_ep) = ep {
+                crate::validate::validate_public_base_url(raw_ep, self.cfg.insecure_dev)
+                    .map_err(|e| format!("OIDC discovery unsafe {label}: {e}"))?;
+            }
+        }
         if let Ok(mut guard) = self.discovery.write() {
             *guard = Some(doc.clone());
         }
@@ -369,6 +425,10 @@ impl AuthManager {
             .or_else(|| claims.get("sub").and_then(Value::as_str))
             .unwrap_or("")
             .to_string();
+        let sub = claims
+            .get("sub")
+            .and_then(Value::as_str)
+            .map(ToString::to_string);
         let mut email = claims
             .get("email")
             .and_then(Value::as_str)
@@ -413,12 +473,27 @@ impl AuthManager {
             ));
         }
 
+        let sid = random_b64url(24);
+        let now_ts = Utc::now().timestamp();
+        let exp_ts = (Utc::now() + Duration::hours(8)).timestamp();
+        {
+            let conn = self.db.lock().map_err(|_| "DB lock poisoned".to_string())?;
+            let _ = conn.execute("DELETE FROM sessions WHERE expires_at <= ?1", params![now_ts]);
+            conn.execute(
+                "INSERT INTO sessions (sid, user, created_at, expires_at) VALUES (?1, ?2, ?3, ?4)",
+                params![sid, user, now_ts, exp_ts],
+            )
+            .map_err(|e| format!("store session: {e}"))?;
+        }
+
         Ok(SessionData {
+            sid,
+            sub,
             user,
             email,
             groups,
             csrf_token: random_b64url(24),
-            exp: (Utc::now() + Duration::hours(8)).timestamp(),
+            exp: exp_ts,
         })
     }
 
@@ -452,6 +527,7 @@ impl AuthManager {
         let dec_key = DecodingKey::from_jwk(&jwk)
             .map_err(|e| format!("construct decoding key from JWK: {e}"))?;
         let mut validation = Validation::new(alg);
+        validation.validate_nbf = true;
         validation.set_audience(&[self.cfg.client_id.as_str()]);
         let iss_a = doc.issuer.clone();
         let iss_b = doc.issuer.trim_end_matches('/').to_string();
@@ -473,7 +549,8 @@ impl AuthManager {
 
     pub fn verify_session_cookie(&self, raw_cookie: &str) -> Option<SessionData> {
         let sess: SessionData = self.open_json(b"packsync-session", raw_cookie).ok()?;
-        if Utc::now().timestamp() > sess.exp {
+        let now_ts = Utc::now().timestamp();
+        if now_ts > sess.exp || sess.sid.is_empty() {
             return None;
         }
         if !self.cfg.required_group.is_empty()
@@ -481,7 +558,30 @@ impl AuthManager {
         {
             return None;
         }
+        let conn = self.db.lock().ok()?;
+        let row: Option<i64> = conn
+            .query_row(
+                "SELECT expires_at FROM sessions WHERE sid = ?1 AND user = ?2",
+                params![sess.sid, sess.user],
+                |r| r.get(0),
+            )
+            .optional()
+            .ok()?;
+        let db_exp = row?;
+        if db_exp <= now_ts {
+            let _ = conn.execute("DELETE FROM sessions WHERE sid = ?1", params![sess.sid]);
+            return None;
+        }
         Some(sess)
+    }
+
+    pub fn revoke_session(&self, sid: &str) -> bool {
+        let Ok(conn) = self.db.lock() else {
+            return false;
+        };
+        conn.execute("DELETE FROM sessions WHERE sid = ?1", params![sid])
+            .map(|n| n > 0)
+            .unwrap_or(false)
     }
 
     pub fn mint_cli_token(
@@ -557,6 +657,8 @@ impl AuthManager {
             return None;
         }
         Some(AuthIdentity {
+            sid: None,
+            sub: None,
             user,
             email,
             groups,

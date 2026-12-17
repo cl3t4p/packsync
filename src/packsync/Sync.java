@@ -2,7 +2,7 @@ package packsync;
 
 import java.io.IOException;
 import java.io.InputStream;
-import java.net.InetAddress;
+import java.io.ByteArrayOutputStream;
 import java.net.URI;
 import java.net.URISyntaxException;
 import java.net.http.HttpClient;
@@ -94,6 +94,7 @@ public final class Sync {
 
     private static final int THREADS = 4;
     private static final int ATTEMPTS = 3;
+    private static final int MAX_MANIFEST_BYTES = 32 * 1024 * 1024; // 32 MiB cap for signed manifests
     private static final String STATE_DIR = ".packsync";
     private static final Set<String> MANIFEST_KEYS = Set.of(
             "schema", "pack", "variant", "revision", "generated", "expires", "files", "clean");
@@ -135,8 +136,12 @@ public final class Sync {
         Log.info("Fetching manifest " + manifestUri);
         String rawEnvelope;
         HttpStream hs = open(manifestUri);
+        if (hs.contentLength.isPresent() && hs.contentLength.getAsLong() > MAX_MANIFEST_BYTES) {
+            hs.body.close();
+            throw new SecurityViolationException("Manifest exceeds maximum allowed size (" + MAX_MANIFEST_BYTES + " bytes)");
+        }
         try (InputStream in = hs.body) {
-            rawEnvelope = new String(in.readAllBytes(), StandardCharsets.UTF_8);
+            rawEnvelope = new String(readBounded(in, MAX_MANIFEST_BYTES, "manifest"), StandardCharsets.UTF_8);
         }
 
         listener.status("Verifying manifest signature...");
@@ -276,9 +281,27 @@ public final class Sync {
 
     // ------------------------------------------------------------------ validation & transport
 
+    static byte[] readBounded(InputStream in, int maxBytes, String what) throws IOException {
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        byte[] buf = new byte[16 * 1024];
+        int total = 0;
+        int n;
+        while ((n = in.read(buf)) > 0) {
+            total += n;
+            if (total > maxBytes) {
+                throw new SecurityViolationException(what + " exceeds maximum allowed size (" + maxBytes + " bytes)");
+            }
+            out.write(buf, 0, n);
+        }
+        return out.toByteArray();
+    }
+
     static void verifyUrlScope(URI manifestUri, String pack, String variant) throws SecurityViolationException {
+        String scheme = manifestUri.getScheme() == null ? "" : manifestUri.getScheme().toLowerCase(Locale.ROOT);
         String path = manifestUri.getPath();
-        if (path == null) return;
+        if (path == null) {
+            throw new SecurityViolationException("Manifest URL has no path: " + manifestUri);
+        }
         Matcher m = MANIFEST_URL_SCOPE_RE.matcher(path);
         if (m.matches()) {
             String urlPack = m.group(1);
@@ -288,7 +311,16 @@ public final class Sync {
                         "Manifest scope mismatch: URL requested " + urlPack + "/" + urlVariant
                                 + ", but signed manifest is for " + pack + "/" + variant);
             }
+        } else if (!scheme.equals("file")) {
+            throw new SecurityViolationException(
+                    "Manifest URL does not match required /packs/<pack>/<variant>/manifest.json scope path: " + manifestUri);
         }
+    }
+
+    static boolean isLiteralLoopbackHost(String host) {
+        if (host == null) return false;
+        String h = host.toLowerCase(Locale.ROOT);
+        return h.equals("localhost") || h.equals("127.0.0.1") || h.equals("::1") || h.equals("[::1]");
     }
 
     static void checkTransportSecurity(URI uri, boolean allowFileScheme) throws SecurityViolationException {
@@ -303,14 +335,10 @@ public final class Sync {
             return;
         }
         if (scheme.equals("http") && uri.getHost() != null) {
-            if (Boolean.getBoolean("packsync.insecureDev")) return;
-            try {
-                InetAddress addr = InetAddress.getByName(uri.getHost());
-                if (addr.isLoopbackAddress()) return;
-            } catch (IOException ignored) { }
+            if (Boolean.getBoolean("packsync.insecureDev") || isLiteralLoopbackHost(uri.getHost())) return;
         }
         throw new SecurityViolationException(
-                "Refusing insecure URL (https:// required in production; localhost or -Dpacksync.insecureDev=true for dev): "
+                "Refusing insecure URL (https:// required in production; localhost/127.0.0.1/[::1] or -Dpacksync.insecureDev=true for dev): "
                         + uri);
     }
 

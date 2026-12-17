@@ -413,7 +413,7 @@
       <div id="keysTable"></div>
     </div>
 
-    <div class="card">
+    <div id="addKeyCard" class="card">
       <h3>Add Maintainer Public Key</h3>
       <p class="muted">Drop a maintainer's public key file (<code>friend-pub.json</code>) or paste its JSON below. Only public keys are accepted; private keys never leave the maintainer's machine.</p>
       <div class="row-inline" style="margin-bottom:0.65rem">
@@ -498,6 +498,13 @@ let PENDING_FILE = null;
 
 function esc(s) {
   return String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+}
+function safeUrl(u, allowMailto = false) {
+  if (!u) return null;
+  const trimmed = String(u).trim();
+  if (/^https?:\/\//i.test(trimmed)) return trimmed;
+  if (allowMailto && /^mailto:/i.test(trimmed)) return trimmed;
+  return null;
 }
 function fmtBytes(n) {
   if (n >= 1e9) return (n / 1e9).toFixed(2) + ' GB';
@@ -766,7 +773,7 @@ function renderPacksList(packs, hitMap) {
                   <div class="row-inline">
                     <button class="btn sm" onclick="inspectVariant('${esc(p.name)}','${esc(v.variant)}')">Files</button>
                     <button class="btn sm" data-copy="${esc('-javaagent:packsync.jar=' + v.url)}" data-copy-label="Copied JVM argument for ${esc(p.name + '/' + v.variant)}">Copy JVM arg</button>
-                    <a class="btn sm" href="${esc(v.url)}" target="_blank">JSON</a>
+                    ${safeUrl(v.url) ? `<a class="btn sm" href="${esc(safeUrl(v.url))}" target="_blank" rel="noopener noreferrer">JSON</a>` : ''}
                   </div>
                 </td>
               </tr>
@@ -779,13 +786,16 @@ function renderPacksList(packs, hitMap) {
 }
 
 function renderTrustedKeys() {
-  // Trusted keys table
+  const canManage = Boolean(ME && ME.key_management_enabled);
+  const addCard = document.getElementById('addKeyCard');
+  if (addCard) addCard.style.display = canManage ? '' : 'none';
   const bindings = STATUS.key_bindings || {};
+  const roBanner = canManage ? '' : '<div class="alert info" style="margin-bottom:0.75rem">Trusted keys are read-only in production. Manage <code>packsync-keys.json</code> offline via <code>packsync-srv keys</code> and mount it read-only (<code>:ro</code>).</div>';
   if (!STATUS.trusted_keys.length) {
-    document.getElementById('keysTable').innerHTML = '<div class="alert info">No trusted keys configured yet. Add your first public key below to start accepting signed releases!</div>';
+    document.getElementById('keysTable').innerHTML = roBanner + '<div class="alert info">No trusted keys configured yet.</div>';
     return;
   }
-  document.getElementById('keysTable').innerHTML = `
+  document.getElementById('keysTable').innerHTML = roBanner + `
     <table>
       <thead><tr><th>Label</th><th>Key ID</th><th>Algorithm</th><th>Bound User(s)</th><th></th></tr></thead>
       <tbody>
@@ -796,7 +806,7 @@ function renderTrustedKeys() {
             <td class="nowrap"><button type="button" class="key-chip" title="${esc(k.key_id)} (click to copy)" data-copy="${esc(k.key_id)}" data-copy-label="Copied Key ID">${esc(k.key_id)}</button></td>
             <td><span class="pill pq">ed25519+ml-dsa-87</span></td>
             <td>${users.length ? users.map(u => `<span class="pill accent">${esc(u)}</span>`).join(' ') : '<span class="muted">Any group member</span>'}</td>
-            <td>${STATUS.trusted_keys.length > 1 ? `<button class="btn sm danger" onclick="removePublicKey(${esc(JSON.stringify(k.key_id))})">Remove</button>` : '<span class="muted">Last key</span>'}</td>
+            <td>${canManage ? (STATUS.trusted_keys.length > 1 ? `<button class="btn sm danger" onclick="removePublicKey(${esc(JSON.stringify(k.key_id))})">Remove</button>` : '<span class="muted">Last key</span>') : '<span class="muted">Read-only</span>'}</td>
           </tr>`;
         }).join('')}
       </tbody>
@@ -1427,37 +1437,37 @@ function renderDraftVariants() {
           <div class="row-inline">
             <b>${esc(vn)}</b>
             <label class="muted">extends:
-              <select onchange="setVariantExtends('${esc(vn)}', this.value)" style="margin-left:0.3rem">
+              <select onchange="setVariantExtends(${esc(JSON.stringify(vn))}, this.value)" style="margin-left:0.3rem">
                 <option value="">(none)</option>
                 ${otherVars.map(o => `<option value="${esc(o)}" ${v.extends === o ? 'selected' : ''}>${esc(o)}</option>`).join('')}
               </select>
             </label>
           </div>
-          ${vnames.length > 1 ? `<button class="btn sm danger" onclick="removeDraftVariant('${esc(vn)}')">Remove Variant</button>` : ''}
+          ${vnames.length > 1 ? `<button class="btn sm danger" onclick="removeDraftVariant(${esc(JSON.stringify(vn))})">Remove Variant</button>` : ''}
         </div>
         <div class="muted" style="font-size:0.8rem">Click a file below to exclude it from <b>${esc(vn)}</b>:</div>
         <div class="chip-wrap">
           ${baseFiles.length ? baseFiles.map(f => {
             const isEx = exSet.has(f.path.toLowerCase());
-            return `<button type="button" class="mod-toggle ${isEx ? 'excluded' : ''}" onclick="toggleVariantExclude('${esc(vn)}', ${esc(JSON.stringify(f.path))})">${esc(f.path)}</button>`;
+            return `<button type="button" class="mod-toggle ${isEx ? 'excluded' : ''}" onclick="toggleVariantExclude(${esc(JSON.stringify(vn))}, ${esc(JSON.stringify(f.path))})">${esc(f.path)}</button>`;
           }).join('') : '<span class="muted">Add base files first</span>'}
         </div>
         <div class="row-inline" style="margin-top:0.5rem">
           <input id="glob-${esc(vn)}" type="text" placeholder="Add exclude glob (e.g. shaderpacks/**)" style="width:270px">
-          <button class="btn sm" onclick="addVariantGlob('${esc(vn)}')">+ Exclude Glob</button>
+          <button class="btn sm" onclick="addVariantGlob(${esc(JSON.stringify(vn))})">+ Exclude Glob</button>
           <span class="muted">${(v.exclude || []).filter(g => !baseFiles.some(f => f.path.toLowerCase() === g.toLowerCase())).map(g =>
-            `<span class="pill warn" style="cursor:pointer" title="Click to remove glob" onclick="removeVariantGlob('${esc(vn)}', ${esc(JSON.stringify(g))})">${esc(g)} &times;</span>`
+            `<span class="pill warn" style="cursor:pointer" title="Click to remove glob" onclick="removeVariantGlob(${esc(JSON.stringify(vn))}, ${esc(JSON.stringify(g))})">${esc(g)} &times;</span>`
           ).join(' ')}</span>
         </div>
         <div style="margin-top:0.75rem;padding-top:0.65rem;border-top:1px solid var(--border)">
           <div class="row-inline">
             <span class="muted"><b>Variant Overlays:</b></span>
             <input id="ovpath-${esc(vn)}" type="text" placeholder="overlay path (e.g. config/sodium-options.json)" style="width:270px">
-            <input id="ovfile-${esc(vn)}" type="file" style="display:none" onchange="uploadVariantOverlay('${esc(vn)}', this)">
-            <button class="btn sm" onclick="document.getElementById('ovfile-${esc(vn)}').click()">Upload Overlay File</button>
+            <input id="ovfile-${esc(vn)}" type="file" style="display:none" onchange="uploadVariantOverlay(${esc(JSON.stringify(vn))}, this)">
+            <button class="btn sm" onclick="document.getElementById('ovfile-' + ${esc(JSON.stringify(vn))}).click()">Upload Overlay File</button>
           </div>
           ${(v.overlays || []).length ? `<div class="chip-wrap" style="margin-top:0.45rem">${v.overlays.map((ov, oi) =>
-            `<span class="pill accent">${esc(ov.path)} (${fmtBytes(ov.size)}) <a href="javascript:void(0)" style="color:#fda4af;margin-left:4px" onclick="removeVariantOverlay('${esc(vn)}', ${oi})">&times;</a></span>`
+            `<span class="pill accent">${esc(ov.path)} (${fmtBytes(ov.size)}) <button type="button" style="background:none;border:none;color:#fda4af;margin-left:4px;cursor:pointer;padding:0" onclick="removeVariantOverlay(${esc(JSON.stringify(vn))}, ${oi})">&times;</button></span>`
           ).join('')}</div>` : ''}
         </div>
       </div>
@@ -1591,7 +1601,7 @@ async function uploadCustomFiles(fileList) {
 // Modrinth search & rich project detail / version picker modal
 let MR_MODAL_STATE = null;
 
-function sanitizeHtml(dirtyHtml) {
+function sanitizeHtmlToFragment(dirtyHtml) {
   const ALLOWED_TAGS = new Set([
     'H1','H2','H3','H4','H5','H6','P','DIV','SPAN','BR','HR','CENTER',
     'STRONG','B','EM','I','U','S','DEL','CODE','PRE','BLOCKQUOTE',
@@ -1599,13 +1609,6 @@ function sanitizeHtml(dirtyHtml) {
     'DETAILS','SUMMARY','SUB','SUP','KBD'
   ]);
   const DROP_SUBTREE = new Set(['SCRIPT','STYLE','IFRAME','OBJECT','EMBED','SVG','MATH','FORM','INPUT','TEXTAREA','SELECT','BUTTON','NOSCRIPT']);
-  const safeUrl = (u, allowMailto) => {
-    if (!u) return null;
-    const trimmed = u.trim();
-    if (/^https?:\/\//i.test(trimmed)) return trimmed;
-    if (allowMailto && /^mailto:/i.test(trimmed)) return trimmed;
-    return null;
-  };
   const doc = new DOMParser().parseFromString(dirtyHtml, 'text/html');
   function cleanNode(node) {
     if (node.nodeType === Node.TEXT_NODE) {
@@ -1658,16 +1661,16 @@ function sanitizeHtml(dirtyHtml) {
     }
     return el;
   }
-  const wrap = document.createElement('div');
+  const frag = document.createDocumentFragment();
   for (const ch of Array.from(doc.body.childNodes)) {
     const cleaned = cleanNode(ch);
-    if (cleaned) wrap.appendChild(cleaned);
+    if (cleaned) frag.appendChild(cleaned);
   }
-  return wrap.innerHTML;
+  return frag;
 }
 
 function renderSafeMarkdown(src) {
-  if (!src || !String(src).trim()) return '<span class="muted">No description provided.</span>';
+  if (!src || !String(src).trim()) return document.createDocumentFragment();
   const codeBlocks = [];
   let text = String(src).replace(/\r\n/g, '\n');
 
@@ -1797,8 +1800,27 @@ function renderSafeMarkdown(src) {
   }
   flushTable(); flushList(); flushBq();
   html = html.replace(/@@CODEBLOCK_(\d+)@@/g, (_, i) => codeBlocks[parseInt(i, 10)] || '');
-  const clean = sanitizeHtml(html);
-  return clean || '<span class="muted">No description provided.</span>';
+  return sanitizeHtmlToFragment(html);
+}
+
+function mountSafeMarkdown(el, src) {
+  el.textContent = '';
+  if (!src || !String(src).trim()) {
+    const sp = document.createElement('span');
+    sp.className = 'muted';
+    sp.textContent = 'No description provided.';
+    el.appendChild(sp);
+    return;
+  }
+  const frag = renderSafeMarkdown(src);
+  if (!frag.childNodes.length) {
+    const sp = document.createElement('span');
+    sp.className = 'muted';
+    sp.textContent = 'No description provided.';
+    el.appendChild(sp);
+    return;
+  }
+  el.appendChild(frag);
 }
 
 async function searchModrinth() {
@@ -1818,7 +1840,7 @@ async function searchModrinth() {
     }
     box.innerHTML = hits.map(h => `
       <div class="mr-item" onclick="openModrinthModal(${esc(JSON.stringify(h.project_id))}, ${esc(JSON.stringify(h.title || ''))}, ${esc(JSON.stringify(h.author || ''))})">
-        <img src="${esc(h.icon_url || '')}" alt="" onerror="this.style.visibility='hidden'">
+        <img src="${esc(safeUrl(h.icon_url) || '')}" alt="" onerror="this.style.visibility='hidden'">
         <div class="mr-meta">
           <div class="mr-title">
             <span>${esc(h.title)}</span>
@@ -1860,10 +1882,10 @@ async function openModrinthModal(projectId, fallbackTitle, author) {
     titleEl.textContent = proj.title || fallbackTitle || projectId;
 
     const links = [];
-    if (proj.slug) links.push(`<a class="btn sm" href="https://modrinth.com/mod/${esc(proj.slug)}" target="_blank" rel="noopener">Modrinth &#8599;</a>`);
-    if (proj.source_url) links.push(`<a class="btn sm" href="${esc(proj.source_url)}" target="_blank" rel="noopener">Source &#8599;</a>`);
-    if (proj.issues_url) links.push(`<a class="btn sm" href="${esc(proj.issues_url)}" target="_blank" rel="noopener">Issues &#8599;</a>`);
-    if (proj.wiki_url) links.push(`<a class="btn sm" href="${esc(proj.wiki_url)}" target="_blank" rel="noopener">Wiki &#8599;</a>`);
+    if (proj.slug) links.push(`<a class="btn sm" href="https://modrinth.com/mod/${esc(encodeURIComponent(proj.slug))}" target="_blank" rel="noopener noreferrer">Modrinth &#8599;</a>`);
+    if (safeUrl(proj.source_url)) links.push(`<a class="btn sm" href="${esc(safeUrl(proj.source_url))}" target="_blank" rel="noopener noreferrer">Source &#8599;</a>`);
+    if (safeUrl(proj.issues_url)) links.push(`<a class="btn sm" href="${esc(safeUrl(proj.issues_url))}" target="_blank" rel="noopener noreferrer">Issues &#8599;</a>`);
+    if (safeUrl(proj.wiki_url)) links.push(`<a class="btn sm" href="${esc(safeUrl(proj.wiki_url))}" target="_blank" rel="noopener noreferrer">Wiki &#8599;</a>`);
 
     const cats = (proj.categories || []).map(c => `<span class="pill">${esc(c)}</span>`).join(' ');
     const lic = proj.license && (proj.license.name || proj.license.id);
@@ -1892,7 +1914,7 @@ async function openModrinthModal(projectId, fallbackTitle, author) {
 
     bodyEl.innerHTML = `
       <div class="mr-modal-head">
-        <img src="${esc(proj.icon_url || '')}" alt="" onerror="this.style.visibility='hidden'">
+        <img src="${esc(safeUrl(proj.icon_url) || '')}" alt="" onerror="this.style.visibility='hidden'">
         <div style="flex:1;min-width:0">
           <div class="muted" style="margin-bottom:0.35rem">${esc(proj.description || '')}</div>
           <div class="chip-wrap">
@@ -1909,8 +1931,9 @@ async function openModrinthModal(projectId, fallbackTitle, author) {
       </div>
       ${versionSection}
       <h3 style="margin:0.85rem 0 0.45rem;font-size:0.95rem">Description</h3>
-      <div class="mr-body">${renderSafeMarkdown(proj.body)}</div>
+      <div id="mrModalDescBody" class="mr-body"></div>
     `;
+    mountSafeMarkdown(document.getElementById('mrModalDescBody'), proj.body);
     if (versions && versions.length) updateMrModalVersionPreview();
   } catch (err) {
     bodyEl.innerHTML = `<div class="alert err">Failed to load project: ${esc(err.message)}</div>`;

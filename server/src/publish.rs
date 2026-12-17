@@ -47,10 +47,14 @@ pub struct IndexVariantInfo {
     pub url: String,
     pub files: usize,
     pub bytes: u64,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none", default)]
     pub mrpack: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub mrpack_sha256: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
     pub prism: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub prism_sha256: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -70,10 +74,12 @@ pub struct IndexPayload {
     pub schema: u32,
     pub revision: u64,
     pub generated: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none", default)]
     pub expires: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none", default)]
     pub installer: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub installer_sha256: Option<String>,
     pub packs: Vec<IndexPackInfo>,
 }
 
@@ -351,14 +357,17 @@ pub fn run_publish(opts: PublishOptions<'_>) -> Result<(), String> {
                 files: payload.files.len(),
                 bytes: total_bytes,
                 mrpack: None,
+                mrpack_sha256: None,
                 prism: None,
+                prism_sha256: None,
             };
 
             if !opts.dry_run {
                 atomic_write_json(&mf_path, &envelope)?;
                 if let (Some(jar), Some(deps)) = (&opts.client_jar, &deps_opt) {
+                    let mr_path = pdir.join(vn).join("pack.mrpack");
                     write_mrpack(
-                        &pdir.join(vn).join("pack.mrpack"),
+                        &mr_path,
                         name,
                         vn,
                         deps,
@@ -366,16 +375,22 @@ pub fn run_publish(opts: PublishOptions<'_>) -> Result<(), String> {
                         &murl,
                         &format!("{vn}-r{next_rev}"),
                     )?;
+                    let (mr_sha, _) = sha256_file(&mr_path)?;
                     vinfo.mrpack = Some(format!("{public_url}/packs/{name}/{vn}/pack.mrpack"));
+                    vinfo.mrpack_sha256 = Some(mr_sha);
+
+                    let pr_path = pdir.join(vn).join("prism.zip");
                     write_prism_zip(
-                        &pdir.join(vn).join("prism.zip"),
+                        &pr_path,
                         name,
                         vn,
                         deps,
                         jar,
                         &murl,
                     )?;
+                    let (pr_sha, _) = sha256_file(&pr_path)?;
                     vinfo.prism = Some(format!("{public_url}/packs/{name}/{vn}/prism.zip"));
+                    vinfo.prism_sha256 = Some(pr_sha);
                 }
             }
 
@@ -452,11 +467,19 @@ pub fn run_publish(opts: PublishOptions<'_>) -> Result<(), String> {
     }
     merged_packs.sort_by(|a, b| a.name.cmp(&b.name));
 
-    let installer_url = if let Some(ref jar) = opts.client_jar {
-        write_installer_jar(&opts.data_dir.join("packsync-installer.jar"), jar, &public_url)?;
-        Some(format!("{public_url}/packsync-installer.jar"))
+    let (installer_url, installer_sha256) = if let Some(ref jar) = opts.client_jar {
+        let inst_dest = opts.data_dir.join("packsync-installer.jar");
+        write_installer_jar(&inst_dest, jar, &public_url)?;
+        let (inst_sha, _) = sha256_file(&inst_dest)?;
+        (
+            Some(format!("{public_url}/packsync-installer.jar")),
+            Some(inst_sha),
+        )
     } else {
-        old_index.as_ref().and_then(|i| i.installer.clone())
+        (
+            old_index.as_ref().and_then(|i| i.installer.clone()),
+            old_index.as_ref().and_then(|i| i.installer_sha256.clone()),
+        )
     };
 
     let (idx_gen, idx_exp) = iso_now_plus_days(opts.index_expires_days);
@@ -467,6 +490,7 @@ pub fn run_publish(opts: PublishOptions<'_>) -> Result<(), String> {
         generated: idx_gen,
         expires: idx_exp,
         installer: installer_url,
+        installer_sha256,
         packs: merged_packs,
     };
     let idx_bytes = serde_json::to_vec_pretty(&index_payload)

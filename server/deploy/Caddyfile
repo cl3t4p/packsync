@@ -1,8 +1,11 @@
 # packsync Caddyfile (automatic HTTPS) fronting packsync-srv on 127.0.0.1:8080
 packs.nocturn9x.space {
     header {
+        Strict-Transport-Security "max-age=63072000; includeSubDomains"
         X-Content-Type-Options "nosniff"
+        X-Frame-Options "DENY"
         Referrer-Policy "no-referrer"
+        Permissions-Policy "camera=(), microphone=(), geolocation=()"
         -Server
     }
 

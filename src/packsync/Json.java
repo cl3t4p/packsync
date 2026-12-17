@@ -7,8 +7,10 @@ import java.util.Map;
 
 /** Minimal dependency-free JSON reader/writer (objects keep key order). */
 public final class Json {
+    private static final int MAX_DEPTH = 64;
     private final String s;
     private int i;
+    private int depth;
 
     private Json(String s) { this.s = s; }
 
@@ -56,40 +58,50 @@ public final class Json {
     }
 
     private Map<String, Object> object() {
-        Map<String, Object> m = new LinkedHashMap<>();
-        i++;
-        ws();
-        if (peek() == '}') { i++; return m; }
-        while (true) {
-            ws();
-            if (peek() != '"') throw err("expected key");
-            String k = string();
-            ws();
-            if (peek() != ':') throw err("expected ':'");
+        if (++depth > MAX_DEPTH) throw err("nesting too deep");
+        try {
+            Map<String, Object> m = new LinkedHashMap<>();
             i++;
             ws();
-            m.put(k, value());
-            ws();
-            char c = peek();
-            i++;
-            if (c == '}') return m;
-            if (c != ',') throw err("expected ',' or '}'");
+            if (peek() == '}') { i++; return m; }
+            while (true) {
+                ws();
+                if (peek() != '"') throw err("expected key");
+                String k = string();
+                ws();
+                if (peek() != ':') throw err("expected ':'");
+                i++;
+                ws();
+                m.put(k, value());
+                ws();
+                char c = peek();
+                i++;
+                if (c == '}') return m;
+                if (c != ',') throw err("expected ',' or '}'");
+            }
+        } finally {
+            depth--;
         }
     }
 
     private List<Object> array() {
-        List<Object> l = new ArrayList<>();
-        i++;
-        ws();
-        if (peek() == ']') { i++; return l; }
-        while (true) {
-            ws();
-            l.add(value());
-            ws();
-            char c = peek();
+        if (++depth > MAX_DEPTH) throw err("nesting too deep");
+        try {
+            List<Object> l = new ArrayList<>();
             i++;
-            if (c == ']') return l;
-            if (c != ',') throw err("expected ',' or ']'");
+            ws();
+            if (peek() == ']') { i++; return l; }
+            while (true) {
+                ws();
+                l.add(value());
+                ws();
+                char c = peek();
+                i++;
+                if (c == ']') return l;
+                if (c != ',') throw err("expected ',' or ']'");
+            }
+        } finally {
+            depth--;
         }
     }
 

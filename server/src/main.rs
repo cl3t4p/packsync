@@ -22,8 +22,8 @@ use http::{ServeConfig, run_serve};
 use oidc::{AuthManager, OidcConfig};
 use publish::{PublishOptions, run_example, run_publish, run_resign, run_unpublish};
 use remote::{
-    BundleOptions, PushOptions, apply_psbundle, preview_psbundle, run_bundle, run_bundle_unpublish,
-    run_push, run_push_unpublish,
+    BundleOptions, PushOptions, apply_psbundle_file, preview_psbundle_file, run_bundle,
+    run_bundle_unpublish, run_push, run_push_unpublish,
 };
 use rusqlite::{Connection, params};
 use search::search_packs_fts;
@@ -263,6 +263,8 @@ enum Commands {
         key: PathBuf,
         #[arg(long = "extra-key")]
         extra_keys: Vec<PathBuf>,
+        #[arg(long = "pub", env = "PACKSYNC_PUB_KEYS")]
+        pub_keys: Option<PathBuf>,
         #[arg(long)]
         client_jar: Option<PathBuf>,
         #[arg(long)]
@@ -284,6 +286,8 @@ enum Commands {
         out: PathBuf,
         #[arg(long, env = "PACKSYNC_SIGNING_KEY")]
         key: PathBuf,
+        #[arg(long = "pub", env = "PACKSYNC_PUB_KEYS")]
+        pub_keys: Option<PathBuf>,
         #[arg(long)]
         insecure_dev: bool,
         #[arg(long)]
@@ -319,6 +323,8 @@ enum Commands {
         key: PathBuf,
         #[arg(long = "extra-key")]
         extra_keys: Vec<PathBuf>,
+        #[arg(long = "pub", env = "PACKSYNC_PUB_KEYS")]
+        pub_keys: Option<PathBuf>,
         #[arg(long)]
         insecure_dev: bool,
         #[arg(long)]
@@ -340,6 +346,8 @@ enum Commands {
         token_env: Option<String>,
         #[arg(long, env = "PACKSYNC_SIGNING_KEY")]
         key: PathBuf,
+        #[arg(long = "pub", env = "PACKSYNC_PUB_KEYS")]
+        pub_keys: Option<PathBuf>,
         #[arg(long)]
         insecure_dev: bool,
         #[arg(long)]
@@ -365,6 +373,8 @@ enum Commands {
         key: PathBuf,
         #[arg(long = "extra-key")]
         extra_keys: Vec<PathBuf>,
+        #[arg(long = "pub", env = "PACKSYNC_PUB_KEYS")]
+        pub_keys: Option<PathBuf>,
         #[arg(short = 'y', long)]
         yes: bool,
         #[arg(long)]
@@ -502,6 +512,9 @@ enum Commands {
         session_secret: Option<String>,
         #[arg(long, env = "PACKSYNC_KEY_BINDINGS")]
         key_bindings: Option<String>,
+        /// Allow adding/removing trusted public keys at runtime via /api/admin/keys (disabled by default)
+        #[arg(long, env = "PACKSYNC_ALLOW_KEY_MANAGEMENT")]
+        allow_key_management: bool,
         #[arg(long, env = "PACKSYNC_INSECURE_DEV")]
         insecure_dev: bool,
     },
@@ -673,6 +686,7 @@ fn run() -> Result<(), String> {
             token_env,
             key,
             extra_keys,
+            pub_keys,
             client_jar,
             insecure_dev,
             index_expires_days,
@@ -682,6 +696,10 @@ fn run() -> Result<(), String> {
             let tok = resolve_token(token, token_env)?;
             let loaded = load_keys(&key, &extra_keys, passphrase_env.as_deref(), passphrase_file.as_deref())?;
             let refs: Vec<&HybridKeyPair> = loaded.iter().collect();
+            let trusted = match pub_keys {
+                Some(ref p) => Some(load_public_keys(p)?),
+                None => None,
+            };
             run_bundle(BundleOptions {
                 sources,
                 out,
@@ -689,6 +707,7 @@ fn run() -> Result<(), String> {
                 server_url: server,
                 token: tok,
                 signers: refs,
+                trusted_keys: trusted,
                 client_jar,
                 insecure_dev,
                 index_expires_days,
@@ -699,13 +718,18 @@ fn run() -> Result<(), String> {
             server,
             out,
             key,
+            pub_keys,
             insecure_dev,
             passphrase_env,
             passphrase_file,
         } => {
             let loaded = load_keys(&key, &[], passphrase_env.as_deref(), passphrase_file.as_deref())?;
             let refs: Vec<&HybridKeyPair> = loaded.iter().collect();
-            run_bundle_unpublish(&pack, &server, &out, &refs, insecure_dev)
+            let trusted = match pub_keys {
+                Some(ref p) => Some(load_public_keys(p)?),
+                None => None,
+            };
+            run_bundle_unpublish(&pack, &server, &out, &refs, trusted.as_deref(), insecure_dev)
         }
         Commands::Apply {
             bundle,
@@ -714,11 +738,10 @@ fn run() -> Result<(), String> {
             dry_run,
         } => {
             let keys = load_public_keys(&pub_keys)?;
-            let bytes = fs::read(&bundle).map_err(|e| format!("read {}: {e}", bundle.display()))?;
             let prev = if dry_run {
-                preview_psbundle(&bytes, &data, &keys, None)?
+                preview_psbundle_file(&bundle, &data, &keys, None)?
             } else {
-                let p = apply_psbundle(&bytes, &data, &keys, None, &current_user(), "cli-apply")?;
+                let p = apply_psbundle_file(&bundle, &data, &keys, None, &current_user(), "cli-apply")?;
                 if let Ok(conn) = open_local_db(&data) {
                     let _ = search::rebuild_packs_fts(&conn, &data, &keys);
                 }
@@ -742,6 +765,7 @@ fn run() -> Result<(), String> {
             token_env,
             key,
             extra_keys,
+            pub_keys,
             insecure_dev,
             index_expires_days,
             passphrase_env,
@@ -751,12 +775,17 @@ fn run() -> Result<(), String> {
                 .ok_or_else(|| "push requires --token or --token-env (mint one in /admin)".to_string())?;
             let loaded = load_keys(&key, &extra_keys, passphrase_env.as_deref(), passphrase_file.as_deref())?;
             let refs: Vec<&HybridKeyPair> = loaded.iter().collect();
+            let trusted = match pub_keys {
+                Some(ref p) => Some(load_public_keys(p)?),
+                None => None,
+            };
             run_push(PushOptions {
                 sources,
                 server_url: server,
                 public_base_url: base_url,
                 token: tok,
                 signers: refs,
+                trusted_keys: trusted,
                 insecure_dev,
                 index_expires_days,
             })
@@ -767,6 +796,7 @@ fn run() -> Result<(), String> {
             token,
             token_env,
             key,
+            pub_keys,
             insecure_dev,
             passphrase_env,
             passphrase_file,
@@ -775,7 +805,11 @@ fn run() -> Result<(), String> {
                 .ok_or_else(|| "push-unpublish requires --token or --token-env".to_string())?;
             let loaded = load_keys(&key, &[], passphrase_env.as_deref(), passphrase_file.as_deref())?;
             let refs: Vec<&HybridKeyPair> = loaded.iter().collect();
-            run_push_unpublish(&pack, &server, &tok, &refs, insecure_dev)
+            let trusted = match pub_keys {
+                Some(ref p) => Some(load_public_keys(p)?),
+                None => None,
+            };
+            run_push_unpublish(&pack, &server, &tok, &refs, trusted.as_deref(), insecure_dev)
         }
         Commands::Sign {
             input,
@@ -786,6 +820,7 @@ fn run() -> Result<(), String> {
             token_env,
             key,
             extra_keys,
+            pub_keys,
             yes,
             insecure_dev,
             passphrase_env,
@@ -794,6 +829,10 @@ fn run() -> Result<(), String> {
             let tok = resolve_token(token, token_env)?;
             let loaded = load_keys(&key, &extra_keys, passphrase_env.as_deref(), passphrase_file.as_deref())?;
             let refs: Vec<&HybridKeyPair> = loaded.iter().collect();
+            let trusted = match pub_keys {
+                Some(ref p) => load_public_keys(p)?,
+                None => Vec::new(),
+            };
             run_sign_proposal(SignProposalOptions {
                 input,
                 out_bundle: out,
@@ -801,6 +840,7 @@ fn run() -> Result<(), String> {
                 server_override: server,
                 token: tok,
                 signers: refs,
+                trusted_keys: trusted,
                 yes,
                 insecure_dev,
             })
@@ -1220,6 +1260,7 @@ fn run() -> Result<(), String> {
             oidc_groups_claim,
             session_secret,
             key_bindings,
+            allow_key_management,
             insecure_dev,
         } => {
             let effective_pub_path = pub_keys.or_else(|| {
@@ -1264,6 +1305,7 @@ fn run() -> Result<(), String> {
                 auth,
                 trusted_keys,
                 pub_keys_path: effective_pub_path,
+                allow_key_management,
             })
         }
         Commands::Example { dest } => run_example(&dest),
