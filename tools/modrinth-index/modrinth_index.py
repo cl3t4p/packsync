@@ -51,15 +51,15 @@ def main():
     mods = Path(sys.argv[1])
     jars = sorted(p for p in mods.iterdir() if p.is_file() and p.suffix.lower() == ".jar")
     print(f"Hashing {len(jars)} jars...")
-    local = {}  # sha1 -> (jar, sha512)
+    local = {}  # sha512 -> (jar, sha512)
     for jar in jars:
-        s1, s512 = hashes(jar)
-        local[s1] = (jar, s512)
+        _, s512 = hashes(jar)
+        local[s512] = (jar, s512)
 
     versions = {}
     keys = list(local)
     for i in range(0, len(keys), 100):
-        versions.update(api("/version_files", {"hashes": keys[i:i + 100], "algorithm": "sha1"}))
+        versions.update(api("/version_files", {"hashes": keys[i:i + 100], "algorithm": "sha512"}))
 
     ids = sorted({v["project_id"] for v in versions.values()})
     projects = {}
@@ -91,7 +91,7 @@ def main():
             missing.append(jar.name)
             continue
         p = projects[v["project_id"]]
-        f = next((f for f in v["files"] if f["hashes"].get("sha1") == s1), v["files"][0])
+        f = next((f for f in v["files"] if f["hashes"].get("sha512") == s512), v["files"][0])
         slug = "".join(c if (c.isalnum() or c in "-_.") else "_" for c in str(p["slug"])).strip(".") or "mod"
         name, n = slug, 2
         while name in used:

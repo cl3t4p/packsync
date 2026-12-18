@@ -40,7 +40,10 @@ const MAX_DRAFT_UPLOAD_BYTES: u64 = 256 * 1024 * 1024; // 256 MiB
 const MAX_BLOB_CHECK_HASHES: usize = 10_000;
 const MAX_AUDIT_TAIL_BYTES: u64 = 1024 * 1024; // 1 MiB tail read
 const MAX_CONCURRENT_UPLOADS: usize = 4;
-const MAX_CONCURRENT_MODRINTH: usize = 4;
+const MAX_CONCURRENT_MODRINTH: usize = 8;
+const MAX_CONCURRENT_AUTH_CALLBACKS: usize = 8;
+const VERSIONS_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(900);
+const MAX_LOADER_CACHE_ENTRIES: usize = 64;
 const UPLOAD_CHUNK_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 const UPLOAD_TOTAL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(600);
 pub const DEFAULT_MAX_DRAFT_BLOB_BYTES: u64 = 4 * 1024 * 1024 * 1024; // 4 GiB staging cap
@@ -62,10 +65,12 @@ struct AppState {
     pub_keys_path: Option<PathBuf>,
     allow_key_management: bool,
     max_draft_blob_bytes: u64,
-    mc_versions_cache: std::sync::RwLock<Option<Vec<String>>>,
+    mc_versions_cache: std::sync::RwLock<HashMap<bool, (Vec<String>, std::time::Instant)>>,
+    loader_versions_cache: std::sync::RwLock<HashMap<(String, String), (Vec<String>, std::time::Instant)>>,
     verify_in_progress: Arc<std::sync::atomic::AtomicBool>,
     upload_semaphore: Arc<tokio::sync::Semaphore>,
     modrinth_semaphore: Arc<tokio::sync::Semaphore>,
+    auth_callback_semaphore: Arc<tokio::sync::Semaphore>,
     draft_quota_lock: Arc<std::sync::Mutex<()>>,
     draft_reserved_bytes: Arc<std::sync::atomic::AtomicU64>,
 }
@@ -526,6 +531,10 @@ async fn security_headers_middleware(req: Request<Body>, next: Next) -> Response
         if let Ok(val) = HeaderValue::from_str(&csp) {
             hdrs.entry(header::CONTENT_SECURITY_POLICY).or_insert(val);
         }
+    } else {
+        hdrs.entry(header::CONTENT_SECURITY_POLICY).or_insert_with(|| {
+            HeaderValue::from_static("default-src 'none'; frame-ancestors 'none'")
+        });
     }
     resp
 }
@@ -547,7 +556,10 @@ async fn auth_login(State(st): State<Arc<AppState>>) -> Response {
                 .append(header::SET_COOKIE, HeaderValue::from_str(&tx_cookie).unwrap());
             resp
         }
-        Ok(Err(e)) => (StatusCode::BAD_GATEWAY, format!("OIDC error: {e}\n")).into_response(),
+        Ok(Err(e)) => {
+            eprintln!("OIDC login initiation failed: {e}");
+            text_status(StatusCode::BAD_GATEWAY, "OIDC authentication service unavailable\n")
+        }
         Err(_) => text_status(StatusCode::INTERNAL_SERVER_ERROR, "Internal error\n"),
     }
 }
@@ -622,9 +634,18 @@ async fn auth_callback(
         return text_status(StatusCode::BAD_REQUEST, "Missing OIDC transaction cookie\n");
     };
 
+    let Ok(cb_permit) = Arc::clone(&st.auth_callback_semaphore).try_acquire_owned() else {
+        return text_status(
+            StatusCode::TOO_MANY_REQUESTS,
+            "Too many concurrent sign-in attempts; please retry shortly\n",
+        );
+    };
     let auth_c = Arc::clone(auth);
-    let res = tokio::task::spawn_blocking(move || auth_c.finish_login(&code, &state, &tx_cookie))
-        .await;
+    let res = tokio::task::spawn_blocking(move || {
+        let _permit = cb_permit;
+        auth_c.finish_login(&code, &state, &tx_cookie)
+    })
+    .await;
     match res {
         Ok(Ok(sess)) => {
             let Ok(sealed) = auth.seal_json(b"packsync-session", &sess) else {
@@ -1324,9 +1345,17 @@ struct ModrinthSearchQuery {
 fn default_limit() -> usize { 15 }
 
 async fn api_modrinth_search(
+    State(st): State<Arc<AppState>>,
     Query(q): Query<ModrinthSearchQuery>,
 ) -> Response {
+    let Ok(permit) = Arc::clone(&st.modrinth_semaphore).try_acquire_owned() else {
+        return json_error(
+            StatusCode::TOO_MANY_REQUESTS,
+            "Too many concurrent Modrinth lookups; please retry shortly",
+        );
+    };
     let res = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
         builder::modrinth_search(&q.q, q.minecraft.as_deref(), q.loader.as_deref(), q.limit)
     })
     .await;
@@ -1347,9 +1376,20 @@ struct ModrinthVersionsQuery {
 
 
 async fn api_modrinth_project(
+    State(st): State<Arc<AppState>>,
     AxumPath(project_id): AxumPath<String>,
 ) -> Response {
-    let res = tokio::task::spawn_blocking(move || builder::modrinth_project(&project_id)).await;
+    let Ok(permit) = Arc::clone(&st.modrinth_semaphore).try_acquire_owned() else {
+        return json_error(
+            StatusCode::TOO_MANY_REQUESTS,
+            "Too many concurrent Modrinth lookups; please retry shortly",
+        );
+    };
+    let res = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        builder::modrinth_project(&project_id)
+    })
+    .await;
     match res {
         Ok(Ok(val)) => Json(val).into_response(),
         Ok(Err(e)) => json_error(StatusCode::BAD_GATEWAY, e),
@@ -1358,10 +1398,18 @@ async fn api_modrinth_project(
 }
 
 async fn api_modrinth_versions(
+    State(st): State<Arc<AppState>>,
     AxumPath(project_id): AxumPath<String>,
     Query(q): Query<ModrinthVersionsQuery>,
 ) -> Response {
+    let Ok(permit) = Arc::clone(&st.modrinth_semaphore).try_acquire_owned() else {
+        return json_error(
+            StatusCode::TOO_MANY_REQUESTS,
+            "Too many concurrent Modrinth lookups; please retry shortly",
+        );
+    };
     let res = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
         builder::modrinth_versions(&project_id, q.minecraft.as_deref(), q.loader.as_deref())
     })
     .await;
@@ -1455,7 +1503,7 @@ async fn api_modrinth_resolve(
 async fn api_drafts_list(
     Extension((auth, _)): Extension<(Arc<AuthManager>, AuthIdentity)>,
 ) -> Response {
-    match tokio::task::spawn_blocking(move || auth.with_db(builder::list_drafts)).await {
+    match tokio::task::spawn_blocking(move || auth.with_read_db(builder::list_drafts)).await {
         Ok(Ok(list)) => Json(list).into_response(),
         Ok(Err(e)) => json_error(StatusCode::INTERNAL_SERVER_ERROR, e),
         Err(_) => json_error(StatusCode::INTERNAL_SERVER_ERROR, "draft list failed"),
@@ -1466,7 +1514,7 @@ async fn api_draft_get(
     Extension((auth, _)): Extension<(Arc<AuthManager>, AuthIdentity)>,
     AxumPath(name): AxumPath<String>,
 ) -> Response {
-    match tokio::task::spawn_blocking(move || auth.with_db(|c| builder::get_draft(c, &name))).await {
+    match tokio::task::spawn_blocking(move || auth.with_read_db(|c| builder::get_draft(c, &name))).await {
         Ok(Ok(Some(d))) => Json(d).into_response(),
         Ok(Ok(None)) => json_error(StatusCode::NOT_FOUND, "Draft not found"),
         Ok(Err(e)) => json_error(StatusCode::INTERNAL_SERVER_ERROR, e),
@@ -1610,7 +1658,7 @@ async fn api_draft_export_unsigned(
     let base_url = auth.cfg.public_base_url.clone();
     let user = ident.user;
     let res = tokio::task::spawn_blocking(move || -> Result<builder::ExportUnsignedResponse, (StatusCode, String)> {
-        let draft = match auth.with_db(|c| builder::get_draft(c, &name)) {
+        let draft = match auth.with_read_db(|c| builder::get_draft(c, &name)) {
             Ok(Some(d)) => d,
             Ok(None) => return Err((StatusCode::NOT_FOUND, "Draft not found".into())),
             Err(e) => return Err((StatusCode::INTERNAL_SERVER_ERROR, e)),
@@ -1645,7 +1693,7 @@ async fn api_packs_search(
         let disk_rev = read_existing_index(&data_dir.join("packs/index.json"))
             .map(|i| i.revision.to_string())
             .unwrap_or_default();
-        let stored_rev = auth.with_db(search::stored_fts_revision)?;
+        let stored_rev = auth.with_read_db(search::stored_fts_revision)?;
         if disk_rev != stored_rev {
             let (rev, rows) = search::collect_fts_snapshot(&data_dir, &keys);
             auth.with_db(|c| search::write_fts_snapshot(c, rev.as_deref(), &rows))?;
@@ -1653,7 +1701,7 @@ async fn api_packs_search(
         let Some((fts_expr, terms)) = search::build_fts5_query(&query_str) else {
             return Ok(Vec::new());
         };
-        let matches = auth.with_db(|c| search::query_fts_matches(c, &fts_expr))?;
+        let matches = auth.with_read_db(|c| search::query_fts_matches(c, &fts_expr))?;
         Ok(search::hydrate_search_hits(&data_dir, matches, &terms))
     })
     .await;
@@ -1694,18 +1742,28 @@ async fn api_versions_minecraft(
     State(st): State<Arc<AppState>>,
     Query(q): Query<McVersionsQuery>,
 ) -> Response {
-    if !q.snapshots
-        && let Ok(guard) = st.mc_versions_cache.read()
-        && let Some(ref cached) = *guard
+    if let Ok(guard) = st.mc_versions_cache.read()
+        && let Some((cached, fetched_at)) = guard.get(&q.snapshots)
+        && fetched_at.elapsed() < VERSIONS_CACHE_TTL
     {
         return Json(json!({ "versions": cached, "loaders": builder::ALLOWED_LOADERS })).into_response();
     }
+    let Ok(permit) = Arc::clone(&st.modrinth_semaphore).try_acquire_owned() else {
+        return json_error(
+            StatusCode::TOO_MANY_REQUESTS,
+            "Too many concurrent upstream metadata lookups; please retry shortly",
+        );
+    };
     let snaps = q.snapshots;
-    let res = tokio::task::spawn_blocking(move || builder::fetch_minecraft_versions(snaps)).await;
+    let res = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        builder::fetch_minecraft_versions(snaps)
+    })
+    .await;
     match res {
         Ok(list) => {
-            if !snaps && let Ok(mut guard) = st.mc_versions_cache.write() {
-                *guard = Some(list.clone());
+            if let Ok(mut guard) = st.mc_versions_cache.write() {
+                guard.insert(snaps, (list.clone(), std::time::Instant::now()));
             }
             Json(json!({ "versions": list, "loaders": builder::ALLOWED_LOADERS })).into_response()
         }
@@ -1721,18 +1779,55 @@ struct LoaderVersionsQuery {
 }
 
 async fn api_versions_loader(
+    State(st): State<Arc<AppState>>,
     Query(q): Query<LoaderVersionsQuery>,
 ) -> Response {
-    let ld = q.loader.clone();
-    let mc = q.minecraft.clone();
-    let res = tokio::task::spawn_blocking(move || builder::fetch_loader_versions(&ld, mc.as_deref())).await;
-    match res {
-        Ok(Ok(versions)) => Json(json!({
+    let cache_key = (
+        q.loader.trim().to_ascii_lowercase(),
+        q.minecraft.as_deref().unwrap_or("").trim().to_string(),
+    );
+    if let Ok(guard) = st.loader_versions_cache.read()
+        && let Some((cached, fetched_at)) = guard.get(&cache_key)
+        && fetched_at.elapsed() < VERSIONS_CACHE_TTL
+    {
+        return Json(json!({
             "loader": q.loader,
             "minecraft": q.minecraft,
-            "versions": versions,
+            "versions": cached,
         }))
-        .into_response(),
+        .into_response();
+    }
+    let Ok(permit) = Arc::clone(&st.modrinth_semaphore).try_acquire_owned() else {
+        return json_error(
+            StatusCode::TOO_MANY_REQUESTS,
+            "Too many concurrent upstream metadata lookups; please retry shortly",
+        );
+    };
+    let ld = q.loader.clone();
+    let mc = q.minecraft.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        builder::fetch_loader_versions(&ld, mc.as_deref())
+    })
+    .await;
+    match res {
+        Ok(Ok(versions)) => {
+            if let Ok(mut guard) = st.loader_versions_cache.write() {
+                if guard.len() >= MAX_LOADER_CACHE_ENTRIES {
+                    guard.retain(|_, (_, ts)| ts.elapsed() < VERSIONS_CACHE_TTL);
+                    if guard.len() >= MAX_LOADER_CACHE_ENTRIES {
+                        guard.clear();
+                    }
+                }
+                guard.insert(cache_key, (versions.clone(), std::time::Instant::now()));
+            }
+            Json(json!({
+                "loader": q.loader,
+                "minecraft": q.minecraft,
+                "versions": versions,
+            }))
+            .into_response()
+        }
         Ok(Err(e)) => json_error(StatusCode::BAD_REQUEST, e),
         Err(_) => json_error(StatusCode::INTERNAL_SERVER_ERROR, "failed to load loader versions"),
     }
@@ -1919,10 +2014,12 @@ pub fn run_serve(cfg: ServeConfig) -> Result<(), String> {
             pub_keys_path: cfg.pub_keys_path,
             allow_key_management: cfg.allow_key_management,
             max_draft_blob_bytes: cfg.max_draft_blob_bytes,
-            mc_versions_cache: std::sync::RwLock::new(None),
+            mc_versions_cache: std::sync::RwLock::new(HashMap::new()),
+            loader_versions_cache: std::sync::RwLock::new(HashMap::new()),
             verify_in_progress: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             upload_semaphore: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_UPLOADS)),
             modrinth_semaphore: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_MODRINTH)),
+            auth_callback_semaphore: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_AUTH_CALLBACKS)),
             draft_quota_lock: Arc::new(std::sync::Mutex::new(())),
             draft_reserved_bytes: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         });

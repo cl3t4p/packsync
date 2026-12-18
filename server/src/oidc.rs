@@ -9,14 +9,14 @@ use base64::{
 use chrono::{Duration, TimeZone, Utc};
 use jsonwebtoken::{Algorithm, DecodingKey, Validation, decode, decode_header, jwk::JwkSet};
 use rand::RngCore;
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration as StdDuration, Instant};
 
@@ -25,6 +25,8 @@ pub const OIDC_TX_COOKIE: &str = "packsync_oidc_tx";
 pub const HOST_SESSION_COOKIE: &str = "__Host-packsync_session";
 pub const HOST_OIDC_TX_COOKIE: &str = "__Host-packsync_oidc_tx";
 const JWKS_CACHE_TTL: StdDuration = StdDuration::from_secs(3600);
+const MAX_CONSUMED_OIDC_STATES: i64 = 10_000;
+const MAX_READ_POOL_CONNS: usize = 8;
 
 #[derive(Debug, Clone)]
 pub struct OidcConfig {
@@ -119,9 +121,11 @@ pub struct CliTokenView {
 
 pub struct AuthManager {
     pub cfg: OidcConfig,
+    db_path: PathBuf,
     discovery: RwLock<Option<DiscoveryDoc>>,
     jwks: RwLock<Option<(JwkSet, Instant)>>,
     db: Mutex<Connection>,
+    read_pool: Mutex<Vec<Connection>>,
 }
 
 impl AuthManager {
@@ -147,7 +151,7 @@ impl AuthManager {
             .map_err(|e| format!("open token DB {}: {e}", db_path.display()))?;
         conn.execute_batch(
             "PRAGMA journal_mode = WAL;
-             PRAGMA synchronous = FULL;
+             PRAGMA synchronous = NORMAL;
              PRAGMA busy_timeout = 5000;
              CREATE TABLE IF NOT EXISTS cli_tokens (
                  token_hash  TEXT PRIMARY KEY,
@@ -214,9 +218,11 @@ impl AuthManager {
 
         Ok(Arc::new(Self {
             cfg,
+            db_path: db_path.to_path_buf(),
             discovery: RwLock::new(None),
             jwks: RwLock::new(None),
             db: Mutex::new(conn),
+            read_pool: Mutex::new(Vec::new()),
         }))
     }
 
@@ -270,17 +276,28 @@ impl AuthManager {
     }
 
     pub fn bound_key_for(&self, user: &str) -> Option<&str> {
-        self.cfg
-            .key_bindings
-            .get(&user.to_ascii_lowercase())
-            .map(String::as_str)
+        let lower = user.to_ascii_lowercase();
+        if let Some(k) = self.cfg.key_bindings.get(&format!("user:{lower}")) {
+            return Some(k.as_str());
+        }
+        if lower.starts_with("sub:") || lower.starts_with("user:") {
+            return None;
+        }
+        self.cfg.key_bindings.get(&lower).map(String::as_str)
     }
 
     pub fn bound_key_for_identity(&self, ident: &AuthIdentity) -> Option<&str> {
-        if let Some(ref sub) = ident.sub
-            && let Some(k) = self.cfg.key_bindings.get(&sub.to_ascii_lowercase())
-        {
-            return Some(k.as_str());
+        if let Some(ref sub) = ident.sub {
+            let sub_l = sub.to_ascii_lowercase();
+            if let Some(k) = self.cfg.key_bindings.get(&format!("sub:{sub_l}")) {
+                return Some(k.as_str());
+            }
+            if !sub_l.starts_with("sub:")
+                && !sub_l.starts_with("user:")
+                && let Some(k) = self.cfg.key_bindings.get(&sub_l)
+            {
+                return Some(k.as_str());
+            }
         }
         self.bound_key_for(&ident.user)
     }
@@ -457,6 +474,12 @@ impl AuthManager {
             "DELETE FROM consumed_oidc_states WHERE expires_at <= ?1",
             params![now_ts],
         );
+        let count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM consumed_oidc_states", [], |r| r.get(0))
+            .unwrap_or(MAX_CONSUMED_OIDC_STATES);
+        if count >= MAX_CONSUMED_OIDC_STATES {
+            return false;
+        }
         conn.execute(
             "INSERT OR IGNORE INTO consumed_oidc_states (state_hash, expires_at) VALUES (?1, ?2)",
             params![state_hash, expires_at],
@@ -749,18 +772,22 @@ impl AuthManager {
         {
             return None;
         }
-        let conn = self.db.lock().ok()?;
-        let row: Option<i64> = conn
-            .query_row(
-                "SELECT expires_at FROM sessions WHERE sid = ?1 AND user = ?2",
-                params![sess.sid, sess.user],
-                |r| r.get(0),
-            )
-            .optional()
+        let row: Option<i64> = self
+            .with_read_db(|conn| {
+                conn.query_row(
+                    "SELECT expires_at FROM sessions WHERE sid = ?1 AND user = ?2",
+                    params![sess.sid, sess.user],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(|e| e.to_string())
+            })
             .ok()?;
         let db_exp = row?;
         if db_exp <= now_ts {
-            let _ = conn.execute("DELETE FROM sessions WHERE sid = ?1", params![sess.sid]);
+            if let Ok(conn) = self.db.lock() {
+                let _ = conn.execute("DELETE FROM sessions WHERE sid = ?1", params![sess.sid]);
+            }
             return None;
         }
         Some(sess)
@@ -831,18 +858,22 @@ impl AuthManager {
         }
         let token_hash = hex::encode(Sha256::digest(bearer.as_bytes()));
         let now_ts = Utc::now().timestamp();
-        let conn = self.db.lock().ok()?;
-        let row: Option<(Option<String>, String, Option<String>, String, i64)> = conn
-            .query_row(
-                "SELECT sub, user, email, groups_json, expires_at FROM cli_tokens WHERE token_hash = ?1",
-                params![token_hash],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
-            )
-            .optional()
+        let row: Option<(Option<String>, String, Option<String>, String, i64)> = self
+            .with_read_db(|conn| {
+                conn.query_row(
+                    "SELECT sub, user, email, groups_json, expires_at FROM cli_tokens WHERE token_hash = ?1",
+                    params![token_hash],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+                )
+                .optional()
+                .map_err(|e| e.to_string())
+            })
             .ok()?;
         let (sub, user, email, groups_json, expires_at) = row?;
         if expires_at <= now_ts {
-            let _ = conn.execute("DELETE FROM cli_tokens WHERE token_hash = ?1", params![token_hash]);
+            if let Ok(conn) = self.db.lock() {
+                let _ = conn.execute("DELETE FROM cli_tokens WHERE token_hash = ?1", params![token_hash]);
+            }
             return None;
         }
         let groups: Vec<String> = serde_json::from_str(&groups_json).unwrap_or_default();
@@ -864,63 +895,85 @@ impl AuthManager {
 
     pub fn list_cli_tokens(&self, for_sub: Option<&str>, for_user: &str) -> Vec<CliTokenView> {
         let now_ts = Utc::now().timestamp();
-        let Ok(conn) = self.db.lock() else {
-            return Vec::new();
-        };
-        let _ = conn.execute("DELETE FROM cli_tokens WHERE expires_at <= ?1", params![now_ts]);
-        let map_row = |r: &rusqlite::Row<'_>| -> rusqlite::Result<CliTokenView> {
-            let created_ts: i64 = r.get(3)?;
-            let expires_ts: i64 = r.get(4)?;
-            Ok(CliTokenView {
-                id: r.get(0)?,
-                user: r.get(1)?,
-                label: r.get(2)?,
-                created_at: Utc
-                    .timestamp_opt(created_ts, 0)
-                    .single()
-                    .unwrap_or_else(Utc::now)
-                    .to_rfc3339(),
-                expires_at: Utc
-                    .timestamp_opt(expires_ts, 0)
-                    .single()
-                    .unwrap_or_else(Utc::now)
-                    .to_rfc3339(),
-            })
-        };
-        if let Some(sub) = for_sub.filter(|s| !s.is_empty()) {
-            let Ok(mut stmt) = conn.prepare(
-                "SELECT id, user, label, created_at, expires_at
-                 FROM cli_tokens
-                 WHERE (sub = ?1 OR (sub IS NULL AND user = ?2)) AND expires_at > ?3
-                 ORDER BY created_at DESC",
-            ) else {
-                return Vec::new();
+        self.with_read_db(|conn| {
+            let map_row = |r: &rusqlite::Row<'_>| -> rusqlite::Result<CliTokenView> {
+                let created_ts: i64 = r.get(3)?;
+                let expires_ts: i64 = r.get(4)?;
+                Ok(CliTokenView {
+                    id: r.get(0)?,
+                    user: r.get(1)?,
+                    label: r.get(2)?,
+                    created_at: Utc
+                        .timestamp_opt(created_ts, 0)
+                        .single()
+                        .unwrap_or_else(Utc::now)
+                        .to_rfc3339(),
+                    expires_at: Utc
+                        .timestamp_opt(expires_ts, 0)
+                        .single()
+                        .unwrap_or_else(Utc::now)
+                        .to_rfc3339(),
+                })
             };
-            let rows = stmt.query_map(params![sub, for_user, now_ts], map_row);
-            match rows {
-                Ok(iter) => iter.filter_map(Result::ok).collect(),
-                Err(_) => Vec::new(),
+            if let Some(sub) = for_sub.filter(|s| !s.is_empty()) {
+                let mut stmt = conn
+                    .prepare(
+                        "SELECT id, user, label, created_at, expires_at
+                         FROM cli_tokens
+                         WHERE (sub = ?1 OR (sub IS NULL AND user = ?2)) AND expires_at > ?3
+                         ORDER BY created_at DESC",
+                    )
+                    .map_err(|e| e.to_string())?;
+                let rows = stmt
+                    .query_map(params![sub, for_user, now_ts], map_row)
+                    .map_err(|e| e.to_string())?;
+                Ok(rows.filter_map(Result::ok).collect())
+            } else {
+                let mut stmt = conn
+                    .prepare(
+                        "SELECT id, user, label, created_at, expires_at
+                         FROM cli_tokens
+                         WHERE sub IS NULL AND user = ?1 AND expires_at > ?2
+                         ORDER BY created_at DESC",
+                    )
+                    .map_err(|e| e.to_string())?;
+                let rows = stmt
+                    .query_map(params![for_user, now_ts], map_row)
+                    .map_err(|e| e.to_string())?;
+                Ok(rows.filter_map(Result::ok).collect())
             }
-        } else {
-            let Ok(mut stmt) = conn.prepare(
-                "SELECT id, user, label, created_at, expires_at
-                 FROM cli_tokens
-                 WHERE sub IS NULL AND user = ?1 AND expires_at > ?2
-                 ORDER BY created_at DESC",
-            ) else {
-                return Vec::new();
-            };
-            let rows = stmt.query_map(params![for_user, now_ts], map_row);
-            match rows {
-                Ok(iter) => iter.filter_map(Result::ok).collect(),
-                Err(_) => Vec::new(),
-            }
-        }
+        })
+        .unwrap_or_default()
     }
 
     pub fn with_db<T, F: FnOnce(&Connection) -> Result<T, String>>(&self, f: F) -> Result<T, String> {
         let conn = self.db.lock().map_err(|_| "DB lock poisoned".to_string())?;
         f(&conn)
+    }
+
+    /// Executes a read-only SQLite query using a pooled WAL reader connection without blocking
+    /// on the single writer mutex.
+    pub fn with_read_db<T, F: FnOnce(&Connection) -> Result<T, String>>(&self, f: F) -> Result<T, String> {
+        let pooled = self.read_pool.lock().ok().and_then(|mut v| v.pop());
+        let conn = match pooled {
+            Some(c) => c,
+            None => {
+                let c = Connection::open_with_flags(
+                    &self.db_path,
+                    OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+                )
+                .map_err(|e| format!("open read-only DB {}: {e}", self.db_path.display()))?;
+                let _ = c.execute_batch("PRAGMA busy_timeout = 5000; PRAGMA query_only = ON;");
+                c
+            }
+        };
+        let res = f(&conn);
+        if let Ok(mut pool) = self.read_pool.lock()
+            && pool.len() < MAX_READ_POOL_CONNS
+        {
+            pool.push(conn);
+        }
+        res
     }
 
     pub fn revoke_cli_token(&self, for_sub: Option<&str>, for_user: &str, id: &str) -> bool {
@@ -1032,5 +1085,71 @@ mod tests {
         assert!(!is_valid_cli_token_syntax("pst_short"));
         assert!(!is_valid_cli_token_syntax(&format!("pst_{}!", "a".repeat(42))));
         assert!(!is_valid_cli_token_syntax(&format!("pst_{}", "a".repeat(44))));
+    }
+
+    #[test]
+    fn key_binding_sub_namespace_cannot_be_spoofed_by_username() {
+        let dir = tempfile::tempdir().unwrap();
+        let bindings = AuthManager::parse_key_bindings(Some(
+            "sub:alice-immutable-sub=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa,user:bob=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        ))
+        .unwrap();
+        let mgr = AuthManager::new(
+            OidcConfig {
+                issuer_url: "https://auth.example.com/o/packsync".into(),
+                client_id: "cid".into(),
+                client_secret: None,
+                required_group: "maintainers".into(),
+                groups_claim: "groups".into(),
+                public_base_url: "https://packs.example.com".into(),
+                session_key: [7u8; 32],
+                insecure_dev: false,
+                key_bindings: bindings,
+            },
+            &dir.path().join(".packsync.db"),
+        )
+        .unwrap();
+
+        let alice = AuthIdentity {
+            sid: None,
+            sub: Some("alice-immutable-sub".into()),
+            user: "alice".into(),
+            email: None,
+            groups: vec!["maintainers".into()],
+            csrf_token: None,
+            via_cli_token: false,
+        };
+        assert_eq!(
+            mgr.bound_key_for_identity(&alice),
+            Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+        );
+
+        // An unbound user setting their mutable username to "sub:alice-immutable-sub" must NOT match Alice's sub binding!
+        let spoof = AuthIdentity {
+            sid: None,
+            sub: Some("evil-sub".into()),
+            user: "sub:alice-immutable-sub".into(),
+            email: None,
+            groups: vec!["maintainers".into()],
+            csrf_token: None,
+            via_cli_token: false,
+        };
+        assert_eq!(mgr.bound_key_for_identity(&spoof), None);
+        assert!(mgr.required_key_for_identity(&spoof).is_err());
+
+        // Bob matches via explicit user:bob
+        let bob = AuthIdentity {
+            sid: None,
+            sub: Some("bob-sub".into()),
+            user: "bob".into(),
+            email: None,
+            groups: vec!["maintainers".into()],
+            csrf_token: None,
+            via_cli_token: false,
+        };
+        assert_eq!(
+            mgr.bound_key_for_identity(&bob),
+            Some("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+        );
     }
 }

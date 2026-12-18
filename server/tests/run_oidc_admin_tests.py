@@ -1224,6 +1224,7 @@ def main():
                 p_entry["name"] = "brand-new-pack"
                 for vn, vi in p_entry["variants"].items():
                     vi["url"] = f"{base}/packs/brand-new-pack/{vn}/manifest.json"
+                    vi.pop("manifest_sha256", None)
                 p_entry["variants"]["full"]["mrpack"] = f"{base}/packs/brand-new-pack/full/pack.mrpack"
                 p_entry["variants"]["full"]["mrpack_sha256"] = "2" * 64
         for m_entry in new_pack_mr["manifests"]:
@@ -1343,6 +1344,11 @@ def main():
         jumped_prop = json.loads(json.dumps(desc_prop))
         jumped_prop["index_payload"]["revision"] += 5
         jumped_prop["manifests"][0]["payload"]["revision"] += 5
+        for p_entry in jumped_prop["index_payload"]["packs"]:
+            if p_entry["name"] == jumped_prop["manifests"][0]["pack"]:
+                vi = p_entry["variants"][jumped_prop["manifests"][0]["variant"]]
+                vi["revision"] = jumped_prop["manifests"][0]["payload"]["revision"]
+                vi.pop("manifest_sha256", None)
         jumped_path = tmp / "jumped_prop.psunsigned"
         jumped_path.write_text(json.dumps(jumped_prop, indent=2))
         r_jump = run([
@@ -1432,6 +1438,49 @@ def main():
         # 14k. Restrictive permissions on publish.log (0600) and draft-blobs/ (0700)
         assert (os.stat(data / "publish.log").st_mode & 0o777) == 0o600, oct(os.stat(data / "publish.log").st_mode)
         assert (os.stat(data / "draft-blobs").st_mode & 0o777) == 0o700, oct(os.stat(data / "draft-blobs").st_mode)
+
+        # 14l. Fake-404 rollback attack with a rev-1 proposal MUST fail when workstation knows server had rev > 0
+        fake404_rb_port = free_port()
+        fake404_rb_base = f"http://127.0.0.1:{fake404_rb_port}"
+        fake404_rb_srv = ThreadingHTTPServer(("127.0.0.1", fake404_rb_port), _Fake404Handler)
+        threading.Thread(target=fake404_rb_srv.serve_forever, daemon=True).start()
+        try:
+            kr = json.loads(KNOWN_REVS_PATH.read_text()) if KNOWN_REVS_PATH.exists() else {"servers": {}}
+            kr.setdefault("servers", {})[fake404_rb_base] = {"index_revision": 5, "manifests": {"survival-1.21.1/full": 5}}
+            KNOWN_REVS_PATH.write_text(json.dumps(kr))
+            rev1_prop = json.loads(json.dumps(desc_prop))
+            rev1_prop["base_url"] = fake404_rb_base
+            rev1_prop["index_payload"]["revision"] = 1
+            rev1_prop["index_payload"]["installer"] = None
+            rev1_prop["index_payload"]["installer_sha256"] = None
+            rev1_prop["index_payload"]["packs"] = [
+                p_e for p_e in rev1_prop["index_payload"]["packs"] if p_e["name"] == "survival-1.21.1"
+            ]
+            for p_e in rev1_prop["index_payload"]["packs"]:
+                for vn, vi in p_e["variants"].items():
+                    vi["url"] = f"{fake404_rb_base}/packs/{p_e['name']}/{vn}/manifest.json"
+                    vi["revision"] = 1
+                    vi.pop("manifest_sha256", None)
+                    vi.pop("mrpack", None)
+                    vi.pop("mrpack_sha256", None)
+                    vi.pop("prism", None)
+                    vi.pop("prism_sha256", None)
+            for m_e in rev1_prop["manifests"]:
+                m_e["payload"]["revision"] = 1
+            rev1_path = tmp / "rev1_fake404.psunsigned"
+            rev1_path.write_text(json.dumps(rev1_prop, indent=2))
+            r_404_rb = run([
+                str(SRV), "sign", str(rev1_path),
+                "--server", fake404_rb_base, "--pub", str(pub_bundle),
+                "--key", str(key_bob), "-o", str(tmp / "rev1_404_fail.psbundle"),
+                "--yes", "--passphrase-env", "PACKSYNC_TEST_PASS",
+            ], check=False)
+            assert r_404_rb.returncode != 0 and "LIVE INDEX MISSING" in r_404_rb.stderr and "previously verified revision 5" in r_404_rb.stderr, (
+                r_404_rb.returncode, r_404_rb.stderr
+            )
+        finally:
+            fake404_rb_srv.shutdown()
+            fake404_rb_srv.server_close()
 
         print("\nALL 14 OIDC + ADMIN UI + PACK BUILDER + FTS5 + KEY MGMT + SECURITY REGRESSION TESTS PASSED!")
     finally:

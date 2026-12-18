@@ -13,8 +13,9 @@ use crate::publish::{
 };
 use crate::storage::{
     AuditLogEntry, DRAFT_BLOBS_DIR, PublishLock, append_audit_log, atomic_write_json,
-    check_known_index_revision, check_known_manifest_revision, fsync_dir, promote_draft_blob,
-    record_known_index_state, record_known_manifest_revision, sha256_file,
+    check_known_index_revision, check_known_manifest_revision, decode_envelope_payload, fsync_dir,
+    known_index_revision, known_manifest_revision, promote_draft_blob, record_known_index_state,
+    record_known_manifest_revision, sha256_file,
 };
 use crate::validate::{
     PackConfig, SHA256_RE, build_variant, check_path, is_valid_pack_name, is_valid_variant_name,
@@ -101,6 +102,7 @@ pub struct ReleasePreview {
 
 const MAX_BUNDLE_ENTRIES: usize = 20_000;
 const MAX_META_ENTRY_BYTES: u64 = 32 * 1024 * 1024; // 32 MiB for bundle.json / index.json / manifest.json
+const MAX_TOTAL_META_RAM_BYTES: u64 = 64 * 1024 * 1024; // 64 MiB cumulative RAM cap across all JSON metadata entries
 const MAX_BLOB_ENTRY_BYTES: u64 = 512 * 1024 * 1024; // 512 MiB per blob or aux file
 const MAX_TOTAL_UNCOMPRESSED_BYTES: u64 = 2 * 1024 * 1024 * 1024; // 2 GiB total decompressed cap
 
@@ -188,6 +190,22 @@ fn validate_index_payload(idx: &IndexPayload) -> Result<(), String> {
                 ));
             }
             check_http_url(&vi.url, &format!("packs/index.json {}/{vn} url", p.name))?;
+            if let Some(rev) = vi.revision
+                && rev < 1
+            {
+                return Err(format!(
+                    "packs/index.json: invalid revision 0 for '{}/{vn}'",
+                    p.name
+                ));
+            }
+            if let Some(ref sha) = vi.manifest_sha256
+                && !SHA256_RE.is_match(sha)
+            {
+                return Err(format!(
+                    "packs/index.json: invalid manifest_sha256 for '{}/{vn}'",
+                    p.name
+                ));
+            }
             if let Some(ref mr) = vi.mrpack {
                 check_http_url(mr, &format!("packs/index.json {}/{vn} mrpack", p.name))?;
             }
@@ -319,6 +337,29 @@ fn verify_index_completeness(
                         existing.files.len(),
                         existing_bytes
                     ));
+                }
+                if let Some(exp_rev) = vi.revision
+                    && existing.revision != exp_rev
+                {
+                    return Err(format!(
+                        "signed packs/index.json updates '{}/{vn}' to revision {exp_rev}, but updated manifest was omitted from release (server is at revision {})",
+                        p.name, existing.revision
+                    ));
+                }
+                if let Some(ref exp_sha) = vi.manifest_sha256 {
+                    let (env, _) = decode_envelope_payload(&mf_path)?;
+                    let raw_payload = base64::Engine::decode(
+                        &base64::engine::general_purpose::STANDARD,
+                        &env.payload_b64,
+                    )
+                    .map_err(|e| format!("decode existing manifest {}/{vn}: {e}", p.name))?;
+                    let actual_sha = hex::encode(Sha256::digest(&raw_payload));
+                    if !actual_sha.eq_ignore_ascii_case(exp_sha) {
+                        return Err(format!(
+                            "signed packs/index.json updates '{}/{vn}' manifest_sha256 to {exp_sha}, but updated manifest was omitted from release (server has {actual_sha})",
+                            p.name
+                        ));
+                    }
                 }
             }
 
@@ -476,6 +517,12 @@ fn verify_bundle_reader<R: Read + Seek>(
 
     // 2. Scan all entries in the zip strictly (bounded decompression; stream-hash blobs without buffering in RAM)
     let mut total_uncompressed: u64 = (meta_bytes.len() + idx_raw.len()) as u64;
+    let mut meta_ram_bytes: u64 = total_uncompressed;
+    let allowed_index_variants: HashSet<(&str, &str)> = index_payload
+        .packs
+        .iter()
+        .flat_map(|p| p.variants.keys().map(move |vn| (p.name.as_str(), vn.as_str())))
+        .collect();
     let mut blob_sizes: HashMap<String, u64> = HashMap::new();
     let mut blob_entries: Vec<(String, String)> = Vec::new();
     let mut manifest_entries: Vec<(String, String, Vec<u8>)> = Vec::new();
@@ -527,11 +574,21 @@ fn verify_bundle_reader<R: Read + Seek>(
         {
             match parts[3] {
                 "manifest.json" => {
-                    let buf = read_limited_bytes(
-                        entry,
-                        MAX_META_ENTRY_BYTES,
-                        &format!("manifest '{name}'"),
-                    )?;
+                    if !allowed_index_variants.contains(&(parts[1], parts[2])) {
+                        return Err(format!(
+                            "{}/{}: manifest is not listed in signed packs/index.json",
+                            parts[1], parts[2]
+                        ));
+                    }
+                    let remaining_meta = MAX_TOTAL_META_RAM_BYTES.saturating_sub(meta_ram_bytes);
+                    if remaining_meta == 0 {
+                        return Err(format!(
+                            "bundle metadata exceeds maximum in-memory limit ({MAX_TOTAL_META_RAM_BYTES} bytes)"
+                        ));
+                    }
+                    let cap = MAX_META_ENTRY_BYTES.min(remaining_meta);
+                    let buf = read_limited_bytes(entry, cap, &format!("manifest '{name}'"))?;
+                    meta_ram_bytes = meta_ram_bytes.saturating_add(buf.len() as u64);
                     total_uncompressed = total_uncompressed
                         .checked_add(buf.len() as u64)
                         .ok_or_else(|| "bundle uncompressed size overflow".to_string())?;
@@ -618,6 +675,22 @@ fn verify_bundle_reader<R: Read + Seek>(
                 "{pack}/{variant}: signed packs/index.json counts ({} files / {} bytes) do not match manifest ({} files / {} bytes)",
                 idx_v.files, idx_v.bytes, payload.files.len(), manifest_total_bytes
             ));
+        }
+        if let Some(exp_rev) = idx_v.revision
+            && payload.revision != exp_rev
+        {
+            return Err(format!(
+                "{pack}/{variant}: signed packs/index.json revision ({exp_rev}) does not match manifest revision ({})",
+                payload.revision
+            ));
+        }
+        if let Some(ref exp_sha) = idx_v.manifest_sha256 {
+            let actual_sha = hex::encode(Sha256::digest(&payload_bytes));
+            if !actual_sha.eq_ignore_ascii_case(exp_sha) {
+                return Err(format!(
+                    "{pack}/{variant}: signed packs/index.json manifest_sha256 ({exp_sha}) does not match manifest ({actual_sha})"
+                ));
+            }
         }
 
         // Check every local blob referenced by this manifest exists in bundle OR data/blobs/ with matching size
@@ -1136,6 +1209,23 @@ pub fn apply_commit_request(
                 m.pack, m.variant, idx_v.files, idx_v.bytes, payload.files.len(), manifest_total_bytes
             ));
         }
+        if let Some(exp_rev) = idx_v.revision
+            && payload.revision != exp_rev
+        {
+            return Err(format!(
+                "{}/{}: signed packs/index.json revision ({exp_rev}) does not match manifest revision ({})",
+                m.pack, m.variant, payload.revision
+            ));
+        }
+        if let Some(ref exp_sha) = idx_v.manifest_sha256 {
+            let actual_sha = hex::encode(Sha256::digest(&pbytes));
+            if !actual_sha.eq_ignore_ascii_case(exp_sha) {
+                return Err(format!(
+                    "{}/{}: signed packs/index.json manifest_sha256 ({exp_sha}) does not match manifest ({actual_sha})",
+                    m.pack, m.variant
+                ));
+            }
+        }
 
         for f in &payload.files {
             if f.url.ends_with(&format!("/files/{}", f.sha256)) {
@@ -1345,6 +1435,12 @@ fn fetch_remote_index(
         .map_err(|e| format!("fetch {url}: {e}"))?;
     let status = resp.status().as_u16();
     if status == 404 {
+        let prev = known_index_revision(server_url);
+        if prev > 0 {
+            return Err(format!(
+                "ROLLBACK DETECTED for {server_url} packs/index.json: server returned HTTP 404, but this workstation previously verified revision {prev}"
+            ));
+        }
         return Ok(None);
     }
     if status != 200 {
@@ -1387,6 +1483,12 @@ fn fetch_remote_manifest(
         .map_err(|e| format!("fetch {url}: {e}"))?;
     let status = resp.status().as_u16();
     if status == 404 {
+        let prev = known_manifest_revision(server_url, pack, variant);
+        if prev > 0 {
+            return Err(format!(
+                "ROLLBACK DETECTED for {server_url} {pack}/{variant}: server returned HTTP 404, but this workstation previously verified revision {prev}"
+            ));
+        }
         return Ok(None);
     }
     if status != 200 {
@@ -1615,7 +1717,7 @@ fn prepare_offline_release(
             }
             entries.sort_by(|a, b| a.path.cmp(&b.path));
 
-            let old_remote = if let Some(srv) = server_url {
+            let old_remote = if let Some(ref srv) = validated_server {
                 fetch_remote_manifest(&agent, srv, name, vn, trusted_keys, &fallback_pks)?
             } else {
                 None
@@ -1646,11 +1748,14 @@ fn prepare_offline_release(
                 removed.len()
             );
 
+            let manifest_sha256 = hex::encode(Sha256::digest(&payload_bytes));
             let murl = format!("{public_url}/packs/{name}/{vn}/manifest.json");
             let mut vinfo = IndexVariantInfo {
                 url: murl.clone(),
                 files: payload.files.len(),
                 bytes: total_bytes,
+                revision: Some(next_rev),
+                manifest_sha256: Some(manifest_sha256),
                 mrpack: None,
                 mrpack_sha256: None,
                 prism: None,
@@ -2107,6 +2212,8 @@ mod tests {
                     url: "https://packs.example.com/packs/demo/full/manifest.json".into(),
                     files: 1,
                     bytes: mod_bytes.len() as u64,
+                    revision: Some(1),
+                    manifest_sha256: Some(hex::encode(Sha256::digest(&mf_bytes))),
                     mrpack: None,
                     mrpack_sha256: None,
                     prism: None,
@@ -2203,7 +2310,85 @@ mod tests {
         // Missing installer jar declared in signed index.json
         let fake_inst_sha = "a".repeat(64);
         let stripped_inst = make_signed_bundle(&kp, "publish", &[], true, Some(fake_inst_sha));
-        let err2 = preview_psbundle(&stripped_inst, dir.path(), &[pk], None).unwrap_err();
+        let err2 = preview_psbundle(&stripped_inst, dir.path(), &[pk.clone()], None).unwrap_err();
         assert!(err2.contains("packsync-installer.jar"), "got: {err2}");
+
+        // Unlisted manifest entry in zip must be rejected immediately before buffering
+        let rogue_mf = make_signed_bundle(
+            &kp,
+            "publish",
+            &[("packs/unlisted/full/manifest.json", b"not-even-parsed")],
+            true,
+            None,
+        );
+        let err3 = preview_psbundle(&rogue_mf, dir.path(), &[pk], None).unwrap_err();
+        assert!(err3.contains("not listed in signed packs/index.json"), "got: {err3}");
+    }
+
+    #[test]
+    fn bundle_detects_same_size_stripped_manifest_via_manifest_sha256() {
+        let dir = tempfile::tempdir().unwrap();
+        let kp = HybridKeyPair::generate(Some("test".into())).unwrap();
+        let pk = kp.to_public().unwrap();
+
+        // Apply rev 1
+        let b1 = make_signed_bundle(&kp, "publish", &[], true, None);
+        apply_psbundle(&b1, dir.path(), &[pk.clone()], None, "alice", "test").unwrap();
+
+        // Build rev 2 index claiming updated revision/manifest_sha256 with SAME file count & byte size,
+        // but omit the updated manifest.json from the bundle
+        let mod_bytes = b"fake-mod-bytes";
+        let now = Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true);
+        let mut variants = BTreeMap::new();
+        variants.insert(
+            "full".into(),
+            IndexVariantInfo {
+                url: "https://packs.example.com/packs/demo/full/manifest.json".into(),
+                files: 1,
+                bytes: mod_bytes.len() as u64,
+                revision: Some(2),
+                manifest_sha256: Some("b".repeat(64)),
+                mrpack: None,
+                mrpack_sha256: None,
+                prism: None,
+                prism_sha256: None,
+            },
+        );
+        let idx = IndexPayload {
+            schema: 2,
+            revision: 2,
+            generated: now.clone(),
+            expires: None,
+            installer: None,
+            installer_sha256: None,
+            packs: vec![IndexPackInfo {
+                name: "demo".into(),
+                minecraft: Some("1.21.1".into()),
+                loader: Some("fabric 0.16.10".into()),
+                description: None,
+                variants,
+            }],
+        };
+        let idx_env = sign_envelope(&serde_json::to_vec_pretty(&idx).unwrap(), CTX_INDEX, &[&kp]).unwrap();
+        let meta = BundleMeta {
+            format: BUNDLE_FORMAT.into(),
+            action: "publish".into(),
+            base_url: "https://packs.example.com".into(),
+            created_at: now,
+            removed_variants: vec![],
+            removed_packs: vec![],
+        };
+        let mut cur = Cursor::new(Vec::new());
+        {
+            let mut zw = ZipWriter::new(&mut cur);
+            let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+            zw.start_file("bundle.json", opts).unwrap();
+            zw.write_all(&serde_json::to_vec_pretty(&meta).unwrap()).unwrap();
+            zw.start_file("packs/index.json", opts).unwrap();
+            zw.write_all(&serde_json::to_vec_pretty(&idx_env).unwrap()).unwrap();
+            zw.finish().unwrap();
+        }
+        let err = preview_psbundle(&cur.into_inner(), dir.path(), &[pk], None).unwrap_err();
+        assert!(err.contains("updated manifest was omitted"), "got: {err}");
     }
 }

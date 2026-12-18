@@ -582,14 +582,48 @@ pub fn verify_data_report(
         }
     }
 
+    let mut parsed_index: Option<crate::publish::IndexPayload> = None;
     let index_path = data_dir.join("packs").join("index.json");
     if index_path.is_file() {
         match decode_envelope_payload(&index_path) {
-            Ok((env, _val)) => {
+            Ok((env, val)) => {
                 if let Some(keys) = trusted_keys
                     && let Err(e) = verify_envelope(&env, CTX_INDEX, keys)
                 {
                     errors.push(format!("index.json signature INVALID: {e}"));
+                }
+                match serde_json::from_value::<crate::publish::IndexPayload>(val) {
+                    Ok(idx) => {
+                        if let Some(ref exp_str) = idx.expires {
+                            match DateTime::parse_from_rfc3339(exp_str) {
+                                Ok(dt) if Utc::now() > dt.with_timezone(&Utc) => {
+                                    errors.push(format!("index.json expired at {exp_str}"));
+                                }
+                                Err(e) => errors.push(format!("index.json invalid expires timestamp '{exp_str}': {e}")),
+                                _ => {}
+                            }
+                        }
+                        if let Some(ref expected_sha) = idx.installer_sha256 {
+                            let inst_path = data_dir.join("packsync-installer.jar");
+                            if !inst_path.is_file() {
+                                errors.push(format!(
+                                    "index.json declares installer_sha256 {expected_sha}, but packsync-installer.jar is missing"
+                                ));
+                            } else {
+                                match sha256_file(&inst_path) {
+                                    Ok((actual, _)) if !actual.eq_ignore_ascii_case(expected_sha) => {
+                                        errors.push(format!(
+                                            "CORRUPT packsync-installer.jar: expected {expected_sha}, actual {actual}"
+                                        ));
+                                    }
+                                    Err(e) => errors.push(format!("cannot hash packsync-installer.jar: {e}")),
+                                    _ => {}
+                                }
+                            }
+                        }
+                        parsed_index = Some(idx);
+                    }
+                    Err(e) => errors.push(format!("index.json payload malformed: {e}")),
                 }
             }
             Err(e) => errors.push(format!("index.json invalid: {e}")),
@@ -597,6 +631,8 @@ pub fn verify_data_report(
     }
 
     let manifests = list_manifests(data_dir)?;
+    let mut manifest_meta: std::collections::HashMap<(String, String), (u64, usize, u64, String)> =
+        std::collections::HashMap::new();
     for (pack, variant, mf) in &manifests {
         match decode_envelope_payload(mf) {
             Ok((env, val)) => {
@@ -610,10 +646,23 @@ pub fn verify_data_report(
                 {
                     errors.push(format!("{pack}/{variant} scope mismatch inside manifest"));
                 }
+                if let Some(exp_str) = val.get("expires").and_then(Value::as_str) {
+                    match DateTime::parse_from_rfc3339(exp_str) {
+                        Ok(dt) if Utc::now() > dt.with_timezone(&Utc) => {
+                            errors.push(format!("{pack}/{variant} manifest expired at {exp_str}"));
+                        }
+                        Err(e) => errors.push(format!("{pack}/{variant} invalid expires timestamp '{exp_str}': {e}")),
+                        _ => {}
+                    }
+                }
+                let mut file_count = 0usize;
+                let mut total_bytes = 0u64;
                 if let Some(files) = val.get("files").and_then(Value::as_array) {
+                    file_count = files.len();
                     for item in files {
                         let sha = item.get("sha256").and_then(Value::as_str).unwrap_or("");
                         let url = item.get("url").and_then(Value::as_str).unwrap_or("");
+                        total_bytes = total_bytes.saturating_add(item.get("size").and_then(Value::as_u64).unwrap_or(0));
                         if url.ends_with(&format!("/files/{sha}")) && !verified_blobs.contains(sha) {
                             errors.push(format!(
                                 "{pack}/{variant} references missing or corrupt local blob {sha}"
@@ -621,8 +670,81 @@ pub fn verify_data_report(
                         }
                     }
                 }
+                let rev = val.get("revision").and_then(Value::as_u64).unwrap_or(0);
+                let payload_sha = base64::Engine::decode(
+                    &base64::engine::general_purpose::STANDARD,
+                    &env.payload_b64,
+                )
+                .map(|b| hex::encode(Sha256::digest(&b)))
+                .unwrap_or_default();
+                manifest_meta.insert((pack.clone(), variant.clone()), (rev, file_count, total_bytes, payload_sha));
             }
             Err(e) => errors.push(format!("{pack}/{variant} invalid: {e}")),
+        }
+    }
+
+    if let Some(ref idx) = parsed_index {
+        let packs_dir = data_dir.join("packs");
+        for p in &idx.packs {
+            for (vn, vi) in &p.variants {
+                match manifest_meta.get(&(p.name.clone(), vn.clone())) {
+                    None => {
+                        errors.push(format!(
+                            "index.json lists '{}/{vn}', but its manifest.json is missing on disk",
+                            p.name
+                        ));
+                    }
+                    Some((rev, fcount, fbytes, mf_sha)) => {
+                        if *fcount != vi.files || *fbytes != vi.bytes {
+                            errors.push(format!(
+                                "index.json mismatch for '{}/{vn}': index declares {} files / {} bytes, manifest on disk has {fcount} files / {fbytes} bytes",
+                                p.name, vi.files, vi.bytes
+                            ));
+                        }
+                        if let Some(exp_rev) = vi.revision
+                            && *rev != exp_rev
+                        {
+                            errors.push(format!(
+                                "index.json revision mismatch for '{}/{vn}': index expects rev {exp_rev}, manifest on disk is rev {rev}",
+                                p.name
+                            ));
+                        }
+                        if let Some(ref exp_sha) = vi.manifest_sha256
+                            && !mf_sha.eq_ignore_ascii_case(exp_sha)
+                        {
+                            errors.push(format!(
+                                "index.json manifest_sha256 mismatch for '{}/{vn}': index expects {exp_sha}, disk manifest payload hashes to {mf_sha}",
+                                p.name
+                            ));
+                        }
+                    }
+                }
+                for (fname, expected_opt) in [
+                    ("pack.mrpack", vi.mrpack_sha256.as_deref()),
+                    ("prism.zip", vi.prism_sha256.as_deref()),
+                ] {
+                    if let Some(expected_sha) = expected_opt {
+                        let apath = packs_dir.join(&p.name).join(vn).join(fname);
+                        if !apath.is_file() {
+                            errors.push(format!(
+                                "index.json declares {fname} for '{}/{vn}' ({expected_sha}), but file is missing on disk",
+                                p.name
+                            ));
+                        } else {
+                            match sha256_file(&apath) {
+                                Ok((actual, _)) if !actual.eq_ignore_ascii_case(expected_sha) => {
+                                    errors.push(format!(
+                                        "CORRUPT {}/{vn}/{fname}: expected {expected_sha}, actual {actual}",
+                                        p.name
+                                    ));
+                                }
+                                Err(e) => errors.push(format!("cannot hash {}/{vn}/{fname}: {e}", p.name)),
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -862,6 +984,34 @@ fn save_known_revisions(path: &Path, data: &KnownRevisionsFile) {
     let _ = atomic_write_json_private(path, data);
 }
 
+pub fn known_index_revision(server_url: &str) -> u64 {
+    let Some(origin) = canonical_origin_key(server_url) else {
+        return 0;
+    };
+    let Some(path) = known_revisions_path() else {
+        return 0;
+    };
+    let known = load_known_revisions(&path);
+    known.servers.get(&origin).map(|s| s.index_revision).unwrap_or(0)
+}
+
+pub fn known_manifest_revision(server_url: &str, pack: &str, variant: &str) -> u64 {
+    let Some(origin) = canonical_origin_key(server_url) else {
+        return 0;
+    };
+    let Some(path) = known_revisions_path() else {
+        return 0;
+    };
+    let scope = format!("{pack}/{variant}");
+    let known = load_known_revisions(&path);
+    known
+        .servers
+        .get(&origin)
+        .and_then(|s| s.manifests.get(&scope))
+        .copied()
+        .unwrap_or(0)
+}
+
 pub fn check_known_index_revision(server_url: &str, rev: u64) -> Result<(), String> {
     let Some(origin) = canonical_origin_key(server_url) else {
         return Ok(());
@@ -963,5 +1113,46 @@ mod tests {
         assert!(parse_gc_grace(u64::MAX).is_err());
         assert!(parse_gc_grace((i64::MAX as u64) + 1).is_err());
         assert!(parse_gc_grace(10_000_000_000_000_000).is_err());
+    }
+
+    #[test]
+    fn verify_detects_tampered_installer_jar() {
+        let dir = tempfile::tempdir().unwrap();
+        let kp = crate::crypto::HybridKeyPair::generate(Some("vtest".into())).unwrap();
+        let pk = kp.to_public().unwrap();
+
+        let good_jar = b"good-installer-jar-bytes";
+        let good_sha = hex::encode(Sha256::digest(good_jar));
+        fs::write(dir.path().join("packsync-installer.jar"), good_jar).unwrap();
+
+        let idx = crate::publish::IndexPayload {
+            schema: 2,
+            revision: 1,
+            generated: Utc::now().to_rfc3339(),
+            expires: None,
+            installer: Some("https://packs.example.com/packsync-installer.jar".into()),
+            installer_sha256: Some(good_sha),
+            packs: vec![],
+        };
+        let env = crate::crypto::sign_envelope(
+            &serde_json::to_vec_pretty(&idx).unwrap(),
+            CTX_INDEX,
+            &[&kp],
+        )
+        .unwrap();
+        atomic_write_json(&dir.path().join("packs/index.json"), &env).unwrap();
+
+        let ok_rep = verify_data_report(dir.path(), Some(&[pk.clone()])).unwrap();
+        assert!(ok_rep.ok, "expected ok, got: {:?}", ok_rep.errors);
+
+        // Tamper with packsync-installer.jar on disk
+        fs::write(dir.path().join("packsync-installer.jar"), b"trojanized-jar").unwrap();
+        let bad_rep = verify_data_report(dir.path(), Some(&[pk])).unwrap();
+        assert!(!bad_rep.ok, "expected verify to fail on tampered installer jar");
+        assert!(
+            bad_rep.errors.iter().any(|e| e.contains("CORRUPT packsync-installer.jar")),
+            "got: {:?}",
+            bad_rep.errors
+        );
     }
 }

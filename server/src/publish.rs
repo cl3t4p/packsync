@@ -48,6 +48,10 @@ pub struct IndexVariantInfo {
     pub files: usize,
     pub bytes: u64,
     #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub revision: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub manifest_sha256: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
     pub mrpack: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub mrpack_sha256: Option<String>,
@@ -443,11 +447,17 @@ pub fn run_publish(opts: PublishOptions<'_>) -> Result<(), String> {
                 println!("      - {p}");
             }
 
+            let manifest_sha256 = {
+                use sha2::{Digest, Sha256};
+                hex::encode(Sha256::digest(&payload_bytes))
+            };
             let murl = format!("{public_url}/packs/{name}/{vn}/manifest.json");
             let mut vinfo = IndexVariantInfo {
                 url: murl.clone(),
                 files: payload.files.len(),
                 bytes: total_bytes,
+                revision: Some(next_rev),
+                manifest_sha256: Some(manifest_sha256),
                 mrpack: None,
                 mrpack_sha256: None,
                 prism: None,
@@ -630,6 +640,7 @@ pub fn run_resign(
     let (generated, new_expires) = iso_now_plus_days(expires_days)?;
 
     let manifests = list_manifests(data_dir)?;
+    let mut resigned_meta: HashMap<(String, String), (u64, String)> = HashMap::new();
     for (pack, variant, mf_path) in &manifests {
         let (existing_env, _) = decode_envelope_payload(mf_path)?;
         let (verified_bytes, _) = verify_envelope(&existing_env, CTX_MANIFEST, &verify_keys)
@@ -653,8 +664,13 @@ pub fn run_resign(
         }
         let bytes = serde_json::to_vec_pretty(&payload)
             .map_err(|e| format!("serialize {pack}/{variant}: {e}"))?;
+        let mf_sha = {
+            use sha2::{Digest, Sha256};
+            hex::encode(Sha256::digest(&bytes))
+        };
         let env = sign_envelope(&bytes, CTX_MANIFEST, signers)?;
         atomic_write_json(mf_path, &env)?;
+        resigned_meta.insert((pack.clone(), variant.clone()), (payload.revision, mf_sha));
         println!("  re-signed {pack}/{variant} -> rev {}", payload.revision);
     }
 
@@ -669,6 +685,14 @@ pub fn run_resign(
             })?;
         let mut idx: IndexPayload = serde_json::from_slice(&verified_idx_bytes)
             .map_err(|e| format!("parse verified packs/index.json: {e}"))?;
+        for p in &mut idx.packs {
+            for (vn, vi) in &mut p.variants {
+                if let Some((rev, sha)) = resigned_meta.get(&(p.name.clone(), vn.clone())) {
+                    vi.revision = Some(*rev);
+                    vi.manifest_sha256 = Some(sha.clone());
+                }
+            }
+        }
         idx.revision += 1;
         idx.generated = generated;
         if expires_days.is_some() {

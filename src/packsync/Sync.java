@@ -669,12 +669,24 @@ public final class Sync {
         if (!normTarget.startsWith(normBase) || normTarget.equals(normBase)) {
             throw new IOException("Path escapes game directory: " + target);
         }
+        Path realBase = Files.exists(normBase) ? normBase.toRealPath() : null;
         Path rel = normBase.relativize(normTarget);
         Path cur = normBase;
         for (Path part : rel) {
             cur = cur.resolve(part);
             if (Files.isSymbolicLink(cur)) {
                 throw new SecurityViolationException("Refusing to traverse or overwrite symbolic link inside game directory: " + cur);
+            }
+            if (Files.exists(cur, java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
+                java.nio.file.attribute.BasicFileAttributes attrs = Files.readAttributes(
+                        cur, java.nio.file.attribute.BasicFileAttributes.class, java.nio.file.LinkOption.NOFOLLOW_LINKS);
+                if (attrs.isSymbolicLink() || attrs.isOther()) {
+                    throw new SecurityViolationException(
+                            "Refusing to traverse or overwrite symbolic link / reparse point inside game directory: " + cur);
+                }
+                if (realBase != null && !cur.toRealPath().startsWith(realBase)) {
+                    throw new SecurityViolationException("Path resolves outside game directory: " + cur);
+                }
             }
         }
     }

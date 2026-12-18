@@ -1362,7 +1362,7 @@ async function searchModrinth() {
           </div>
           <div class="mr-desc">${esc(h.description || '')}</div>
           <div class="row-inline">
-            <span class="muted">by ${esc(h.author || '?')} · ${(h.downloads || 0).toLocaleString()} downloads</span>
+            <span class="muted">by ${esc(h.author || '?')} · ${esc(Number(h.downloads || 0).toLocaleString())} downloads</span>
             <span style="margin-left:auto;color:var(--accent);font-size:0.8rem;font-weight:600">Details &amp; Versions &rarr;</span>
           </div>
         </div>
@@ -1433,8 +1433,8 @@ async function openModrinthModal(projectId, fallbackTitle, author) {
           <div class="chip-wrap">
             <span class="pill accent">client: ${esc(proj.client_side || '?')}</span>
             <span class="pill accent">server: ${esc(proj.server_side || '?')}</span>
-            <span class="pill">${(proj.downloads || 0).toLocaleString()} downloads</span>
-            <span class="pill">${(proj.followers || 0).toLocaleString()} followers</span>
+            <span class="pill">${esc(Number(proj.downloads || 0).toLocaleString())} downloads</span>
+            <span class="pill">${esc(Number(proj.followers || 0).toLocaleString())} followers</span>
             ${lic ? `<span class="pill">License: ${esc(lic)}</span>` : ''}
             ${author ? `<span class="pill">by ${esc(author)}</span>` : ''}
           </div>

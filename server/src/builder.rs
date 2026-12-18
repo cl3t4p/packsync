@@ -8,7 +8,8 @@ use crate::remote::{
 };
 use crate::storage::{
     DRAFT_BLOBS_DIR, check_known_index_revision, check_known_manifest_revision, ensure_private_dir,
-    fsync_dir, record_known_index_state, record_known_manifest_revision,
+    fsync_dir, known_index_revision, known_manifest_revision, record_known_index_state,
+    record_known_manifest_revision,
 };
 use crate::validate::{
     SHA256_RE, check_path, glob_to_regex, is_valid_pack_name, is_valid_variant_name,
@@ -584,10 +585,11 @@ pub fn modrinth_required_deps(
         .cloned()
         .unwrap_or_default();
 
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
     let mut seen_pids = HashSet::new();
     let mut out = Vec::new();
     for dep in deps {
-        if out.len() >= MAX_MODRINTH_DEPS {
+        if out.len() >= MAX_MODRINTH_DEPS || std::time::Instant::now() >= deadline {
             break;
         }
         if dep.get("dependency_type").and_then(Value::as_str) != Some("required") {
@@ -1103,12 +1105,17 @@ pub fn export_unsigned_from_draft(
             clean: rv.clean.clone(),
         };
 
+        let payload_bytes = serde_json::to_vec_pretty(&payload)
+            .map_err(|e| format!("serialize manifest {}/{vn}: {e}", draft.name))?;
+        let manifest_sha256 = hex::encode(Sha256::digest(&payload_bytes));
         var_infos.insert(
             vn.clone(),
             IndexVariantInfo {
                 url: format!("{base_url}/packs/{}/{vn}/manifest.json", draft.name),
                 files: payload.files.len(),
                 bytes: total_bytes,
+                revision: Some(next_rev),
+                manifest_sha256: Some(manifest_sha256),
                 mrpack: None,
                 mrpack_sha256: None,
                 prism: None,
@@ -1269,6 +1276,16 @@ pub fn run_sign_proposal(opts: SignProposalOptions<'_>) -> Result<(), String> {
             }
             let _ = validate_public_base_url(&vi.url, opts.insecure_dev)
                 .map_err(|e| format!("index_payload {}/{vn} url invalid: {e}", p.name))?;
+            if let Some(rev) = vi.revision
+                && rev < 1
+            {
+                return Err(format!("index_payload {}/{vn} invalid revision 0", p.name));
+            }
+            if let Some(ref sha) = vi.manifest_sha256
+                && !SHA256_RE.is_match(sha)
+            {
+                return Err(format!("index_payload {}/{vn} invalid manifest_sha256", p.name));
+            }
             if let Some(ref mr) = vi.mrpack {
                 let _ = validate_public_base_url(mr, opts.insecure_dev)
                     .map_err(|e| format!("index_payload {}/{vn} mrpack url invalid: {e}", p.name))?;
@@ -1330,6 +1347,25 @@ pub fn run_sign_proposal(opts: SignProposalOptions<'_>) -> Result<(), String> {
                 "inconsistent proposal: index_payload count/bytes for {}/{} does not match manifest",
                 m.pack, m.variant
             ));
+        }
+        if let Some(exp_rev) = idx_v.revision
+            && m.payload.revision != exp_rev
+        {
+            return Err(format!(
+                "inconsistent proposal: index_payload revision ({exp_rev}) for {}/{} does not match manifest ({})",
+                m.pack, m.variant, m.payload.revision
+            ));
+        }
+        if let Some(ref exp_sha) = idx_v.manifest_sha256 {
+            let mb = serde_json::to_vec_pretty(&m.payload)
+                .map_err(|e| format!("serialize {}/{}: {e}", m.pack, m.variant))?;
+            let actual_sha = hex::encode(Sha256::digest(&mb));
+            if !actual_sha.eq_ignore_ascii_case(exp_sha) {
+                return Err(format!(
+                    "inconsistent proposal: index_payload manifest_sha256 ({exp_sha}) for {}/{} does not match manifest ({actual_sha})",
+                    m.pack, m.variant
+                ));
+            }
         }
         let mut seen = HashSet::new();
         for f in &m.payload.files {
@@ -1624,6 +1660,15 @@ pub fn run_sign_proposal(opts: SignProposalOptions<'_>) -> Result<(), String> {
             }
         }
     } else if live_index_404 {
+        if let Some(srv) = validated_server_override.as_deref() {
+            let prev_known = known_index_revision(srv);
+            if prev_known > 0 {
+                sensitive_index_change = true;
+                index_diff_warnings.push(format!(
+                    "LIVE INDEX MISSING (HTTP 404): server returned 404 for packs/index.json, but this workstation previously verified revision {prev_known} (possible rollback/drop attack)"
+                ));
+            }
+        }
         if prop.index_payload.revision > 1 {
             sensitive_index_change = true;
             index_diff_warnings.push(format!(
@@ -1814,8 +1859,12 @@ pub fn run_sign_proposal(opts: SignProposalOptions<'_>) -> Result<(), String> {
                                         None
                                     } else {
                                         let live_bytes: u64 = parsed.files.iter().map(|f| f.size).sum();
+                                        let live_sha = hex::encode(Sha256::digest(&bytes));
                                         let idx_mismatch = live_idx_variant.map(|vi| {
-                                            vi.files != parsed.files.len() || vi.bytes != live_bytes
+                                            vi.files != parsed.files.len()
+                                                || vi.bytes != live_bytes
+                                                || vi.revision.map(|r| r != parsed.revision).unwrap_or(false)
+                                                || vi.manifest_sha256.as_deref().map(|s| !s.eq_ignore_ascii_case(&live_sha)).unwrap_or(false)
                                         }).unwrap_or(false);
                                         if idx_mismatch {
                                             sensitive_index_change = true;
@@ -1858,10 +1907,17 @@ pub fn run_sign_proposal(opts: SignProposalOptions<'_>) -> Result<(), String> {
                     }
                 }
                 Ok(r) if r.status().as_u16() == 404 => {
+                    let prev_known_mf = known_manifest_revision(srv, &m.pack, &m.variant);
                     if live_idx_variant.is_some() {
                         sensitive_index_change = true;
                         mf_warnings.push(format!(
                             "LIVE MANIFEST MISSING (HTTP 404): {}/{} is listed in live index.json but returned 404 — showing ALL files",
+                            sanitize_terminal_str(&m.pack), sanitize_terminal_str(&m.variant)
+                        ));
+                    } else if prev_known_mf > 0 {
+                        sensitive_index_change = true;
+                        mf_warnings.push(format!(
+                            "LIVE MANIFEST MISSING (HTTP 404): {}/{} returned 404, but this workstation previously verified revision {prev_known_mf} — showing ALL files",
                             sanitize_terminal_str(&m.pack), sanitize_terminal_str(&m.variant)
                         ));
                     } else if m.payload.revision > 1 {

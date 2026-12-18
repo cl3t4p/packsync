@@ -160,7 +160,6 @@ pub fn rebuild_packs_fts(
 }
 
 pub fn stored_fts_revision(conn: &Connection) -> Result<String, String> {
-    init_fts_tables(conn)?;
     let stored_rev: String = conn
         .query_row(
             "SELECT v FROM packs_fts_meta WHERE k = 'index_revision'",
