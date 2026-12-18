@@ -190,13 +190,16 @@ public final class Installer {
             Path tmp = stateFile.resolveSibling("index-revisions.json.tmp");
             Files.writeString(tmp, Json.write(revs), StandardCharsets.UTF_8);
             Sync.moveWithRetry(tmp, stateFile);
-        } catch (IOException ignored) {
+        } catch (IOException e) {
+            Log.warn("Could not persist index anti-rollback state to " + stateFile + ": " + e.getMessage());
         }
     }
 
     /** Names from the server become folder names and launcher settings: no separators, "..", spaces or line breaks. */
     private static void checkName(String what, String name) throws IOException {
-        if (name == null || !name.matches("[A-Za-z0-9]([A-Za-z0-9._-]*[A-Za-z0-9_-])?"))
+        if (name == null || name.length() > 64
+                || !name.matches("[A-Za-z0-9]([A-Za-z0-9._-]*[A-Za-z0-9_-])?")
+                || Sync.isWindowsReservedName(name))
             throw new IOException("The server sent an invalid " + what + ": " + printable(name));
     }
 
@@ -700,7 +703,9 @@ public final class Installer {
         l.log("Downloading " + url);
         String body = new String(get(URI.create(url)), StandardCharsets.UTF_8);
         Object id = Json.parseObject(body).get("id");
-        if (!(id instanceof String s) || s.isBlank() || s.contains("/") || s.contains("\\") || s.contains(".."))
+        if (!(id instanceof String s) || s.isBlank() || s.contains("/") || s.contains("\\")
+                || s.contains("..") || s.contains(":") || s.chars().anyMatch(c -> c < 0x20)
+                || Sync.isWindowsReservedName(s))
             throw new IOException("Unexpected profile from " + url);
         Path dir = mc.resolve("versions").resolve(s);
         Files.createDirectories(dir);
@@ -749,7 +754,8 @@ public final class Installer {
                 byte[] raw = Sync.readBounded(in, 4 * 1024 * 1024, "version.json");
                 Object id = Json.parseObject(new String(raw, StandardCharsets.UTF_8)).get("id");
                 if (!(id instanceof String s) || s.isBlank() || s.contains("/") || s.contains("\\")
-                        || s.contains("..") || s.chars().anyMatch(c -> c < 0x20))
+                        || s.contains("..") || s.contains(":") || s.chars().anyMatch(c -> c < 0x20)
+                        || Sync.isWindowsReservedName(s))
                     throw new IOException("version.json has invalid id");
                 return s;
             }

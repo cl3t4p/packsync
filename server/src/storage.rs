@@ -1,5 +1,9 @@
 use crate::crypto::{CTX_INDEX, CTX_MANIFEST, HybridPublicKey, SignedEnvelope, verify_envelope};
-use crate::validate::{PACK_RE, SHA256_RE, VARIANT_RE};
+use crate::validate::{SHA256_RE, is_valid_pack_name, is_valid_variant_name};
+use rusqlite::{Connection, OpenFlags};
+
+/// Private staging directory for unpublished draft and pre-commit push blobs (never served at `/files/*`).
+pub const DRAFT_BLOBS_DIR: &str = "draft-blobs";
 use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -203,7 +207,7 @@ pub fn list_manifests(data_dir: &Path) -> Result<Vec<(String, String, PathBuf)>,
             continue;
         }
         let pack_name = pentry.file_name().to_string_lossy().into_owned();
-        if !PACK_RE.is_match(&pack_name) {
+        if !is_valid_pack_name(&pack_name) {
             continue;
         }
         for ventry in fs::read_dir(&ppath).map_err(|e| format!("read {}: {e}", ppath.display()))? {
@@ -213,7 +217,7 @@ pub fn list_manifests(data_dir: &Path) -> Result<Vec<(String, String, PathBuf)>,
                 continue;
             }
             let var_name = ventry.file_name().to_string_lossy().into_owned();
-            if !VARIANT_RE.is_match(&var_name) {
+            if !is_valid_variant_name(&var_name) {
                 continue;
             }
             let mf = vpath.join("manifest.json");
@@ -275,214 +279,118 @@ pub fn cleanup_stale_tmp(data_dir: &Path, max_age_secs: u64) -> usize {
     removed
 }
 
-#[derive(Debug, Default, Serialize, Deserialize)]
-struct GcState {
-    first_unreferenced_at: BTreeMap<String, String>,
-}
-
-/// Garbage-collects blobs unreferenced by any manifest for at least `grace_secs` (minimum 3600s).
-pub fn run_gc(data_dir: &Path, grace_secs: u64, dry_run: bool) -> Result<(), String> {
-    let grace = parse_gc_grace(grace_secs)?;
-    let _lock = PublishLock::acquire(data_dir)?;
-    let blobs_dir = data_dir.join("blobs");
-    if !blobs_dir.is_dir() {
-        println!("No blobs directory at {}; nothing to collect.", blobs_dir.display());
-        return Ok(());
+/// Collects all SHA-256 hashes referenced by saved Pack Builder drafts in `data/.packsync.db`.
+pub fn collect_draft_referenced_blobs(data_dir: &Path) -> HashSet<String> {
+    let mut refs = HashSet::new();
+    let db_path = data_dir.join(".packsync.db");
+    if !db_path.is_file() {
+        return refs;
     }
-
-    // Collect all referenced hashes across all current manifests
-    let mut referenced: HashSet<String> = HashSet::new();
-    for (_, _, mf) in list_manifests(data_dir)? {
-        let (_, val) = decode_envelope_payload(&mf)?;
-        if let Some(files) = val.get("files").and_then(Value::as_array) {
-            for entry in files {
-                if let Some(sha) = entry.get("sha256").and_then(Value::as_str) {
-                    referenced.insert(sha.to_string());
-                }
-            }
-        }
-    }
-
-    let state_path = data_dir.join(".gc-state.json");
-    let mut state: GcState = if state_path.is_file() {
-        let raw = fs::read_to_string(&state_path)
-            .map_err(|e| format!("read {}: {e}", state_path.display()))?;
-        serde_json::from_str(&raw).unwrap_or_default()
-    } else {
-        GcState::default()
+    let Ok(conn) = Connection::open_with_flags(
+        &db_path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    ) else {
+        return refs;
     };
-
-    let now = Utc::now();
-    let mut present_blobs: HashSet<String> = HashSet::new();
-    let mut to_delete: Vec<(String, PathBuf, u64)> = Vec::new();
-    let mut newly_marked = 0usize;
-    let mut waiting = 0usize;
-
-    for entry in fs::read_dir(&blobs_dir).map_err(|e| format!("read {}: {e}", blobs_dir.display()))? {
-        let entry = entry.map_err(|e| format!("read blob entry: {e}"))?;
-        let name = entry.file_name().to_string_lossy().into_owned();
-        let path = entry.path();
-        if !path.is_file() || !SHA256_RE.is_match(&name) {
+    let _ = conn.execute_batch("PRAGMA busy_timeout = 5000;");
+    let Ok(mut stmt) = conn.prepare("SELECT config_json FROM pack_drafts") else {
+        return refs;
+    };
+    let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(0)) else {
+        return refs;
+    };
+    for raw in rows.flatten() {
+        let Ok(val) = serde_json::from_str::<Value>(&raw) else {
             continue;
-        }
-        present_blobs.insert(name.clone());
-        if referenced.contains(&name) {
-            state.first_unreferenced_at.remove(&name);
-            continue;
-        }
-        if let Some(ts_str) = state.first_unreferenced_at.get(&name)
-            && let Ok(first_seen) = DateTime::parse_from_rfc3339(ts_str)
-        {
-            if now.signed_duration_since(first_seen.with_timezone(&Utc)) >= grace {
-                let sz = entry.metadata().map(|m| m.len()).unwrap_or(0);
-                to_delete.push((name, path, sz));
-            } else {
-                waiting += 1;
-            }
-        } else {
-            state
-                .first_unreferenced_at
-                .insert(name, now.to_rfc3339());
-            newly_marked += 1;
-        }
-    }
-
-    // Drop entries for blobs no longer on disk
-    state
-        .first_unreferenced_at
-        .retain(|k, _| present_blobs.contains(k));
-
-    let total_bytes: u64 = to_delete.iter().map(|(_, _, sz)| *sz).sum();
-    if dry_run {
-        println!(
-            "GC dry-run: {} blob(s) eligible for deletion ({} bytes), {} newly unreferenced, {} within grace period",
-            to_delete.len(),
-            total_bytes,
-            newly_marked,
-            waiting
-        );
-        for (sha, _, sz) in &to_delete {
-            println!("  would delete {sha} ({sz} bytes)");
-        }
-        return Ok(());
-    }
-
-    for (sha, path, _) in &to_delete {
-        fs::remove_file(path).map_err(|e| format!("delete blob {}: {e}", path.display()))?;
-        state.first_unreferenced_at.remove(sha);
-    }
-    if !to_delete.is_empty() {
-        fsync_dir(&blobs_dir)?;
-    }
-    atomic_write_json(&state_path, &state)?;
-    let _ = cleanup_stale_tmp(data_dir, MIN_GC_GRACE_SECS);
-    println!(
-        "GC complete: deleted {} blob(s) ({} bytes), {} newly unreferenced (grace {}s), {} still within grace period",
-        to_delete.len(),
-        total_bytes,
-        newly_marked,
-        grace_secs,
-        waiting
-    );
-    Ok(())
-}
-
-/// Verifies every blob hash on disk, every manifest's referenced local blobs, and all signatures.
-pub fn run_verify(data_dir: &Path, trusted_keys: Option<&[HybridPublicKey]>) -> Result<(), String> {
-    let mut errors = Vec::new();
-    let blobs_dir = data_dir.join("blobs");
-    let mut blob_count = 0usize;
-    let mut verified_blobs = HashSet::new();
-
-    if blobs_dir.is_dir() {
-        for entry in fs::read_dir(&blobs_dir).map_err(|e| format!("read {}: {e}", blobs_dir.display()))? {
-            let entry = entry.map_err(|e| format!("read blob entry: {e}"))?;
-            let path = entry.path();
-            let name = entry.file_name().to_string_lossy().into_owned();
-            if !path.is_file() {
-                continue;
-            }
-            if !SHA256_RE.is_match(&name) {
-                errors.push(format!("unexpected non-sha256 file in blobs/: {name}"));
-                continue;
-            }
-            match sha256_file(&path) {
-                Ok((got, _)) => {
-                    if got != name {
-                        errors.push(format!("CORRUPT BLOB {name}: actual sha256 is {got}"));
-                    } else {
-                        blob_count += 1;
-                        verified_blobs.insert(name);
-                    }
-                }
-                Err(e) => errors.push(format!("cannot hash blob {name}: {e}")),
-            }
-        }
-    }
-
-    // Verify index.json
-    let index_path = data_dir.join("packs").join("index.json");
-    if index_path.is_file() {
-        match decode_envelope_payload(&index_path) {
-            Ok((env, _val)) => {
-                if let Some(keys) = trusted_keys
-                    && let Err(e) = verify_envelope(&env, CTX_INDEX, keys)
+        };
+        if let Some(files) = val.get("files").and_then(Value::as_array) {
+            for f in files {
+                if let Some(sha) = f.get("sha256").and_then(Value::as_str)
+                    && SHA256_RE.is_match(sha)
                 {
-                    errors.push(format!("index.json signature INVALID: {e}"));
+                    refs.insert(sha.to_string());
                 }
             }
-            Err(e) => errors.push(format!("index.json invalid: {e}")),
         }
-    }
-
-    // Verify every manifest
-    let manifests = list_manifests(data_dir)?;
-    for (pack, variant, mf) in &manifests {
-        match decode_envelope_payload(mf) {
-            Ok((env, val)) => {
-                if let Some(keys) = trusted_keys
-                    && let Err(e) = verify_envelope(&env, CTX_MANIFEST, keys)
-                {
-                    errors.push(format!("{pack}/{variant} signature INVALID: {e}"));
-                }
-                if val.get("pack").and_then(Value::as_str) != Some(pack.as_str())
-                    || val.get("variant").and_then(Value::as_str) != Some(variant.as_str())
-                {
-                    errors.push(format!("{pack}/{variant} scope mismatch inside manifest"));
-                }
-                if let Some(files) = val.get("files").and_then(Value::as_array) {
-                    for item in files {
-                        let sha = item.get("sha256").and_then(Value::as_str).unwrap_or("");
-                        let url = item.get("url").and_then(Value::as_str).unwrap_or("");
-                        if url.ends_with(&format!("/files/{sha}")) && !verified_blobs.contains(sha) {
-                            errors.push(format!(
-                                "{pack}/{variant} references missing or corrupt local blob {sha}"
-                            ));
+        if let Some(vars) = val.get("variants").and_then(Value::as_object) {
+            for v in vars.values() {
+                if let Some(ovs) = v.get("overlays").and_then(Value::as_array) {
+                    for ov in ovs {
+                        if let Some(sha) = ov.get("sha256").and_then(Value::as_str)
+                            && SHA256_RE.is_match(sha)
+                        {
+                            refs.insert(sha.to_string());
                         }
                     }
                 }
             }
-            Err(e) => errors.push(format!("{pack}/{variant} invalid: {e}")),
         }
     }
+    refs
+}
 
-    if errors.is_empty() {
-        println!(
-            "VERIFY OK: {blob_count} blob(s), {} manifest(s){}",
-            manifests.len(),
-            if trusted_keys.is_some() {
-                ", all Ed25519 + ML-DSA-87 signatures valid"
-            } else {
-                " (signature verification skipped; pass --pub to verify signatures)"
-            }
-        );
-        Ok(())
-    } else {
-        for e in &errors {
-            eprintln!("  ERROR: {e}");
-        }
-        Err(format!("verification failed with {} error(s)", errors.len()))
+/// Promotes a verified private draft/staged blob (`data/draft-blobs/<sha>`) into the public
+/// content-addressed store (`data/blobs/<sha>`). Re-hashes the file before publishing to guarantee
+/// integrity. Returns `Ok(true)` if a new public blob was created, `Ok(false)` if already public.
+pub fn promote_draft_blob(data_dir: &Path, sha: &str) -> Result<bool, String> {
+    if !SHA256_RE.is_match(sha) {
+        return Err(format!("invalid sha256 '{sha}'"));
     }
+    let blobs_dir = data_dir.join("blobs");
+    let draft_dir = data_dir.join(DRAFT_BLOBS_DIR);
+    fs::create_dir_all(&blobs_dir)
+        .map_err(|e| format!("create blobs dir {}: {e}", blobs_dir.display()))?;
+    let pub_path = blobs_dir.join(sha);
+    let draft_path = draft_dir.join(sha);
+
+    if pub_path.is_file() {
+        if draft_path.is_file() {
+            let _ = fs::remove_file(&draft_path);
+        }
+        return Ok(false);
+    }
+    if !draft_path.is_file() {
+        return Err(format!("missing staged blob {sha}"));
+    }
+    let (actual, _) = sha256_file(&draft_path)?;
+    if actual != sha {
+        return Err(format!(
+            "CORRUPT STAGED BLOB {sha}: actual sha256 is {actual}"
+        ));
+    }
+    // Atomically move/hard-link into public blobs/
+    let promoted = match fs::hard_link(&draft_path, &pub_path) {
+        Ok(()) => {
+            let _ = fs::remove_file(&draft_path);
+            true
+        }
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+            let _ = fs::remove_file(&draft_path);
+            false
+        }
+        Err(_) => {
+            if pub_path.is_file() {
+                let _ = fs::remove_file(&draft_path);
+                false
+            } else {
+                fs::rename(&draft_path, &pub_path)
+                    .map_err(|e| format!("promote staged blob {sha}: {e}"))?;
+                true
+            }
+        }
+    };
+    if promoted {
+        fsync_dir(&blobs_dir)?;
+    }
+    Ok(promoted)
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct GcState {
+    #[serde(default)]
+    first_unreferenced_at: BTreeMap<String, String>,
+    #[serde(default)]
+    first_unreferenced_draft_blobs: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -502,6 +410,56 @@ pub struct GcReport {
     pub freed_bytes: u64,
     pub newly_marked: usize,
     pub waiting_in_grace: usize,
+}
+
+/// Garbage-collects blobs unreferenced by any manifest or saved draft for at least `grace_secs` (minimum 3600s).
+pub fn run_gc(data_dir: &Path, grace_secs: u64, dry_run: bool) -> Result<(), String> {
+    let rep = gc_data_report(data_dir, grace_secs, dry_run)?;
+    if dry_run {
+        println!(
+            "GC dry-run: {} blob(s) eligible for deletion ({} bytes), {} newly unreferenced, {} within grace period",
+            rep.deleted_blobs.len(),
+            rep.freed_bytes,
+            rep.newly_marked,
+            rep.waiting_in_grace
+        );
+        for sha in &rep.deleted_blobs {
+            println!("  would delete {sha}");
+        }
+    } else {
+        println!(
+            "GC complete: deleted {} blob(s) ({} bytes), {} newly unreferenced (grace {}s), {} still within grace period",
+            rep.deleted_blobs.len(),
+            rep.freed_bytes,
+            rep.newly_marked,
+            rep.grace_secs,
+            rep.waiting_in_grace
+        );
+    }
+    Ok(())
+}
+
+/// Verifies every blob hash on disk (public and staged draft blobs), every manifest's referenced local blobs, and all signatures.
+pub fn run_verify(data_dir: &Path, trusted_keys: Option<&[HybridPublicKey]>) -> Result<(), String> {
+    let rep = verify_data_report(data_dir, trusted_keys)?;
+    if rep.ok {
+        println!(
+            "VERIFY OK: {} blob(s), {} manifest(s){}",
+            rep.blobs_verified,
+            rep.manifests_verified,
+            if rep.signatures_checked {
+                ", all Ed25519 + ML-DSA-87 signatures valid"
+            } else {
+                " (signature verification skipped; pass --pub to verify signatures)"
+            }
+        );
+        Ok(())
+    } else {
+        for e in &rep.errors {
+            eprintln!("  ERROR: {e}");
+        }
+        Err(format!("verification failed with {} error(s)", rep.errors.len()))
+    }
 }
 
 pub fn verify_data_report(
@@ -535,6 +493,33 @@ pub fn verify_data_report(
                     }
                 }
                 Err(e) => errors.push(format!("cannot hash blob {name}: {e}")),
+            }
+        }
+    }
+
+    // Also verify integrity of private staged draft blobs if present
+    let draft_blobs_dir = data_dir.join(DRAFT_BLOBS_DIR);
+    if draft_blobs_dir.is_dir() {
+        for entry in fs::read_dir(&draft_blobs_dir)
+            .map_err(|e| format!("read {}: {e}", draft_blobs_dir.display()))?
+        {
+            let entry = entry.map_err(|e| format!("read draft blob entry: {e}"))?;
+            let path = entry.path();
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if !path.is_file() {
+                continue;
+            }
+            if !SHA256_RE.is_match(&name) {
+                errors.push(format!("unexpected non-sha256 file in {DRAFT_BLOBS_DIR}/: {name}"));
+                continue;
+            }
+            match sha256_file(&path) {
+                Ok((got, _)) => {
+                    if got != name {
+                        errors.push(format!("CORRUPT DRAFT BLOB {name}: actual sha256 is {got}"));
+                    }
+                }
+                Err(e) => errors.push(format!("cannot hash draft blob {name}: {e}")),
             }
         }
     }
@@ -596,7 +581,8 @@ pub fn gc_data_report(data_dir: &Path, grace_secs: u64, dry_run: bool) -> Result
     let grace = parse_gc_grace(grace_secs)?;
     let _lock = PublishLock::acquire(data_dir)?;
     let blobs_dir = data_dir.join("blobs");
-    if !blobs_dir.is_dir() {
+    let draft_blobs_dir = data_dir.join(DRAFT_BLOBS_DIR);
+    if !blobs_dir.is_dir() && !draft_blobs_dir.is_dir() {
         return Ok(GcReport {
             dry_run,
             grace_secs,
@@ -607,17 +593,19 @@ pub fn gc_data_report(data_dir: &Path, grace_secs: u64, dry_run: bool) -> Result
         });
     }
 
-    let mut referenced: HashSet<String> = HashSet::new();
+    // Blobs referenced by published manifests OR active Pack Builder drafts must be retained.
+    let mut manifest_refs: HashSet<String> = HashSet::new();
     for (_, _, mf) in list_manifests(data_dir)? {
         let (_, val) = decode_envelope_payload(&mf)?;
         if let Some(files) = val.get("files").and_then(Value::as_array) {
             for entry in files {
                 if let Some(sha) = entry.get("sha256").and_then(Value::as_str) {
-                    referenced.insert(sha.to_string());
+                    manifest_refs.insert(sha.to_string());
                 }
             }
         }
     }
+    let draft_refs = collect_draft_referenced_blobs(data_dir);
 
     let state_path = data_dir.join(".gc-state.json");
     let mut state: GcState = if state_path.is_file() {
@@ -630,48 +618,104 @@ pub fn gc_data_report(data_dir: &Path, grace_secs: u64, dry_run: bool) -> Result
 
     let now = Utc::now();
     let mut present_blobs: HashSet<String> = HashSet::new();
-    let mut to_delete: Vec<(String, PathBuf, u64)> = Vec::new();
+    let mut to_delete_pub: Vec<(String, PathBuf, u64)> = Vec::new();
     let mut newly_marked = 0usize;
     let mut waiting = 0usize;
 
-    for entry in fs::read_dir(&blobs_dir).map_err(|e| format!("read {}: {e}", blobs_dir.display()))? {
-        let entry = entry.map_err(|e| format!("read blob entry: {e}"))?;
-        let name = entry.file_name().to_string_lossy().into_owned();
-        let path = entry.path();
-        if !path.is_file() || !SHA256_RE.is_match(&name) {
-            continue;
-        }
-        present_blobs.insert(name.clone());
-        if referenced.contains(&name) {
-            state.first_unreferenced_at.remove(&name);
-            continue;
-        }
-        if let Some(ts_str) = state.first_unreferenced_at.get(&name)
-            && let Ok(first_seen) = DateTime::parse_from_rfc3339(ts_str)
-        {
-            if now.signed_duration_since(first_seen.with_timezone(&Utc)) >= grace {
-                let sz = entry.metadata().map(|m| m.len()).unwrap_or(0);
-                to_delete.push((name, path, sz));
-            } else {
-                waiting += 1;
+    if blobs_dir.is_dir() {
+        for entry in fs::read_dir(&blobs_dir).map_err(|e| format!("read {}: {e}", blobs_dir.display()))? {
+            let entry = entry.map_err(|e| format!("read blob entry: {e}"))?;
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let path = entry.path();
+            if !path.is_file() || !SHA256_RE.is_match(&name) {
+                continue;
             }
-        } else {
-            state.first_unreferenced_at.insert(name, now.to_rfc3339());
-            newly_marked += 1;
+            present_blobs.insert(name.clone());
+            if manifest_refs.contains(&name) || draft_refs.contains(&name) {
+                state.first_unreferenced_at.remove(&name);
+                continue;
+            }
+            if let Some(ts_str) = state.first_unreferenced_at.get(&name)
+                && let Ok(first_seen) = DateTime::parse_from_rfc3339(ts_str)
+            {
+                if now.signed_duration_since(first_seen.with_timezone(&Utc)) >= grace {
+                    let sz = entry.metadata().map(|m| m.len()).unwrap_or(0);
+                    to_delete_pub.push((name, path, sz));
+                } else {
+                    waiting += 1;
+                }
+            } else {
+                state.first_unreferenced_at.insert(name, now.to_rfc3339());
+                newly_marked += 1;
+            }
         }
     }
+    state
+        .first_unreferenced_at
+        .retain(|k, _| present_blobs.contains(k));
 
-    state.first_unreferenced_at.retain(|k, _| present_blobs.contains(k));
-    let freed_bytes: u64 = to_delete.iter().map(|(_, _, sz)| *sz).sum();
-    let deleted_blobs: Vec<String> = to_delete.iter().map(|(s, _, _)| s.clone()).collect();
+    // Also GC unreferenced private draft/staged blobs after the grace period
+    let mut present_drafts: HashSet<String> = HashSet::new();
+    let mut to_delete_draft: Vec<(String, PathBuf, u64)> = Vec::new();
+    if draft_blobs_dir.is_dir() {
+        for entry in fs::read_dir(&draft_blobs_dir)
+            .map_err(|e| format!("read {}: {e}", draft_blobs_dir.display()))?
+        {
+            let entry = entry.map_err(|e| format!("read draft blob entry: {e}"))?;
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let path = entry.path();
+            if !path.is_file() || !SHA256_RE.is_match(&name) {
+                continue;
+            }
+            present_drafts.insert(name.clone());
+            // If already duplicated in public blobs/, it's redundant and safe to collect after grace (or immediately if unused)
+            if draft_refs.contains(&name) && !present_blobs.contains(&name) {
+                state.first_unreferenced_draft_blobs.remove(&name);
+                continue;
+            }
+            if let Some(ts_str) = state.first_unreferenced_draft_blobs.get(&name)
+                && let Ok(first_seen) = DateTime::parse_from_rfc3339(ts_str)
+            {
+                if now.signed_duration_since(first_seen.with_timezone(&Utc)) >= grace {
+                    let sz = entry.metadata().map(|m| m.len()).unwrap_or(0);
+                    to_delete_draft.push((name, path, sz));
+                } else {
+                    waiting += 1;
+                }
+            } else {
+                state
+                    .first_unreferenced_draft_blobs
+                    .insert(name, now.to_rfc3339());
+                newly_marked += 1;
+            }
+        }
+    }
+    state
+        .first_unreferenced_draft_blobs
+        .retain(|k, _| present_drafts.contains(k));
+
+    let freed_bytes: u64 = to_delete_pub
+        .iter()
+        .chain(to_delete_draft.iter())
+        .map(|(_, _, sz)| *sz)
+        .sum();
+    let mut deleted_blobs: Vec<String> = to_delete_pub.iter().map(|(s, _, _)| s.clone()).collect();
+    deleted_blobs.extend(to_delete_draft.iter().map(|(s, _, _)| format!("{DRAFT_BLOBS_DIR}/{s}")));
 
     if !dry_run {
-        for (sha, path, _) in &to_delete {
+        for (sha, path, _) in &to_delete_pub {
             fs::remove_file(path).map_err(|e| format!("delete blob {}: {e}", path.display()))?;
             state.first_unreferenced_at.remove(sha);
         }
-        if !to_delete.is_empty() {
+        if !to_delete_pub.is_empty() && blobs_dir.is_dir() {
             fsync_dir(&blobs_dir)?;
+        }
+        for (sha, path, _) in &to_delete_draft {
+            fs::remove_file(path).map_err(|e| format!("delete draft blob {}: {e}", path.display()))?;
+            state.first_unreferenced_draft_blobs.remove(sha);
+        }
+        if !to_delete_draft.is_empty() && draft_blobs_dir.is_dir() {
+            fsync_dir(&draft_blobs_dir)?;
         }
         atomic_write_json(&state_path, &state)?;
         let _ = cleanup_stale_tmp(data_dir, MIN_GC_GRACE_SECS);

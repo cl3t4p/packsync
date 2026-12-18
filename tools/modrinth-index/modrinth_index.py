@@ -36,7 +36,7 @@ def hashes(path):
 
 
 def q(s):
-    return '"' + str(s).replace("\\", "\\\\").replace('"', '\\"') + '"'
+    return '"' + str(s).replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n").replace("\r", "\\r").replace("\t", "\\t") + '"'
 
 
 def side(project):
@@ -92,7 +92,7 @@ def main():
             continue
         p = projects[v["project_id"]]
         f = next((f for f in v["files"] if f["hashes"].get("sha1") == s1), v["files"][0])
-        slug = p["slug"]
+        slug = "".join(c if (c.isalnum() or c in "-_.") else "_" for c in str(p["slug"])).strip(".") or "mod"
         name, n = slug, 2
         while name in used:
             name, n = f"{slug}-{n}", n + 1

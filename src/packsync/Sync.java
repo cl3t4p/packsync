@@ -100,14 +100,28 @@ public final class Sync {
     private static final Set<String> MANIFEST_KEYS = Set.of(
             "schema", "pack", "variant", "revision", "generated", "expires", "files", "clean");
     private static final Set<String> FILE_KEYS = Set.of("path", "sha256", "size", "url");
-    private static final Pattern PACK_NAME_RE = Pattern.compile("^[a-z0-9][a-z0-9._-]*$");
-    private static final Pattern VARIANT_NAME_RE = Pattern.compile("^[a-z0-9][a-z0-9_-]*$");
+    private static final Pattern PACK_NAME_RE = Pattern.compile("^[a-z0-9]([a-z0-9._-]{0,62}[a-z0-9_-])?$");
+    private static final Pattern VARIANT_NAME_RE = Pattern.compile("^[a-z0-9][a-z0-9_-]{0,63}$");
     private static final Pattern MANIFEST_URL_SCOPE_RE =
             Pattern.compile(".*/packs/([^/]+)/([^/]+)/manifest\\.json$");
-    private static final Set<String> WIN_RESERVED = Set.of(
+    static final Set<String> WIN_RESERVED = Set.of(
             "con", "prn", "aux", "nul",
             "com1", "com2", "com3", "com4", "com5", "com6", "com7", "com8", "com9",
             "lpt1", "lpt2", "lpt3", "lpt4", "lpt5", "lpt6", "lpt7", "lpt8", "lpt9");
+
+    static boolean isWindowsReservedName(String name) {
+        if (name == null || name.isEmpty()) return false;
+        String stem = name.split("\\.", 2)[0].toLowerCase(Locale.ROOT);
+        return WIN_RESERVED.contains(stem);
+    }
+
+    static boolean isValidPackName(String name) {
+        return name != null && PACK_NAME_RE.matcher(name).matches() && !isWindowsReservedName(name);
+    }
+
+    static boolean isValidVariantName(String name) {
+        return name != null && VARIANT_NAME_RE.matcher(name).matches() && !isWindowsReservedName(name);
+    }
 
     private final URI manifestUri;
     private final Path root;
@@ -151,7 +165,7 @@ public final class Sync {
         Map<String, Object> manifest = verified.object;
         String pack = requireString(manifest, "pack", "manifest");
         String variant = requireString(manifest, "variant", "manifest");
-        if (!PACK_NAME_RE.matcher(pack).matches() || !VARIANT_NAME_RE.matcher(variant).matches()) {
+        if (!isValidPackName(pack) || !isValidVariantName(variant)) {
             throw new SecurityViolationException("Invalid pack/variant scope in manifest: " + pack + "/" + variant);
         }
         verifyUrlScope(manifestUri, pack, variant);
@@ -238,7 +252,11 @@ public final class Sync {
                     String prevExact = oldByLower.get(e.path.toLowerCase(Locale.ROOT));
                     if (prevExact != null && !prevExact.equals(e.path)) {
                         try {
-                            Files.deleteIfExists(resolveSafe(prevExact));
+                            Path prevPath = resolveSafe(prevExact);
+                            assertNoSymlinkUnderRoot(root, prevPath);
+                            Files.deleteIfExists(prevPath);
+                        } catch (SecurityViolationException ex) {
+                            throw ex;
                         } catch (IOException | IllegalArgumentException ignored) { }
                     }
                     install(e, newState);
@@ -375,9 +393,9 @@ public final class Sync {
             if (!e.sha256.matches("[0-9a-f]{64}"))
                 throw new IOException("Invalid manifest: bad sha256 for " + e.path);
             Object szObj = m.get("size");
-            if (!(szObj instanceof Number sn) || sn.longValue() < 0L)
+            if (!(szObj instanceof Long sn) || sn < 0L)
                 throw new IOException("Invalid manifest: missing or invalid \"size\" for " + e.path);
-            e.size = sn.longValue();
+            e.size = sn;
             try {
                 e.target = resolveSafe(e.path);
             } catch (IllegalArgumentException ex) {

@@ -28,8 +28,8 @@
    OIDC_REQUIRED_GROUP=packsync-maintainers
    OIDC_GROUPS_CLAIM=groups
    SESSION_SECRET=<openssl rand -hex 32>
-   # Optional: bind Authentik usernames to specific signing key IDs:
-   # PACKSYNC_KEY_BINDINGS=nocturn9x=<your_key_id>,friend1=<friend1_key_id>
+   # Optional: bind maintainers to specific signing key IDs (prefer immutable Authentik `sub` over username):
+   # PACKSYNC_KEY_BINDINGS=<your_authentik_sub>=<your_key_id>,<friend1_sub>=<friend1_key_id>
    ```
 
 5. **Multi-maintainer workflow (zero private keys on the server):**
@@ -41,3 +41,7 @@
    - Maintainers can then either:
      - Build a `.psbundle` locally (`packsync-srv bundle ...`) and drag-and-drop it in `https://packs.nocturn9x.space/admin`, **or**
      - Mint a 15-minute CLI push token in `/admin` and run `packsync-srv push ...` directly from their workstation.
+
+6. **Production security notes:**
+   - **Never expose `data/` via a generic static web server.** `data/` contains internal state (`.packsync.db`, `draft-blobs/`, `publish.log`, `.gc-state.json`, `tmp/`). Always serve through `packsync-srv serve` (behind `nginx.conf` or `Caddyfile`), or if syncing to a static host, only copy `blobs/`, `packs/`, `index.html`, and `packsync-installer.jar`.
+   - **Offboarding a maintainer:** Remove them from the Authentik group, revoke their active sessions and CLI tokens in one command (`packsync-srv sessions revoke --user <username> --with-tokens --data ./data`), remove their key from `packsync-keys.json`, and rebuild `packsync.jar`.

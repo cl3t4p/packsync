@@ -12,12 +12,12 @@ use crate::publish::{
     iso_now_plus_days, read_existing_index, read_existing_manifest,
 };
 use crate::storage::{
-    AuditLogEntry, PublishLock, append_audit_log, atomic_write_json, fsync_dir,
-    sha256_file,
+    AuditLogEntry, DRAFT_BLOBS_DIR, PublishLock, append_audit_log, atomic_write_json, fsync_dir,
+    promote_draft_blob, sha256_file,
 };
 use crate::validate::{
-    PACK_RE, PackConfig, SHA256_RE, VARIANT_RE, build_variant, check_path, resolve_variants,
-    validate_public_base_url,
+    PackConfig, SHA256_RE, build_variant, check_path, is_valid_pack_name, is_valid_variant_name,
+    resolve_variants, validate_public_base_url,
 };
 use chrono::{DateTime, SecondsFormat, Utc};
 use rayon::prelude::*;
@@ -111,6 +111,8 @@ struct VerifiedBundle {
     manifests: Vec<(String, String, SignedEnvelope, ManifestPayload, String)>,
     /// Verified blob zip entry names & sizes: (sha256, zip_entry_name)
     blob_entries: Vec<(String, String)>,
+    /// Private staged draft blobs on disk (`data/draft-blobs/<sha>`) to promote to public `data/blobs/` on commit
+    draft_blobs_to_promote: BTreeSet<String>,
     /// Verified auxiliary files (mrpack, prism.zip, packsync-installer.jar): (rel_dest_path, zip_entry_name, expected_sha256)
     aux_entries: Vec<(PathBuf, String, String)>,
     preview: ReleasePreview,
@@ -171,14 +173,14 @@ fn validate_index_payload(idx: &IndexPayload) -> Result<(), String> {
     }
     let mut seen_packs = HashSet::new();
     for p in &idx.packs {
-        if !PACK_RE.is_match(&p.name) {
+        if !is_valid_pack_name(&p.name) {
             return Err(format!("packs/index.json: invalid pack name '{}'", p.name));
         }
         if !seen_packs.insert(p.name.clone()) {
             return Err(format!("packs/index.json: duplicate pack '{}'", p.name));
         }
         for (vn, vi) in &p.variants {
-            if !VARIANT_RE.is_match(vn) {
+            if !is_valid_variant_name(vn) {
                 return Err(format!(
                     "packs/index.json: invalid variant name '{}/{}'",
                     p.name, vn
@@ -417,8 +419,8 @@ fn verify_bundle_reader<R: Read + Seek>(
             blob_entries.push((sha.to_string(), name));
         } else if parts.len() == 4
             && parts[0] == "packs"
-            && PACK_RE.is_match(parts[1])
-            && VARIANT_RE.is_match(parts[2])
+            && is_valid_pack_name(parts[1])
+            && is_valid_variant_name(parts[2])
         {
             match parts[3] {
                 "manifest.json" => {
@@ -471,10 +473,13 @@ fn verify_bundle_reader<R: Read + Seek>(
     // 3. Verify every manifest signature, scope, revision, and referenced local blobs
     manifest_entries.sort_by(|a, b| (&a.0, &a.1).cmp(&(&b.0, &b.1)));
     let blobs_dir = data_dir.join("blobs");
+    let draft_blobs_dir = data_dir.join(DRAFT_BLOBS_DIR);
     let mut manifests = Vec::with_capacity(manifest_entries.len());
     let mut variant_previews = Vec::with_capacity(manifest_entries.len());
     let mut signed_variants: HashSet<(String, String)> = HashSet::new();
     let mut reused_set = HashSet::new();
+    let mut draft_blobs_to_promote: BTreeSet<String> = BTreeSet::new();
+    let mut promoted_sizes: HashMap<String, u64> = HashMap::new();
 
     for (pack, variant, raw) in manifest_entries {
         let env: SignedEnvelope = serde_json::from_slice(&raw)
@@ -534,6 +539,19 @@ fn verify_bundle_reader<R: Read + Seek>(
                             f.sha256, f.size
                         ));
                     }
+                } else if let Ok(dmeta) = fs::metadata(draft_blobs_dir.join(&f.sha256))
+                    && dmeta.is_file()
+                {
+                    if dmeta.len() != f.size {
+                        return Err(format!(
+                            "{pack}/{variant}: staged draft blob {} size mismatch on disk ({} != manifest {})",
+                            f.sha256,
+                            dmeta.len(),
+                            f.size
+                        ));
+                    }
+                    draft_blobs_to_promote.insert(f.sha256.clone());
+                    promoted_sizes.insert(f.sha256.clone(), dmeta.len());
                 } else {
                     return Err(format!(
                         "{pack}/{variant}: missing blob {} for '{}' (neither on server nor in bundle)",
@@ -624,7 +642,7 @@ fn verify_bundle_reader<R: Read + Seek>(
 
     // 5. Verify removed_variants / removed_packs are NOT still listed in the signed index.json
     for (p, v) in &meta.removed_variants {
-        if !PACK_RE.is_match(p) || !VARIANT_RE.is_match(v) {
+        if !is_valid_pack_name(p) || !is_valid_variant_name(v) {
             return Err(format!("invalid removed_variant '{p}/{v}'"));
         }
         if let Some(ip) = index_payload.packs.iter().find(|ip| &ip.name == p)
@@ -636,7 +654,7 @@ fn verify_bundle_reader<R: Read + Seek>(
         }
     }
     for p in &meta.removed_packs {
-        if !PACK_RE.is_match(p) {
+        if !is_valid_pack_name(p) {
             return Err(format!("invalid removed_pack '{p}'"));
         }
         if index_payload.packs.iter().any(|ip| &ip.name == p) {
@@ -651,6 +669,12 @@ fn verify_bundle_reader<R: Read + Seek>(
     let mut new_blobs_count = 0usize;
     for (sha, sz) in &blob_sizes {
         if !blobs_dir.join(sha).is_file() {
+            new_blobs_count += 1;
+            new_blobs_bytes += *sz;
+        }
+    }
+    for (sha, sz) in &promoted_sizes {
+        if !blob_sizes.contains_key(sha) && !blobs_dir.join(sha).is_file() {
             new_blobs_count += 1;
             new_blobs_bytes += *sz;
         }
@@ -679,6 +703,7 @@ fn verify_bundle_reader<R: Read + Seek>(
         index_key_id,
         manifests,
         blob_entries,
+        draft_blobs_to_promote,
         aux_entries,
         preview,
     })
@@ -749,6 +774,11 @@ fn apply_bundle_reader<R: Read + Seek>(
     }
     if wrote_any_blob {
         fsync_dir(&blobs_dir)?;
+    }
+
+    // 1b. Promote any referenced private draft blobs into public data/blobs/ (with SHA-256 re-verification)
+    for sha in &verified.draft_blobs_to_promote {
+        promote_draft_blob(data_dir, sha)?;
     }
 
     // 2. Stream cryptographically verified auxiliary files (launcher bundles & installer jar) without buffering in RAM
@@ -917,6 +947,7 @@ pub fn apply_commit_request(
 
     let _lock = PublishLock::acquire(data_dir)?;
     let blobs_dir = data_dir.join("blobs");
+    let draft_blobs_dir = data_dir.join(DRAFT_BLOBS_DIR);
     let packs_dir = data_dir.join("packs");
 
     // 1. Verify signed index.json
@@ -943,10 +974,12 @@ pub fn apply_commit_request(
     let mut key_ids = BTreeSet::new();
     key_ids.insert(index_key_id.clone());
     let mut reused_blobs = HashSet::new();
+    let mut draft_blobs_to_promote: BTreeSet<String> = BTreeSet::new();
+    let mut promoted_bytes: u64 = 0;
     let mut seen_variants: HashSet<(String, String)> = HashSet::new();
 
     for m in req.manifests {
-        if !PACK_RE.is_match(&m.pack) || !VARIANT_RE.is_match(&m.variant) {
+        if !is_valid_pack_name(&m.pack) || !is_valid_variant_name(&m.variant) {
             return Err(format!("invalid pack/variant '{}/{}'", m.pack, m.variant));
         }
         if !seen_variants.insert((m.pack.clone(), m.variant.clone())) {
@@ -980,23 +1013,43 @@ pub fn apply_commit_request(
         for f in &payload.files {
             if f.url.ends_with(&format!("/files/{}", f.sha256)) {
                 let bpath = blobs_dir.join(&f.sha256);
-                let meta = fs::metadata(&bpath).map_err(|_| {
-                    format!(
+                let dpath = draft_blobs_dir.join(&f.sha256);
+                if let Ok(meta) = fs::metadata(&bpath)
+                    && meta.is_file()
+                {
+                    if meta.len() != f.size {
+                        return Err(format!(
+                            "{}/{}: blob {} size mismatch on disk ({} != {})",
+                            m.pack,
+                            m.variant,
+                            f.sha256,
+                            meta.len(),
+                            f.size
+                        ));
+                    }
+                    reused_blobs.insert(f.sha256.clone());
+                } else if let Ok(meta) = fs::metadata(&dpath)
+                    && meta.is_file()
+                {
+                    if meta.len() != f.size {
+                        return Err(format!(
+                            "{}/{}: staged blob {} size mismatch on disk ({} != {})",
+                            m.pack,
+                            m.variant,
+                            f.sha256,
+                            meta.len(),
+                            f.size
+                        ));
+                    }
+                    if draft_blobs_to_promote.insert(f.sha256.clone()) {
+                        promoted_bytes = promoted_bytes.saturating_add(meta.len());
+                    }
+                } else {
+                    return Err(format!(
                         "{}/{}: missing blob {} for '{}' — upload blobs before committing",
                         m.pack, m.variant, f.sha256, f.path
-                    )
-                })?;
-                if meta.len() != f.size {
-                    return Err(format!(
-                        "{}/{}: blob {} size mismatch on disk ({} != {})",
-                        m.pack,
-                        m.variant,
-                        f.sha256,
-                        meta.len(),
-                        f.size
                     ));
                 }
-                reused_blobs.insert(f.sha256.clone());
             }
         }
 
@@ -1022,7 +1075,7 @@ pub fn apply_commit_request(
 
     // 3. Validate removals against signed index.json
     for (p, v) in &req.removed_variants {
-        if !PACK_RE.is_match(p) || !VARIANT_RE.is_match(v) {
+        if !is_valid_pack_name(p) || !is_valid_variant_name(v) {
             return Err(format!("invalid removed_variant '{p}/{v}'"));
         }
         if let Some(ip) = index_payload.packs.iter().find(|ip| &ip.name == p)
@@ -1032,7 +1085,7 @@ pub fn apply_commit_request(
         }
     }
     for p in &req.removed_packs {
-        if !PACK_RE.is_match(p) {
+        if !is_valid_pack_name(p) {
             return Err(format!("invalid removed_pack '{p}'"));
         }
         if index_payload.packs.iter().any(|ip| &ip.name == p) {
@@ -1040,7 +1093,10 @@ pub fn apply_commit_request(
         }
     }
 
-    // 4. Commit manifests, removals, index.json, index.html
+    // 4. Promote staged/draft blobs into public data/blobs/, then commit manifests, removals, index.json, index.html
+    for sha in &draft_blobs_to_promote {
+        promote_draft_blob(data_dir, sha)?;
+    }
     for (pack, variant, env) in &verified_manifests {
         atomic_write_json(&packs_dir.join(pack).join(variant).join("manifest.json"), env)?;
     }
@@ -1072,8 +1128,8 @@ pub fn apply_commit_request(
         variants: variant_previews,
         removed_variants: req.removed_variants.clone(),
         removed_packs: req.removed_packs.clone(),
-        new_blobs: 0,
-        new_blobs_bytes: 0,
+        new_blobs: draft_blobs_to_promote.len(),
+        new_blobs_bytes: promoted_bytes,
         reused_blobs: reused_blobs.len(),
         has_installer_jar: false,
         launcher_bundles: 0,
@@ -1304,7 +1360,7 @@ fn prepare_offline_release(
             &fs::read_to_string(&pj).map_err(|e| format!("read {}: {e}", pj.display()))?,
         )
         .map_err(|e| format!("parse {}: {e}", pj.display()))?;
-        if !PACK_RE.is_match(&pack.name) {
+        if !is_valid_pack_name(&pack.name) {
             return Err(format!("{}: bad pack name '{}'", pj.display(), pack.name));
         }
         if !seen_names.insert(pack.name.clone()) {
@@ -1652,7 +1708,7 @@ pub fn run_bundle_unpublish(
     trusted_keys: Option<&[HybridPublicKey]>,
     insecure_dev: bool,
 ) -> Result<(), String> {
-    if !PACK_RE.is_match(pack_name) {
+    if !is_valid_pack_name(pack_name) {
         return Err(format!("invalid pack name '{pack_name}'"));
     }
     let public_url = validate_public_base_url(server_url, insecure_dev)?;
@@ -1800,7 +1856,7 @@ pub fn run_push_unpublish(
     trusted_keys: Option<&[HybridPublicKey]>,
     insecure_dev: bool,
 ) -> Result<(), String> {
-    if !PACK_RE.is_match(pack_name) {
+    if !is_valid_pack_name(pack_name) {
         return Err(format!("invalid pack name '{pack_name}'"));
     }
     let srv = validate_public_base_url(server_url, insecure_dev)?;

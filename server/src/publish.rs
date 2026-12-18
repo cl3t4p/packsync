@@ -7,7 +7,7 @@ use crate::storage::{
     decode_envelope_payload, fsync_dir, ingest_blob, list_manifests, sha256_file,
 };
 use crate::validate::{
-    PACK_RE, PackConfig, ResolvedVariant, build_variant, resolve_variants, validate_public_base_url,
+    PackConfig, ResolvedVariant, build_variant, is_valid_pack_name, resolve_variants, validate_public_base_url,
 };
 use chrono::{Duration, SecondsFormat, Utc};
 use rayon::prelude::*;
@@ -88,6 +88,7 @@ pub struct PublishOptions<'a> {
     pub data_dir: PathBuf,
     pub public_base_url: String,
     pub signers: Vec<&'a HybridKeyPair>,
+    pub trusted_keys: Option<&'a [HybridPublicKey]>,
     pub client_jar: Option<PathBuf>,
     pub insecure_dev: bool,
     pub dry_run: bool,
@@ -108,6 +109,68 @@ pub(crate) fn read_existing_index(path: &Path) -> Option<IndexPayload> {
     }
     let (_, val) = decode_envelope_payload(path).ok()?;
     serde_json::from_value(val).ok()
+}
+
+fn build_verify_keys(
+    signers: &[&HybridKeyPair],
+    trusted_keys: Option<&[HybridPublicKey]>,
+) -> Vec<HybridPublicKey> {
+    let mut keys: Vec<HybridPublicKey> = match trusted_keys {
+        Some(k) if !k.is_empty() => k.to_vec(),
+        _ => Vec::new(),
+    };
+    for s in signers {
+        if let Ok(pk) = s.to_public()
+            && !keys.iter().any(|k| k.key_id == pk.key_id)
+        {
+            keys.push(pk);
+        }
+    }
+    keys
+}
+
+fn read_verified_existing_manifest(
+    path: &Path,
+    pack: &str,
+    variant: &str,
+    verify_keys: &[HybridPublicKey],
+) -> Result<Option<ManifestPayload>, String> {
+    if !path.is_file() {
+        return Ok(None);
+    }
+    let (env, _) = decode_envelope_payload(path)?;
+    let (verified_bytes, _) = verify_envelope(&env, CTX_MANIFEST, verify_keys).map_err(|e| {
+        format!(
+            "refusing to trust unverified existing manifest {pack}/{variant} ({e}); pass --pub packsync-keys.json if signed by another trusted key"
+        )
+    })?;
+    let mf: ManifestPayload = serde_json::from_slice(&verified_bytes)
+        .map_err(|e| format!("parse verified manifest {pack}/{variant}: {e}"))?;
+    if mf.pack != pack || mf.variant != variant {
+        return Err(format!(
+            "existing manifest {pack}/{variant} has scope mismatch ({}/{})",
+            mf.pack, mf.variant
+        ));
+    }
+    Ok(Some(mf))
+}
+
+fn read_verified_existing_index(
+    path: &Path,
+    verify_keys: &[HybridPublicKey],
+) -> Result<Option<IndexPayload>, String> {
+    if !path.is_file() {
+        return Ok(None);
+    }
+    let (env, _) = decode_envelope_payload(path)?;
+    let (verified_bytes, _) = verify_envelope(&env, CTX_INDEX, verify_keys).map_err(|e| {
+        format!(
+            "refusing to merge/re-sign unverified existing packs/index.json ({e}); pass --pub packsync-keys.json if signed by another trusted key"
+        )
+    })?;
+    let idx: IndexPayload = serde_json::from_slice(&verified_bytes)
+        .map_err(|e| format!("parse verified packs/index.json: {e}"))?;
+    Ok(Some(idx))
 }
 
 pub(crate) fn diff_files(
@@ -181,6 +244,8 @@ pub fn run_publish(opts: PublishOptions<'_>) -> Result<(), String> {
     let blobs_dir = opts.data_dir.join("blobs");
     let tmp_dir = opts.data_dir.join("tmp");
     let packs_dir = opts.data_dir.join("packs");
+    let verify_keys = build_verify_keys(&opts.signers, opts.trusted_keys);
+    let old_index = read_verified_existing_index(&packs_dir.join("index.json"), &verify_keys)?;
 
     // 1. Parse, validate, and build file lists for ALL packs BEFORE writing anything
     let mut plans = Vec::new();
@@ -195,7 +260,7 @@ pub fn run_publish(opts: PublishOptions<'_>) -> Result<(), String> {
             .map_err(|e| format!("read {}: {e}", pj.display()))?;
         let pack: PackConfig = serde_json::from_str(&raw)
             .map_err(|e| format!("parse {}: {e}", pj.display()))?;
-        if !PACK_RE.is_match(&pack.name) {
+        if !is_valid_pack_name(&pack.name) {
             return Err(format!("{}: bad pack name '{}'", pj.display(), pack.name));
         }
         if !seen_names.insert(pack.name.clone()) {
@@ -313,7 +378,7 @@ pub fn run_publish(opts: PublishOptions<'_>) -> Result<(), String> {
             entries.sort_by(|a, b| a.path.cmp(&b.path));
 
             let mf_path = pdir.join(vn).join("manifest.json");
-            let old = read_existing_manifest(&mf_path);
+            let old = read_verified_existing_manifest(&mf_path, name, vn, &verify_keys)?;
             let next_rev = old.as_ref().map(|m| m.revision + 1).unwrap_or(1);
             let (added, updated, removed) = diff_files(old.as_ref(), &entries);
 
@@ -456,7 +521,6 @@ pub fn run_publish(opts: PublishOptions<'_>) -> Result<(), String> {
 
     // 4. Rebuild signed packs/index.json (preserving other already-published packs) + static index.html
     let index_path = packs_dir.join("index.json");
-    let old_index = read_existing_index(&index_path);
     let mut merged_packs = updated_packs;
     if let Some(ref old_idx) = old_index {
         for p in &old_idx.packs {
@@ -612,8 +676,9 @@ pub fn run_unpublish(
     data_dir: &Path,
     pack_name: &str,
     signers: &[&HybridKeyPair],
+    trusted_keys: Option<&[HybridPublicKey]>,
 ) -> Result<(), String> {
-    if !PACK_RE.is_match(pack_name) {
+    if !is_valid_pack_name(pack_name) {
         return Err(format!("invalid pack name '{pack_name}'"));
     }
     let _lock = PublishLock::acquire(data_dir)?;
@@ -622,13 +687,16 @@ pub fn run_unpublish(
     if !target.is_dir() {
         return Err(format!("pack '{pack_name}' is not published"));
     }
+    let index_path = packs_dir.join("index.json");
+    let verify_keys = build_verify_keys(signers, trusted_keys);
+    let existing_idx = read_verified_existing_index(&index_path, &verify_keys)?;
+
     fs::remove_dir_all(&target)
         .map_err(|e| format!("remove {}: {e}", target.display()))?;
     fsync_dir(&packs_dir)?;
 
-    let index_path = packs_dir.join("index.json");
     let key_ids: Vec<String> = signers.iter().map(|s| s.key_id.clone()).collect();
-    if let Some(mut idx) = read_existing_index(&index_path) {
+    if let Some(mut idx) = existing_idx {
         idx.packs.retain(|p| p.name != pack_name);
         idx.revision += 1;
         idx.generated = Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true);

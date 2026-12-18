@@ -148,7 +148,13 @@ public final class Json {
                 case 't': b.append('\t'); break;
                 case 'u':
                     if (i + 4 > s.length()) throw err("bad unicode escape");
-                    b.append((char) Integer.parseInt(s.substring(i, i + 4), 16));
+                    String hex4 = s.substring(i, i + 4);
+                    for (int h = 0; h < 4; h++) {
+                        char hc = hex4.charAt(h);
+                        if (!((hc >= '0' && hc <= '9') || (hc >= 'a' && hc <= 'f') || (hc >= 'A' && hc <= 'F')))
+                            throw err("bad unicode escape");
+                    }
+                    b.append((char) Integer.parseInt(hex4, 16));
                     i += 4;
                     break;
                 default: throw err("bad escape");

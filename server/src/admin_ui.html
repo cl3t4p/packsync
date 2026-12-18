@@ -217,7 +217,7 @@
       <span>packsync</span>
     </div>
     <div class="user-box">
-      <a href="/" target="_blank" class="muted">Public catalog &#8599;</a>
+      <a href="/" target="_blank" rel="noopener noreferrer" class="muted">Public catalog &#8599;</a>
       <span id="userPill" class="pill accent">Loading...</span>
       <span id="keyBindPill" class="pill" style="display:none"></span>
       <button class="btn sm" data-action="logout">Sign out</button>
@@ -316,7 +316,7 @@
 
       <div class="card">
         <h3>Upload Custom Files (Mods / Configs / Packs)</h3>
-        <p class="muted" style="margin-top:-0.3rem">Stored content-addressed in <code>data/blobs/&lt;sha256&gt;</code>; inspected for <code>fabric.mod.json</code>.</p>
+        <p class="muted" style="margin-top:-0.3rem">Staged privately in <code>data/draft-blobs/</code> (not public until signed &amp; published); inspected for <code>fabric.mod.json</code>.</p>
         <div class="row-inline" style="margin-bottom:0.65rem">
           <label class="muted">Target folder:</label>
           <input id="uploadPrefix" type="text" placeholder="auto (mods/ for .jar, config/ else)" style="flex:1">

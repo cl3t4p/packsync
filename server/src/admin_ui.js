@@ -132,8 +132,12 @@ function initialTab() {
 }
 
 async function logout() {
-  try { await api('/auth/logout', { method: 'POST' }); } catch {}
-  location.href = '/';
+  let endUrl = null;
+  try {
+    const res = await api('/auth/logout', { method: 'POST' });
+    if (res && res.end_session_url) endUrl = safeUrl(res.end_session_url);
+  } catch {}
+  location.href = endUrl || '/';
 }
 
 async function loadAll() {
@@ -380,6 +384,8 @@ async function handleBundleFile(file) {
         Signed by <b>${esc(p.index_signer_label || p.index_signer_key_id)}</b> (<code>${esc(p.index_signer_key_id.slice(0,12))}…</code>) ·
         <b>${p.new_blobs}</b> new blob(s) (${fmtBytes(p.new_blobs_bytes)}), ${p.reused_blobs} deduplicated.
       </div>
+      ${p.has_installer_jar ? '<div class="alert info"><b>Installer update:</b> This bundle replaces <code>packsync-installer.jar</code> (SHA-256 verified against signed <code>index.json</code>).</div>' : ''}
+      ${p.launcher_bundles ? `<div class="alert info"><b>Launcher bundles:</b> Includes <b>${p.launcher_bundles}</b> verified <code>.mrpack</code> / Prism <code>.zip</code> archive(s).</div>` : ''}
       ${p.variants.map(v => `
         <div class="card" style="background:var(--surface-2);margin:0.65rem 0">
           <div class="card-head" style="margin-bottom:0.4rem">

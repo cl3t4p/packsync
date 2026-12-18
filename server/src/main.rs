@@ -193,9 +193,13 @@ enum TokensCmd {
         #[arg(long)]
         user: Option<String>,
     },
-    /// Revoke a CLI push token by its ID
+    /// Revoke CLI push token(s) by token ID or --user
     Revoke {
-        id: String,
+        /// Token ID to revoke (omit if using --user)
+        id: Option<String>,
+        /// Revoke all active CLI tokens for this user
+        #[arg(long)]
+        user: Option<String>,
         #[arg(long, env = "PACKSYNC_DATA_DIR", default_value = "data")]
         data: PathBuf,
     },
@@ -217,6 +221,9 @@ enum SessionsCmd {
         /// Revoke all active web sessions for this user
         #[arg(long)]
         user: Option<String>,
+        /// Also revoke all active CLI push tokens for --user
+        #[arg(long)]
+        with_tokens: bool,
         #[arg(long, env = "PACKSYNC_DATA_DIR", default_value = "data")]
         data: PathBuf,
     },
@@ -252,6 +259,8 @@ enum Commands {
         key: PathBuf,
         #[arg(long = "extra-key")]
         extra_keys: Vec<PathBuf>,
+        #[arg(long = "pub", env = "PACKSYNC_PUB_KEYS")]
+        pub_keys: Option<PathBuf>,
         #[arg(long)]
         client_jar: Option<PathBuf>,
         #[arg(long)]
@@ -398,6 +407,9 @@ enum Commands {
         pub_keys: Option<PathBuf>,
         #[arg(short = 'y', long)]
         yes: bool,
+        /// Permit --yes auto-signing when sensitive/unlisted packs/index.json changes are detected
+        #[arg(long)]
+        allow_index_changes: bool,
         #[arg(long)]
         insecure_dev: bool,
         #[arg(long)]
@@ -495,6 +507,8 @@ enum Commands {
         data: PathBuf,
         #[arg(long, env = "PACKSYNC_SIGNING_KEY")]
         key: PathBuf,
+        #[arg(long = "pub", env = "PACKSYNC_PUB_KEYS")]
+        pub_keys: Option<PathBuf>,
         #[arg(long)]
         passphrase_env: Option<String>,
         #[arg(long)]
@@ -558,12 +572,29 @@ enum Commands {
 }
 
 fn open_local_db(data_dir: &Path) -> Result<Connection, String> {
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
     fs::create_dir_all(data_dir).map_err(|e| format!("create {}: {e}", data_dir.display()))?;
     let db_path = data_dir.join(".packsync.db");
+    if !db_path.exists() {
+        let _ = fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .mode(0o600)
+            .open(&db_path);
+    }
+    let _ = fs::set_permissions(&db_path, fs::Permissions::from_mode(0o600));
     let conn = Connection::open(&db_path)
         .map_err(|e| format!("open {}: {e}", db_path.display()))?;
     conn.execute_batch("PRAGMA busy_timeout = 5000;")
         .map_err(|e| format!("sqlite pragma: {e}"))?;
+    for suffix in ["-wal", "-shm"] {
+        let mut side = db_path.as_os_str().to_os_string();
+        side.push(suffix);
+        let sp = Path::new(&side);
+        if sp.exists() {
+            let _ = fs::set_permissions(sp, fs::Permissions::from_mode(0o600));
+        }
+    }
     init_drafts_table(&conn)?;
     search::init_fts_tables(&conn)?;
     Ok(conn)
@@ -689,6 +720,7 @@ fn run() -> Result<(), String> {
             base_url,
             key,
             extra_keys,
+            pub_keys,
             client_jar,
             insecure_dev,
             dry_run,
@@ -698,11 +730,16 @@ fn run() -> Result<(), String> {
         } => {
             let loaded = load_keys(&key, &extra_keys, passphrase_env.as_deref(), passphrase_file.as_deref())?;
             let refs: Vec<&HybridKeyPair> = loaded.iter().collect();
+            let trusted = match pub_keys {
+                Some(ref p) => Some(load_public_keys(p)?),
+                None => None,
+            };
             run_publish(PublishOptions {
                 sources,
                 data_dir: data,
                 public_base_url: base_url,
                 signers: refs,
+                trusted_keys: trusted.as_deref(),
                 client_jar,
                 insecure_dev,
                 dry_run,
@@ -854,6 +891,7 @@ fn run() -> Result<(), String> {
             extra_keys,
             pub_keys,
             yes,
+            allow_index_changes,
             insecure_dev,
             passphrase_env,
             passphrase_file,
@@ -874,6 +912,7 @@ fn run() -> Result<(), String> {
                 signers: refs,
                 trusted_keys: trusted,
                 yes,
+                allow_index_changes,
                 insecure_dev,
             })
         }
@@ -1160,16 +1199,26 @@ fn run() -> Result<(), String> {
                 }
                 Ok(())
             }
-            TokensCmd::Revoke { id, data } => {
+            TokensCmd::Revoke { id, user, data } => {
                 let conn = open_local_db(&data)?;
-                let n = conn
-                    .execute("DELETE FROM cli_tokens WHERE id = ?1", params![id])
-                    .map_err(|e| format!("revoke token: {e}"))?;
-                if n > 0 {
-                    println!("Revoked CLI token {id}");
+                if let Some(u) = user {
+                    let n = conn
+                        .execute("DELETE FROM cli_tokens WHERE user = ?1", params![u])
+                        .map_err(|e| format!("revoke tokens for user '{u}': {e}"))?;
+                    println!("Revoked {n} active CLI token(s) for user '{u}'");
                     Ok(())
+                } else if let Some(tid) = id {
+                    let n = conn
+                        .execute("DELETE FROM cli_tokens WHERE id = ?1", params![tid])
+                        .map_err(|e| format!("revoke token: {e}"))?;
+                    if n > 0 {
+                        println!("Revoked CLI token {tid}");
+                        Ok(())
+                    } else {
+                        Err(format!("token '{tid}' not found"))
+                    }
                 } else {
-                    Err(format!("token '{id}' not found"))
+                    Err("specify a token ID or --user <username>".into())
                 }
             }
         },
@@ -1202,13 +1251,20 @@ fn run() -> Result<(), String> {
                 }
                 Ok(())
             }
-            SessionsCmd::Revoke { sid, user, data } => {
+            SessionsCmd::Revoke { sid, user, with_tokens, data } => {
                 let conn = open_local_db(&data)?;
                 if let Some(u) = user {
                     let n = conn
                         .execute("DELETE FROM sessions WHERE user = ?1", params![u])
                         .map_err(|e| format!("revoke sessions for user '{u}': {e}"))?;
-                    println!("Revoked {n} active web session(s) for user '{u}'");
+                    if with_tokens {
+                        let nt = conn
+                            .execute("DELETE FROM cli_tokens WHERE user = ?1", params![u])
+                            .map_err(|e| format!("revoke CLI tokens for user '{u}': {e}"))?;
+                        println!("Revoked {n} active web session(s) and {nt} CLI token(s) for user '{u}'");
+                    } else {
+                        println!("Revoked {n} active web session(s) for user '{u}'");
+                    }
                     Ok(())
                 } else if let Some(id) = sid {
                     let n = conn
@@ -1257,7 +1313,14 @@ fn run() -> Result<(), String> {
                         .and_then(Value::as_u64)
                         .map(|r| format!("index rev {r}"))
                         .unwrap_or_default();
-                    println!("{ts}  {u:<12}  {act:<16}  keys:[{}]  {idx_rev}", kids.join(","));
+                    println!(
+                        "{}  {:<12}  {:<16}  keys:[{}]  {}",
+                        builder::sanitize_terminal_str(ts),
+                        builder::sanitize_terminal_str(u),
+                        builder::sanitize_terminal_str(act),
+                        kids.iter().map(|k| builder::sanitize_terminal_str(k)).collect::<Vec<_>>().join(","),
+                        builder::sanitize_terminal_str(&idx_rev)
+                    );
                 }
             }
             Ok(())
@@ -1331,12 +1394,17 @@ fn run() -> Result<(), String> {
             pack,
             data,
             key,
+            pub_keys,
             passphrase_env,
             passphrase_file,
         } => {
             let loaded = load_keys(&key, &[], passphrase_env.as_deref(), passphrase_file.as_deref())?;
             let refs: Vec<&HybridKeyPair> = loaded.iter().collect();
-            run_unpublish(&data, &pack, &refs)
+            let trusted = match pub_keys {
+                Some(ref p) => Some(load_public_keys(p)?),
+                None => None,
+            };
+            run_unpublish(&data, &pack, &refs, trusted.as_deref())
         }
         Commands::Verify { data, pub_keys } => {
             let keys = match pub_keys {
@@ -1391,12 +1459,13 @@ fn run() -> Result<(), String> {
                 if oidc_required_group.trim().is_empty() {
                     return Err("OIDC_REQUIRED_GROUP / --oidc-required-group must not be empty (failing closed)".into());
                 }
-                if !insecure_dev
-                    && let Some(ref sec) = session_secret
-                    && !sec.is_empty()
-                    && sec.len() < 32
-                {
-                    return Err("SESSION_SECRET must be at least 32 characters in production (e.g. `openssl rand -hex 32`)".into());
+                if !insecure_dev {
+                    match session_secret.as_deref().map(str::trim) {
+                        Some(sec) if sec.len() >= 32 => {}
+                        _ => {
+                            return Err("SESSION_SECRET must be set to at least 32 characters in production (e.g. `openssl rand -hex 32`)".into());
+                        }
+                    }
                 }
                 let bindings = AuthManager::parse_key_bindings(key_bindings.as_deref())?;
                 let session_key = AuthManager::derive_session_key(session_secret.as_deref());

@@ -84,6 +84,7 @@ class MockAuthentikIdP:
         self.issuer = f"http://127.0.0.1:{self.port}/application/o/packsync/"
         self.pem, self.jwk = generate_rsa_jwk_and_pem(tmpdir)
         self.codes = {}
+        self.token_calls = 0
         self.next_user = {"sub": "alice-sub", "preferred_username": "alice", "email": "alice@example.com", "groups": ["packsync-maintainers"]}
         self.put_groups_in_userinfo_only = False
 
@@ -139,8 +140,11 @@ class MockAuthentikIdP:
                 if self.path == "/application/o/token/":
                     n = int(self.headers.get("Content-Length", "0"))
                     body = urllib.parse.parse_qs(self.rfile.read(n).decode())
+                    idp.token_calls += 1
                     code = body["code"][0]
                     verifier = body["code_verifier"][0]
+                    if code not in idp.codes:
+                        return self.send_json({"error": "invalid_grant"}, code=400)
                     rec = idp.codes[code]
                     # Verify PKCE S256
                     calc = b64url(hashlib.sha256(verifier.encode()).digest())
@@ -542,6 +546,13 @@ def main():
         assert st == 200, (st, up3)
         df3 = json.loads(up3)
 
+        # Draft blobs MUST NOT be publicly accessible at /files/<sha> before signed publish!
+        for df in (df1, df2, df3):
+            st_pub, _, _ = req_raw(op_anon, f"{base}/files/{df['sha256']}")
+            assert st_pub == 404, f"Draft blob {df['sha256']} leaked publicly before publish (HTTP {st_pub})!"
+            assert (data / "draft-blobs" / df["sha256"]).is_file()
+            assert not (data / "blobs" / df["sha256"]).exists()
+
         draft_obj = {
             "name": "ui-built-1.21.1",
             "minecraft": "1.21.1",
@@ -561,6 +572,20 @@ def main():
             headers={"Content-Type": "application/json", "X-CSRF-Token": csrf_bob},
         )
         assert st == 200, (st, sv)
+
+        # GC while draft is active must NOT mark any of the active draft's blobs as unreferenced
+        st_gc_d, _, gc_d_b = req_raw(
+            op_bob, f"{base}/api/admin/gc", method="POST",
+            data=json.dumps({"grace_secs": 3600, "dry_run": False}).encode(),
+            headers={"Content-Type": "application/json", "X-CSRF-Token": csrf_bob},
+        )
+        assert st_gc_d == 200, (st_gc_d, gc_d_b)
+        gc_state_file = data / ".gc-state.json"
+        if gc_state_file.is_file():
+            gc_st = json.loads(gc_state_file.read_text())
+            marked_drafts = gc_st.get("first_unreferenced_draft_blobs", {})
+            for df in (df1, df2, df3):
+                assert df["sha256"] not in marked_drafts, f"Active draft blob {df['sha256']} was marked by GC!"
 
         st, _, ex = req_raw(
             op_bob, f"{base}/api/admin/drafts/ui-built-1.21.1/export-unsigned", method="POST",
@@ -586,6 +611,13 @@ def main():
             headers={"Content-Type": "application/octet-stream", "X-CSRF-Token": csrf_bob},
         )
         assert st == 200, (st, app_r)
+
+        # Now that the signed release is published, the promoted draft blobs MUST be public at /files/<sha>
+        # and removed from private data/draft-blobs/
+        for df in (df1, df2, df3):
+            st_pub, _, _ = req_raw(op_anon, f"{base}/files/{df['sha256']}")
+            assert st_pub == 200, f"Published blob {df['sha256']} should be public after apply (HTTP {st_pub})"
+            assert not (data / "draft-blobs" / df["sha256"]).exists()
 
         # Sync the UI-built pack with real Java packsync.jar!
         g_ui = tmp / "game_ui_built"
@@ -901,6 +933,109 @@ def main():
             check=False,
         )
         assert r_dup_json.returncode != 0 and "duplicate key" in (r_dup_json.stderr + r_dup_json.stdout), (r_dup_json.stdout, r_dup_json.stderr)
+
+        # 13r. Pre-commit PUT /api/admin/blobs/<sha> stages privately (404 on /files/<sha>) until committed
+        staged_bytes = b"pre-commit-private-blob-content-12345"
+        staged_sha = hashlib.sha256(staged_bytes).hexdigest()
+        st, _, _ = req_raw(
+            op_anon, f"{base}/api/admin/blobs/{staged_sha}", method="PUT",
+            data=staged_bytes,
+            headers={"Authorization": f"Bearer {alice_cli_tok}", "Content-Type": "application/octet-stream"},
+        )
+        assert st == 201, st
+        st_pub, _, _ = req_raw(op_anon, f"{base}/files/{staged_sha}")
+        assert st_pub == 404, f"Uncommitted pushed blob leaked at /files/{staged_sha} (HTTP {st_pub})!"
+
+        # 13s. Single-use OIDC state replay prevention (second callback rejected before token exchange)
+        class _NoRedir(urllib.request.HTTPRedirectHandler):
+            def redirect_request(self, req, fp, code, msg, headers, newurl):
+                return None
+        op_no_redir = urllib.request.build_opener(_NoRedir)
+        st_l, hdrs_l, _ = req_raw(op_no_redir, f"{base}/auth/login")
+        assert st_l in (302, 307), st_l
+        loc = hdrs_l.get("location", "")
+        tx_set_cookie = hdrs_l.get("set-cookie", "").split(";", 1)[0]
+        state_val = urllib.parse.parse_qs(urllib.parse.urlsplit(loc).query)["state"][0]
+        cb_url = f"{base}/auth/callback?code=bogus-code&state={urllib.parse.quote(state_val)}"
+        calls_before = idp.token_calls
+        st_cb1, _, b_cb1 = req_raw(op_no_redir, cb_url, headers={"Cookie": tx_set_cookie})
+        assert st_cb1 == 401, (st_cb1, b_cb1)
+        calls_after_first = idp.token_calls
+        assert calls_after_first == calls_before + 1
+        st_cb2, _, b_cb2 = req_raw(op_no_redir, cb_url, headers={"Cookie": tx_set_cookie})
+        assert st_cb2 == 401 and b"already used or expired" in b_cb2, (st_cb2, b_cb2)
+        assert idp.token_calls == calls_after_first, "Replayed OIDC state must NOT contact IdP token_endpoint!"
+
+        # 13t. Offline `sign --server --yes` blocks tampered installer_sha256 in .psunsigned
+        tampered_prop = json.loads(json.dumps(exp["proposal"]))
+        tampered_prop["index_payload"]["installer"] = f"{base}/packsync-installer.jar"
+        tampered_prop["index_payload"]["installer_sha256"] = "0" * 64
+        tampered_prop_path = tmp / "tampered_installer.psunsigned"
+        tampered_prop_path.write_text(json.dumps(tampered_prop, indent=2))
+        r_tamp_sign = run([
+            str(SRV), "sign", str(tampered_prop_path),
+            "--server", base, "--pub", str(pub_bundle),
+            "--key", str(key_bob), "-o", str(tmp / "should_fail.psbundle"),
+            "--yes", "--passphrase-env", "PACKSYNC_TEST_PASS",
+        ], check=False)
+        assert r_tamp_sign.returncode != 0 and "INSTALLER CHANGED" in r_tamp_sign.stderr, (
+            r_tamp_sign.returncode, r_tamp_sign.stdout, r_tamp_sign.stderr
+        )
+
+        # 13u. Local publish & unpublish refuse to merge/re-sign a tampered existing packs/index.json
+        local_data = tmp / "local_tamper_data"
+        shutil.copytree(data / "packs", local_data / "packs")
+        idx_f = local_data / "packs" / "index.json"
+        idx_env_bad = json.loads(idx_f.read_text())
+        ml_b = bytearray(base64.b64decode(idx_env_bad["signatures"][0]["ml_dsa_87"]))
+        ml_b[0] ^= 0xFF
+        idx_env_bad["signatures"][0]["ml_dsa_87"] = base64.b64encode(bytes(ml_b)).decode()
+        idx_f.write_text(json.dumps(idx_env_bad))
+        r_loc_pub = run([
+            str(SRV), "publish", str(pack1), "--data", str(local_data),
+            "--base-url", base, "--key", str(key_alice), "--pub", str(pub_bundle),
+            "--passphrase-env", "PACKSYNC_TEST_PASS",
+        ], check=False)
+        assert r_loc_pub.returncode != 0 and "unverified existing packs/index.json" in r_loc_pub.stderr, r_loc_pub.stderr
+        r_loc_unpub = run([
+            str(SRV), "unpublish", "survival-1.21.1", "--data", str(local_data),
+            "--key", str(key_alice), "--pub", str(pub_bundle),
+            "--passphrase-env", "PACKSYNC_TEST_PASS",
+        ], check=False)
+        assert r_loc_unpub.returncode != 0 and "unverified existing packs/index.json" in r_loc_unpub.stderr, r_loc_unpub.stderr
+
+        # 13v. Production OIDC server fails closed if SESSION_SECRET is unset/empty
+        r_no_sec = run([
+            str(SRV), "serve", "--data", str(data), "--listen", f"127.0.0.1:{free_port()}",
+            "--public-url", "https://packs.example.com", "--pub", str(pub_bundle),
+            "--oidc-issuer", "https://auth.example.com/application/o/packsync/",
+            "--oidc-client-id", "c", "--oidc-required-group", "packsync-maintainers",
+        ], env={"SESSION_SECRET": ""}, check=False)
+        assert r_no_sec.returncode != 0 and "SESSION_SECRET" in r_no_sec.stderr, r_no_sec.stderr
+
+        # 13w. Unified offboarding (`sessions revoke --user alice --with-tokens`) + reserved/trailing-dot pack names rejected
+        r_rev_both = run([str(SRV), "sessions", "revoke", "--user", "alice", "--with-tokens", "--data", str(data)])
+        assert "CLI token(s)" in r_rev_both.stdout, r_rev_both.stdout
+        st_tok_after, _, _ = req_raw(
+            op_anon, f"{base}/api/admin/me",
+            headers={"Authorization": f"Bearer {alice_cli_tok}"},
+        )
+        assert st_tok_after == 401, f"Expected Alice CLI token revoked, got {st_tok_after}"
+
+        idp.next_user = {"sub": "bob-sub", "preferred_username": "bob", "email": "bob@example.com", "groups": ["packsync-maintainers"]}
+        _, op_bob2 = make_opener()
+        st_l2, _, _ = oidc_login(op_bob2, base)
+        assert st_l2 in (302, 307), st_l2
+        st_m2, _, me_b2 = req_raw(op_bob2, f"{base}/api/admin/me")
+        assert st_m2 == 200, st_m2
+        csrf_bob2 = json.loads(me_b2)["csrf_token"]
+        for bad_pack in ("con", "nul", "foo."):
+            st_bp, _, _ = req_raw(
+                op_bob2, f"{base}/api/admin/drafts/{bad_pack}", method="PUT",
+                data=json.dumps({"name": bad_pack, "clean": ["mods"], "files": [], "variants": {"full": {}}}).encode(),
+                headers={"Content-Type": "application/json", "X-CSRF-Token": csrf_bob2},
+            )
+            assert st_bp == 400, f"Expected 400 for invalid pack name '{bad_pack}', got {st_bp}"
 
         print("\nALL 13 OIDC + ADMIN UI + PACK BUILDER + FTS5 + KEY MGMT + SECURITY REGRESSION TESTS PASSED!")
     finally:

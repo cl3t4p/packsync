@@ -19,7 +19,18 @@ if defined ICON (
     popd
     echo Baked in installer.properties and icon %ICON%
 )
-if exist "%CFG%\packsync-keys.json" (
+set "KEYS="
+if exist "%CFG%\installer.properties" (
+    for /f "usebackq tokens=1,* delims==" %%a in (`findstr /r /b /c:"keys *=" "%CFG%\installer.properties"`) do set "KEYS=%%b"
+)
+if defined KEYS for /f "tokens=*" %%k in ("%KEYS%") do set "KEYS=%%k"
+if defined KEYS (
+    pushd "%CFG%"
+    if not exist "%KEYS%" ( echo installer.properties: keys file "%KEYS%" not found & popd & exit /b 1 )
+    copy /y "%KEYS%" "%~dp0build\resources\packsync-keys.json" >nul
+    popd
+    echo Baked in signing public keys from %KEYS%
+) else if exist "%CFG%\packsync-keys.json" (
     copy /y "%CFG%\packsync-keys.json" build\resources\packsync-keys.json >nul
     echo Baked in signing public keys from %CFG%\packsync-keys.json
 )

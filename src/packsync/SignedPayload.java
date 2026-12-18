@@ -17,6 +17,7 @@ import java.security.PublicKey;
 import java.security.Signature;
 import java.security.spec.X509EncodedKeySpec;
 import java.time.Instant;
+import java.time.OffsetDateTime;
 import java.time.format.DateTimeParseException;
 import java.util.ArrayList;
 import java.util.Base64;
@@ -245,15 +246,15 @@ public final class SignedPayload {
         }
 
         Object schemaObj = inner.get("schema");
-        if (!(schemaObj instanceof Number n) || n.longValue() != 2L) {
+        if (!(schemaObj instanceof Long n) || n != 2L) {
             throw new SecurityViolationException("Unsupported signed payload schema: " + schemaObj);
         }
 
         Object revObj = inner.get("revision");
-        if (!(revObj instanceof Number rn) || rn.longValue() < 1L) {
+        if (!(revObj instanceof Long rn) || rn < 1L) {
             throw new SecurityViolationException("Signed payload missing valid positive revision");
         }
-        long revision = rn.longValue();
+        long revision = rn;
 
         Object expObj = inner.get("expires");
         if (expObj != null) {
@@ -261,7 +262,7 @@ public final class SignedPayload {
                 throw new SecurityViolationException("Signed payload has malformed expires field");
             }
             try {
-                Instant expires = Instant.parse(expStr);
+                Instant expires = OffsetDateTime.parse(expStr).toInstant();
                 if (Instant.now().isAfter(expires)) {
                     throw new SecurityViolationException(
                             "Signed payload expired at " + expStr + " (refusing stale/frozen data)");

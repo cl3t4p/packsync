@@ -48,6 +48,8 @@ pub struct DiscoveryDoc {
     pub jwks_uri: String,
     #[serde(default)]
     pub userinfo_endpoint: Option<String>,
+    #[serde(default)]
+    pub end_session_endpoint: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -142,7 +144,12 @@ impl AuthManager {
                  created_at INTEGER NOT NULL,
                  expires_at INTEGER NOT NULL
              );
-             CREATE INDEX IF NOT EXISTS idx_sessions_exp ON sessions(expires_at);",
+             CREATE INDEX IF NOT EXISTS idx_sessions_exp ON sessions(expires_at);
+             CREATE TABLE IF NOT EXISTS oidc_states (
+                 state_hash TEXT PRIMARY KEY,
+                 expires_at INTEGER NOT NULL
+             );
+             CREATE INDEX IF NOT EXISTS idx_oidc_states_exp ON oidc_states(expires_at);",
         )
         .map_err(|e| format!("init token DB schema: {e}"))?;
         for suffix in ["-wal", "-shm"] {
@@ -321,6 +328,7 @@ impl AuthManager {
             ("token_endpoint", Some(doc.token_endpoint.as_str())),
             ("jwks_uri", Some(doc.jwks_uri.as_str())),
             ("userinfo_endpoint", doc.userinfo_endpoint.as_deref()),
+            ("end_session_endpoint", doc.end_session_endpoint.as_deref()),
         ] {
             if let Some(raw_ep) = ep {
                 crate::validate::validate_public_base_url(raw_ep, self.cfg.insecure_dev)
@@ -401,6 +409,31 @@ impl AuthManager {
         )
     }
 
+    pub fn consume_oidc_state(&self, state: &str) -> bool {
+        let state_hash = hex::encode(Sha256::digest(state.as_bytes()));
+        let now_ts = Utc::now().timestamp();
+        let Ok(conn) = self.db.lock() else {
+            return false;
+        };
+        let _ = conn.execute("DELETE FROM oidc_states WHERE expires_at <= ?1", params![now_ts]);
+        conn.execute(
+            "DELETE FROM oidc_states WHERE state_hash = ?1 AND expires_at > ?2",
+            params![state_hash, now_ts],
+        )
+        .map(|n| n > 0)
+        .unwrap_or(false)
+    }
+
+    pub fn end_session_url(&self) -> Option<String> {
+        let doc = self.discovery.read().ok()?.clone()?;
+        let ep = doc.end_session_endpoint?;
+        let mut u = url::Url::parse(&ep).ok()?;
+        u.query_pairs_mut()
+            .append_pair("post_logout_redirect_uri", &self.cfg.public_base_url)
+            .append_pair("client_id", &self.cfg.client_id);
+        Some(u.to_string())
+    }
+
     pub fn start_login(&self) -> Result<(String, String), String> {
         let doc = self.get_discovery()?;
         let state = random_b64url(24);
@@ -408,11 +441,35 @@ impl AuthManager {
         let code_verifier = random_b64url(32);
         let challenge = B64URL.encode(Sha256::digest(code_verifier.as_bytes()));
 
+        let now_ts = Utc::now().timestamp();
+        let exp_ts = (Utc::now() + Duration::minutes(10)).timestamp();
+        let state_hash = hex::encode(Sha256::digest(state.as_bytes()));
+        {
+            let conn = self.db.lock().map_err(|_| "DB lock poisoned".to_string())?;
+            let _ = conn.execute("DELETE FROM oidc_states WHERE expires_at <= ?1", params![now_ts]);
+            let pending: i64 = conn
+                .query_row("SELECT COUNT(*) FROM oidc_states", [], |r| r.get(0))
+                .unwrap_or(0);
+            if pending >= 10_000 {
+                // Evict oldest pending states to bound table size under flood
+                let _ = conn.execute(
+                    "DELETE FROM oidc_states WHERE state_hash IN (
+                         SELECT state_hash FROM oidc_states ORDER BY expires_at ASC LIMIT 1000
+                     )",
+                    [],
+                );
+            }
+            conn.execute(
+                "INSERT INTO oidc_states (state_hash, expires_at) VALUES (?1, ?2)",
+                params![state_hash, exp_ts],
+            )
+            .map_err(|e| format!("store OIDC state: {e}"))?;
+        }
         let tx = OidcTxState {
             state: state.clone(),
             nonce: nonce.clone(),
             code_verifier,
-            exp: (Utc::now() + Duration::minutes(10)).timestamp(),
+            exp: exp_ts,
         };
         let sealed = self.seal_json(b"packsync-oidc-tx", &tx)?;
         let cookie = self.format_cookie(self.oidc_tx_cookie_name(), &sealed, 600);
@@ -440,6 +497,10 @@ impl AuthManager {
         }
         if !constant_time_eq(tx.state.as_bytes(), state.as_bytes()) {
             return Err("OIDC state mismatch (possible CSRF)".into());
+        }
+        // Single-use OIDC transaction consumption BEFORE any outbound token exchange
+        if !self.consume_oidc_state(&tx.state) {
+            return Err("OIDC login transaction already used or expired; please try again".into());
         }
 
         let doc = self.get_discovery()?;
@@ -591,6 +652,15 @@ impl AuthManager {
             }
         };
 
+        if let Some(jwk_alg) = jwk.common.key_algorithm {
+            let expected = format!("{alg:?}");
+            let got = format!("{jwk_alg:?}");
+            if expected != got {
+                return Err(format!(
+                    "id_token alg '{expected}' does not match JWK algorithm '{got}'"
+                ));
+            }
+        }
         let dec_key = DecodingKey::from_jwk(&jwk)
             .map_err(|e| format!("construct decoding key from JWK: {e}"))?;
         let mut validation = Validation::new(alg);
@@ -604,6 +674,15 @@ impl AuthManager {
 
         let token_data = decode::<Value>(id_token, &dec_key, &validation)
             .map_err(|e| format!("id_token verification failed: {e}"))?;
+        // OIDC Core §3.1.3.7: if aud contains multiple audiences, azp MUST be present and equal client_id
+        if let Some(aud_arr) = token_data.claims.get("aud").and_then(Value::as_array)
+            && aud_arr.len() > 1
+        {
+            let azp = token_data.claims.get("azp").and_then(Value::as_str);
+            if azp != Some(self.cfg.client_id.as_str()) {
+                return Err("id_token has multiple audiences but azp does not match client_id".into());
+            }
+        }
         let got_nonce = token_data
             .claims
             .get("nonce")

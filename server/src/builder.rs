@@ -7,9 +7,10 @@ use crate::publish::{
 use crate::remote::{
     BUNDLE_FORMAT, BundleMeta, PublishCommitRequest, SignedManifestCommit,
 };
-use crate::storage::fsync_dir;
+use crate::storage::{DRAFT_BLOBS_DIR, fsync_dir};
 use crate::validate::{
-    PACK_RE, SHA256_RE, VARIANT_RE, check_path, glob_to_regex, validate_public_base_url,
+    SHA256_RE, check_path, glob_to_regex, is_valid_pack_name, is_valid_variant_name,
+    validate_public_base_url,
 };
 use chrono::{SecondsFormat, Utc};
 use rusqlite::{Connection, OptionalExtension, params};
@@ -219,7 +220,7 @@ pub fn delete_draft(conn: &Connection, name: &str) -> Result<bool, String> {
 }
 
 fn validate_draft_basic(draft: &DraftPack) -> Result<(), String> {
-    if !PACK_RE.is_match(&draft.name) {
+    if !is_valid_pack_name(&draft.name) {
         return Err(format!("Invalid pack name '{}'", draft.name));
     }
     if let Some(ref ld) = draft.loader
@@ -252,7 +253,7 @@ fn validate_draft_basic(draft: &DraftPack) -> Result<(), String> {
         }
     }
     for (vn, v) in &draft.variants {
-        if !VARIANT_RE.is_match(vn) {
+        if !is_valid_variant_name(vn) {
             return Err(format!("Invalid variant name '{vn}'"));
         }
         for ov in &v.overlays {
@@ -278,7 +279,7 @@ fn validate_draft_basic(draft: &DraftPack) -> Result<(), String> {
 
 /// Imports an already-published pack from `data/packs/<pack>/` into a DraftPack for UI editing.
 pub fn import_live_pack_to_draft(data_dir: &Path, pack_name: &str) -> Result<DraftPack, String> {
-    if !PACK_RE.is_match(pack_name) {
+    if !is_valid_pack_name(pack_name) {
         return Err(format!("Invalid pack name '{pack_name}'"));
     }
     let idx = read_existing_index(&data_dir.join("packs/index.json"))
@@ -384,9 +385,18 @@ pub fn import_live_pack_to_draft(data_dir: &Path, pack_name: &str) -> Result<Dra
 // Modrinth Integration (Search, Versions, Verified CDN SHA-256 Resolve)
 // =============================================================================
 
+const MAX_MODRINTH_DEPS: usize = 25;
+
+fn is_valid_modrinth_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 64
+        && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+}
+
 fn modrinth_agent() -> ureq::Agent {
     let cfg = ureq::Agent::config_builder()
         .timeout_global(Some(Duration::from_secs(60)))
+        .max_redirects(3)
         .build();
     ureq::Agent::new_with_config(cfg)
 }
@@ -433,7 +443,7 @@ pub fn modrinth_search(
 
 
 pub fn modrinth_project(project_id: &str) -> Result<Value, String> {
-    if !project_id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
+    if !is_valid_modrinth_id(project_id) {
         return Err("Invalid Modrinth project ID".into());
     }
     let url = format!("{MODRINTH_API}/project/{project_id}");
@@ -452,7 +462,7 @@ pub fn modrinth_versions(
     minecraft: Option<&str>,
     loader: Option<&str>,
 ) -> Result<Value, String> {
-    if !project_id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
+    if !is_valid_modrinth_id(project_id) {
         return Err("Invalid Modrinth project ID".into());
     }
     let mut u = url::Url::parse(&format!("{MODRINTH_API}/project/{project_id}/version")).unwrap();
@@ -501,7 +511,7 @@ pub fn modrinth_required_deps(
     existing_project_ids: &[String],
     existing_paths: &[String],
 ) -> Result<Vec<ResolvedDependency>, String> {
-    if !version_id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
+    if !is_valid_modrinth_id(version_id) {
         return Err("Invalid Modrinth version ID".into());
     }
     let agent = modrinth_agent();
@@ -531,6 +541,9 @@ pub fn modrinth_required_deps(
     let mut seen_pids = HashSet::new();
     let mut out = Vec::new();
     for dep in deps {
+        if out.len() >= MAX_MODRINTH_DEPS {
+            break;
+        }
         if dep.get("dependency_type").and_then(Value::as_str) != Some("required") {
             continue;
         }
@@ -542,8 +555,7 @@ pub fn modrinth_required_deps(
 
         // If only version_id was given, validate its characters before fetching
         if let Some(ref vid) = dep_vid
-            && !vid.is_empty()
-            && vid.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+            && is_valid_modrinth_id(vid)
             && let Ok(mut vr) = agent
                 .get(&format!("{MODRINTH_API}/version/{vid}"))
                 .header("User-Agent", USER_AGENT)
@@ -633,7 +645,7 @@ pub fn modrinth_resolve_version(
     client_side: Option<String>,
     server_side: Option<String>,
 ) -> Result<DraftFile, String> {
-    if !version_id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
+    if !is_valid_modrinth_id(version_id) {
         return Err("Invalid Modrinth version ID".into());
     }
     let agent = modrinth_agent();
@@ -739,7 +751,8 @@ pub fn modrinth_resolve_version(
     })
 }
 
-/// Stores an uploaded custom file directly into `data/blobs/<sha256>` and returns a `DraftFile`.
+/// Stores an uploaded custom file privately in `data/draft-blobs/<sha256>` (unless already public
+/// in `data/blobs/<sha256>`), so draft files are never exposed at `/files/<sha256>` until published.
 pub fn ingest_custom_draft_file(
     data_dir: &Path,
     rel_path: &str,
@@ -747,31 +760,38 @@ pub fn ingest_custom_draft_file(
 ) -> Result<DraftFile, String> {
     check_path(rel_path).map_err(|e| format!("Invalid path '{rel_path}': {e}"))?;
     let blobs_dir = data_dir.join("blobs");
+    let draft_blobs_dir = data_dir.join(DRAFT_BLOBS_DIR);
     let tmp_dir = data_dir.join("tmp");
-    fs::create_dir_all(&blobs_dir).map_err(|e| format!("mkdir blobs: {e}"))?;
+    fs::create_dir_all(&draft_blobs_dir).map_err(|e| format!("mkdir draft-blobs: {e}"))?;
     fs::create_dir_all(&tmp_dir).map_err(|e| format!("mkdir tmp: {e}"))?;
 
     let sha256 = hex::encode(Sha256::digest(bytes));
-    let dest = blobs_dir.join(&sha256);
-    if !dest.exists() {
-        let mut tmp = tempfile::Builder::new()
-            .prefix(".draft-")
-            .tempfile_in(&tmp_dir)
-            .map_err(|e| format!("create tmp blob: {e}"))?;
-        tmp.write_all(bytes)
-            .and_then(|_| tmp.as_file().sync_all())
-            .map_err(|e| format!("write tmp blob: {e}"))?;
-        match tmp.persist_noclobber(&dest) {
-            Ok(_) => {
-                let _ = fsync_dir(&blobs_dir);
+    let pub_dest = blobs_dir.join(&sha256);
+    let draft_dest = draft_blobs_dir.join(&sha256);
+    let inspect_path = if pub_dest.is_file() {
+        pub_dest
+    } else {
+        if !draft_dest.is_file() {
+            let mut tmp = tempfile::Builder::new()
+                .prefix(".draft-")
+                .tempfile_in(&tmp_dir)
+                .map_err(|e| format!("create tmp blob: {e}"))?;
+            tmp.write_all(bytes)
+                .and_then(|_| tmp.as_file().sync_all())
+                .map_err(|e| format!("write tmp blob: {e}"))?;
+            match tmp.persist_noclobber(&draft_dest) {
+                Ok(_) => {
+                    let _ = fsync_dir(&draft_blobs_dir);
+                }
+                Err(e) if e.error.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(format!("rename draft blob: {}", e.error)),
             }
-            Err(e) if e.error.kind() == io::ErrorKind::AlreadyExists => {}
-            Err(e) => return Err(format!("rename blob: {}", e.error)),
         }
-    }
+        draft_dest
+    };
 
     let env = if rel_path.to_ascii_lowercase().ends_with(".jar") {
-        crate::mods::read_mod_metadata(&dest).map(|m| m.environment)
+        crate::mods::read_mod_metadata(&inspect_path).map(|m| m.environment)
     } else {
         None
     };
@@ -789,7 +809,8 @@ pub fn ingest_custom_draft_file(
     })
 }
 
-/// Finalizes a streamed temp file into `data/blobs/<sha256>` without buffering it in RAM.
+/// Finalizes a streamed temp file privately into `data/draft-blobs/<sha256>` (unless already
+/// public in `data/blobs/<sha256>`) without buffering it in RAM.
 pub fn ingest_custom_draft_file_from_path(
     data_dir: &Path,
     rel_path: &str,
@@ -802,33 +823,42 @@ pub fn ingest_custom_draft_file_from_path(
         return Err("Invalid sha256".into());
     }
     let blobs_dir = data_dir.join("blobs");
-    fs::create_dir_all(&blobs_dir).map_err(|e| format!("mkdir blobs: {e}"))?;
+    let draft_blobs_dir = data_dir.join(DRAFT_BLOBS_DIR);
+    fs::create_dir_all(&draft_blobs_dir).map_err(|e| format!("mkdir draft-blobs: {e}"))?;
 
-    let dest = blobs_dir.join(&sha256);
-    if dest.exists() {
+    let pub_dest = blobs_dir.join(&sha256);
+    let draft_dest = draft_blobs_dir.join(&sha256);
+    let inspect_path = if pub_dest.is_file() {
         let _ = fs::remove_file(tmp_path);
+        pub_dest
     } else {
-        match fs::hard_link(tmp_path, &dest) {
-            Ok(()) => {
-                let _ = fs::remove_file(tmp_path);
-                let _ = fsync_dir(&blobs_dir);
-            }
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-                let _ = fs::remove_file(tmp_path);
-            }
-            Err(_) => {
-                if dest.exists() {
+        if draft_dest.exists() {
+            let _ = fs::remove_file(tmp_path);
+        } else {
+            match fs::hard_link(tmp_path, &draft_dest) {
+                Ok(()) => {
                     let _ = fs::remove_file(tmp_path);
-                } else {
-                    fs::rename(tmp_path, &dest).map_err(|e| format!("rename blob: {e}"))?;
-                    let _ = fsync_dir(&blobs_dir);
+                    let _ = fsync_dir(&draft_blobs_dir);
+                }
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                    let _ = fs::remove_file(tmp_path);
+                }
+                Err(_) => {
+                    if draft_dest.exists() {
+                        let _ = fs::remove_file(tmp_path);
+                    } else {
+                        fs::rename(tmp_path, &draft_dest)
+                            .map_err(|e| format!("rename draft blob: {e}"))?;
+                        let _ = fsync_dir(&draft_blobs_dir);
+                    }
                 }
             }
         }
-    }
+        draft_dest
+    };
 
     let env = if rel_path.to_ascii_lowercase().ends_with(".jar") {
-        crate::mods::read_mod_metadata(&dest).map(|m| m.environment)
+        crate::mods::read_mod_metadata(&inspect_path).map(|m| m.environment)
     } else {
         None
     };
@@ -859,6 +889,7 @@ pub fn export_unsigned_from_draft(
     validate_draft_basic(draft)?;
     let base_url = public_base_url.trim_end_matches('/').to_string();
     let blobs_dir = data_dir.join("blobs");
+    let draft_blobs_dir = data_dir.join(DRAFT_BLOBS_DIR);
     let packs_dir = data_dir.join("packs");
 
     let mut raw_variants = draft.variants.clone();
@@ -978,12 +1009,17 @@ pub fn export_unsigned_from_draft(
                 Some(u) if !u.is_empty() => u.clone(),
                 _ => {
                     let bpath = blobs_dir.join(&f.sha256);
-                    let meta = fs::metadata(&bpath).ok().filter(|m| m.is_file()).ok_or_else(|| {
-                        format!(
-                            "[{vn}] local blob {} for '{}' is missing from server storage; re-upload it",
-                            f.sha256, f.path
-                        )
-                    })?;
+                    let dpath = draft_blobs_dir.join(&f.sha256);
+                    let meta = fs::metadata(&bpath)
+                        .ok()
+                        .filter(|m| m.is_file())
+                        .or_else(|| fs::metadata(&dpath).ok().filter(|m| m.is_file()))
+                        .ok_or_else(|| {
+                            format!(
+                                "[{vn}] local blob {} for '{}' is missing from server storage; re-upload it",
+                                f.sha256, f.path
+                            )
+                        })?;
                     if meta.len() != f.size {
                         return Err(format!(
                             "[{vn}] local blob {} for '{}' size mismatch on disk ({} != draft {})",
@@ -1115,6 +1151,7 @@ pub struct SignProposalOptions<'a> {
     pub signers: Vec<&'a HybridKeyPair>,
     pub trusted_keys: Vec<HybridPublicKey>,
     pub yes: bool,
+    pub allow_index_changes: bool,
     pub insecure_dev: bool,
 }
 
@@ -1168,14 +1205,14 @@ pub fn run_sign_proposal(opts: SignProposalOptions<'_>) -> Result<(), String> {
     }
     let mut index_pack_names = HashSet::new();
     for p in &prop.index_payload.packs {
-        if !PACK_RE.is_match(&p.name) {
+        if !is_valid_pack_name(&p.name) {
             return Err(format!("index_payload: invalid pack name '{}'", p.name));
         }
         if !index_pack_names.insert(p.name.clone()) {
             return Err(format!("index_payload: duplicate pack '{}'", p.name));
         }
         for (vn, vi) in &p.variants {
-            if !VARIANT_RE.is_match(vn) {
+            if !is_valid_variant_name(vn) {
                 return Err(format!("index_payload: invalid variant '{}/{}'", p.name, vn));
             }
             let _ = validate_public_base_url(&vi.url, opts.insecure_dev)
@@ -1202,7 +1239,7 @@ pub fn run_sign_proposal(opts: SignProposalOptions<'_>) -> Result<(), String> {
     }
 
     for m in &prop.manifests {
-        if !PACK_RE.is_match(&m.pack) || !VARIANT_RE.is_match(&m.variant) {
+        if !is_valid_pack_name(&m.pack) || !is_valid_variant_name(&m.variant) {
             return Err(format!("invalid pack/variant '{}/{}'", m.pack, m.variant));
         }
         if m.payload.pack != m.pack || m.payload.variant != m.variant || m.payload.schema != 2 {
@@ -1247,7 +1284,7 @@ pub fn run_sign_proposal(opts: SignProposalOptions<'_>) -> Result<(), String> {
         }
     }
     for (p, v) in &prop.removed_variants {
-        if !PACK_RE.is_match(p) || !VARIANT_RE.is_match(v) {
+        if !is_valid_pack_name(p) || !is_valid_variant_name(v) {
             return Err(format!("invalid removed_variant '{p}/{v}'"));
         }
         if prop.index_payload.packs.iter().find(|ip| &ip.name == p).and_then(|ip| ip.variants.get(v)).is_some() {
@@ -1255,87 +1292,13 @@ pub fn run_sign_proposal(opts: SignProposalOptions<'_>) -> Result<(), String> {
         }
     }
     for p in &prop.removed_packs {
-        if !PACK_RE.is_match(p) {
+        if !is_valid_pack_name(p) {
             return Err(format!("invalid removed_pack '{p}'"));
         }
         if prop.index_payload.packs.iter().any(|ip| &ip.name == p) {
             return Err(format!("inconsistent proposal: removed_pack '{p}' is still in index_payload"));
         }
     }
-
-    // Print transparent human-readable review (sanitized against terminal escape & BiDi injection!)
-    println!("============================================================");
-    println!("UNSIGNED RELEASE REVIEW ({})", sanitize_terminal_str(&opts.input.display().to_string()));
-    println!("  Action:      {}", sanitize_terminal_str(&prop.action));
-    println!(
-        "  Created by:  {} at {}",
-        sanitize_terminal_str(&prop.created_by),
-        sanitize_terminal_str(&prop.created_at)
-    );
-    println!("  Base URL:    {}", sanitize_terminal_str(&base_url));
-    if let Some(ref srv) = validated_server_override {
-        println!("  Push Server: {}", sanitize_terminal_str(srv));
-        if srv.trim_end_matches('/') != base_url.trim_end_matches('/') {
-            eprintln!("  WARNING: --server differs from proposal base_url!");
-        }
-    }
-    println!("  Index rev:   {}", prop.index_payload.revision);
-    println!(
-        "  Installer:   {}",
-        sanitize_terminal_str(
-            prop.index_payload
-                .installer
-                .as_deref()
-                .unwrap_or("(none)")
-        )
-    );
-    if let Some(ref isha) = prop.index_payload.installer_sha256 {
-        println!("  Inst SHA256: {isha}");
-    }
-    println!(
-        "  Index packs: {}",
-        if prop.index_payload.packs.is_empty() {
-            "(none)".to_string()
-        } else {
-            prop.index_payload
-                .packs
-                .iter()
-                .map(|p| {
-                    let vs: Vec<String> = p
-                        .variants
-                        .iter()
-                        .map(|(vn, vi)| {
-                            let host = url::Url::parse(&vi.url)
-                                .ok()
-                                .and_then(|u| u.host_str().map(ToString::to_string))
-                                .unwrap_or_else(|| "?".into());
-                            format!(
-                                "{}({}f@{})",
-                                sanitize_terminal_str(vn),
-                                vi.files,
-                                sanitize_terminal_str(&host)
-                            )
-                        })
-                        .collect();
-                    format!("{} [{}]", sanitize_terminal_str(&p.name), vs.join(", "))
-                })
-                .collect::<Vec<_>>()
-                .join("; ")
-        }
-    );
-    println!(
-        "  Signing key: {}",
-        opts.signers
-            .iter()
-            .map(|s| format!(
-                "{} ({})",
-                sanitize_terminal_str(s.label.as_deref().unwrap_or("unlabeled")),
-                &s.key_id[..12]
-            ))
-            .collect::<Vec<_>>()
-            .join(", ")
-    );
-    println!("------------------------------------------------------------");
 
     // Build verification keyset (explicit --pub keys + local signer public keys)
     let mut verify_keys = opts.trusted_keys.clone();
@@ -1355,6 +1318,246 @@ pub fn run_sign_proposal(opts: SignProposalOptions<'_>) -> Result<(), String> {
             .max_redirects(0)
             .build(),
     );
+
+    // Fetch & cryptographically verify live packs/index.json when --server is provided so a
+    // compromised server cannot sneak installer/launcher-bundle/other-pack tampering into index_payload.
+    let mut sensitive_index_change = false;
+    let mut index_diff_warnings: Vec<String> = Vec::new();
+    let live_index: Option<IndexPayload> = if let Some(srv) = validated_server_override.as_deref() {
+        let idx_url = format!("{}/packs/index.json", srv.trim_end_matches('/'));
+        match agent.get(&idx_url).call() {
+            Ok(mut r) if r.status().as_u16() == 200 => {
+                match r.body_mut().read_json::<crate::crypto::SignedEnvelope>() {
+                    Ok(env) => match verify_envelope(&env, CTX_INDEX, &verify_keys) {
+                        Ok((bytes, _kid)) => match serde_json::from_slice::<IndexPayload>(&bytes) {
+                            Ok(parsed) => Some(parsed),
+                            Err(e) => {
+                                sensitive_index_change = true;
+                                index_diff_warnings.push(format!(
+                                    "live packs/index.json JSON parse failed ({e}); cannot verify untouched index entries"
+                                ));
+                                None
+                            }
+                        },
+                        Err(e) => {
+                            sensitive_index_change = true;
+                            index_diff_warnings.push(format!(
+                                "live packs/index.json signature NOT verified ({e}); pass --pub packsync-keys.json to verify"
+                            ));
+                            None
+                        }
+                    },
+                    Err(e) => {
+                        sensitive_index_change = true;
+                        index_diff_warnings.push(format!(
+                            "live packs/index.json envelope parse failed ({e})"
+                        ));
+                        None
+                    }
+                }
+            }
+            Ok(r) if r.status().as_u16() == 404 => None,
+            Ok(r) => {
+                index_diff_warnings.push(format!(
+                    "live packs/index.json returned HTTP {}; skipping live index diff",
+                    r.status().as_u16()
+                ));
+                None
+            }
+            Err(e) => {
+                index_diff_warnings.push(format!(
+                    "could not fetch live packs/index.json ({e}); skipping live index diff"
+                ));
+                None
+            }
+        }
+    } else {
+        None
+    };
+
+    if let Some(ref live) = live_index {
+        if prop.index_payload.installer != live.installer
+            || prop.index_payload.installer_sha256 != live.installer_sha256
+        {
+            sensitive_index_change = true;
+            index_diff_warnings.push(format!(
+                "INSTALLER CHANGED: live={} (sha256={}) -> proposal={} (sha256={})",
+                sanitize_terminal_str(live.installer.as_deref().unwrap_or("(none)")),
+                sanitize_terminal_str(live.installer_sha256.as_deref().unwrap_or("(none)")),
+                sanitize_terminal_str(prop.index_payload.installer.as_deref().unwrap_or("(none)")),
+                sanitize_terminal_str(prop.index_payload.installer_sha256.as_deref().unwrap_or("(none)")),
+            ));
+        }
+
+        let touched_packs: HashSet<&str> = prop.manifests.iter().map(|m| m.pack.as_str()).collect();
+        let removed_packs: HashSet<&str> = prop.removed_packs.iter().map(String::as_str).collect();
+        let live_by_name: HashMap<&str, &IndexPackInfo> =
+            live.packs.iter().map(|p| (p.name.as_str(), p)).collect();
+        let prop_by_name: HashMap<&str, &IndexPackInfo> = prop
+            .index_payload
+            .packs
+            .iter()
+            .map(|p| (p.name.as_str(), p))
+            .collect();
+
+        for (pname, live_p) in &live_by_name {
+            match prop_by_name.get(pname) {
+                None => {
+                    if !removed_packs.contains(pname) {
+                        sensitive_index_change = true;
+                        index_diff_warnings.push(format!(
+                            "UNLISTED PACK DROPPED FROM INDEX: '{}' was in live index.json but omitted from proposal without being in removed_packs",
+                            sanitize_terminal_str(pname)
+                        ));
+                    }
+                }
+                Some(prop_p) => {
+                    if !touched_packs.contains(pname) {
+                        let live_val = serde_json::to_value(live_p).ok();
+                        let prop_val = serde_json::to_value(prop_p).ok();
+                        if live_val != prop_val {
+                            sensitive_index_change = true;
+                            index_diff_warnings.push(format!(
+                                "UNTOUCHED PACK MODIFIED IN INDEX: '{}' has no manifest in this proposal, yet its index.json entry changed!",
+                                sanitize_terminal_str(pname)
+                            ));
+                        }
+                    } else {
+                        for (vn, prop_vi) in &prop_p.variants {
+                            let live_vi = live_p.variants.get(vn);
+                            if live_vi.and_then(|v| v.mrpack.as_ref()) != prop_vi.mrpack.as_ref()
+                                || live_vi.and_then(|v| v.mrpack_sha256.as_ref())
+                                    != prop_vi.mrpack_sha256.as_ref()
+                            {
+                                index_diff_warnings.push(format!(
+                                    "LAUNCHER BUNDLE CHANGED ({}/{} mrpack): url={} sha256={}",
+                                    sanitize_terminal_str(pname),
+                                    sanitize_terminal_str(vn),
+                                    sanitize_terminal_str(prop_vi.mrpack.as_deref().unwrap_or("(none)")),
+                                    sanitize_terminal_str(prop_vi.mrpack_sha256.as_deref().unwrap_or("(none)")),
+                                ));
+                            }
+                            if live_vi.and_then(|v| v.prism.as_ref()) != prop_vi.prism.as_ref()
+                                || live_vi.and_then(|v| v.prism_sha256.as_ref())
+                                    != prop_vi.prism_sha256.as_ref()
+                            {
+                                index_diff_warnings.push(format!(
+                                    "LAUNCHER BUNDLE CHANGED ({}/{} prism): url={} sha256={}",
+                                    sanitize_terminal_str(pname),
+                                    sanitize_terminal_str(vn),
+                                    sanitize_terminal_str(prop_vi.prism.as_deref().unwrap_or("(none)")),
+                                    sanitize_terminal_str(prop_vi.prism_sha256.as_deref().unwrap_or("(none)")),
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for pname in prop_by_name.keys() {
+            if !live_by_name.contains_key(pname) && !touched_packs.contains(pname) {
+                sensitive_index_change = true;
+                index_diff_warnings.push(format!(
+                    "UNLISTED PACK ADDED TO INDEX: '{}' is in index_payload without a manifest in this proposal",
+                    sanitize_terminal_str(pname)
+                ));
+            }
+        }
+    }
+
+    // Print transparent human-readable review (sanitized against terminal escape & BiDi injection!)
+    println!("============================================================");
+    println!("UNSIGNED RELEASE REVIEW ({})", sanitize_terminal_str(&opts.input.display().to_string()));
+    println!("  Action:      {}", sanitize_terminal_str(&prop.action));
+    println!(
+        "  Created by:  {} at {}",
+        sanitize_terminal_str(&prop.created_by),
+        sanitize_terminal_str(&prop.created_at)
+    );
+    println!("  Base URL:    {}", sanitize_terminal_str(&base_url));
+    if let Some(ref srv) = validated_server_override {
+        println!("  Push Server: {}", sanitize_terminal_str(srv));
+        if srv.trim_end_matches('/') != base_url.trim_end_matches('/') {
+            eprintln!("  WARNING: --server differs from proposal base_url!");
+        }
+    } else {
+        println!("  Live diff:   (pass --server <url> to verify & diff against live index.json and manifests)");
+    }
+    println!(
+        "  Index rev:   {}{}",
+        prop.index_payload.revision,
+        live_index
+            .as_ref()
+            .map(|l| format!(" (live rev {})", l.revision))
+            .unwrap_or_default()
+    );
+    if let Some(ref exp) = prop.index_payload.expires {
+        println!("  Index exp:   {}", sanitize_terminal_str(exp));
+    }
+    println!(
+        "  Installer:   {}",
+        sanitize_terminal_str(
+            prop.index_payload
+                .installer
+                .as_deref()
+                .unwrap_or("(none)")
+        )
+    );
+    if let Some(ref isha) = prop.index_payload.installer_sha256 {
+        println!("  Inst SHA256: {isha}");
+    }
+    if prop.index_payload.packs.is_empty() {
+        println!("  Index packs: (none)");
+    } else {
+        println!("  Index packs ({}):", prop.index_payload.packs.len());
+        for p in &prop.index_payload.packs {
+            println!(
+                "    * {} (mc: {}, loader: {})",
+                sanitize_terminal_str(&p.name),
+                sanitize_terminal_str(p.minecraft.as_deref().unwrap_or("-")),
+                sanitize_terminal_str(p.loader.as_deref().unwrap_or("-")),
+            );
+            for (vn, vi) in &p.variants {
+                println!(
+                    "        - {} ({} files, {} bytes) -> {}",
+                    sanitize_terminal_str(vn),
+                    vi.files,
+                    vi.bytes,
+                    sanitize_terminal_str(&vi.url),
+                );
+                if let Some(ref mr) = vi.mrpack {
+                    println!(
+                        "            mrpack: {} (sha256:{})",
+                        sanitize_terminal_str(mr),
+                        sanitize_terminal_str(vi.mrpack_sha256.as_deref().unwrap_or("none")),
+                    );
+                }
+                if let Some(ref pr) = vi.prism {
+                    println!(
+                        "            prism:  {} (sha256:{})",
+                        sanitize_terminal_str(pr),
+                        sanitize_terminal_str(vi.prism_sha256.as_deref().unwrap_or("none")),
+                    );
+                }
+            }
+        }
+    }
+    for w in &index_diff_warnings {
+        eprintln!("  WARNING: {w}");
+    }
+    println!(
+        "  Signing key: {}",
+        opts.signers
+            .iter()
+            .map(|s| format!(
+                "{} ({})",
+                sanitize_terminal_str(s.label.as_deref().unwrap_or("unlabeled")),
+                &s.key_id[..12]
+            ))
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
+    println!("------------------------------------------------------------");
 
     for m in &prop.manifests {
         let mut modrinth_cnt = 0usize;
@@ -1382,6 +1585,12 @@ pub fn run_sign_proposal(opts: SignProposalOptions<'_>) -> Result<(), String> {
             } else {
                 format!(", OTHER HOSTS: {:?}", other_hosts)
             }
+        );
+        let clean_display: Vec<String> = m.payload.clean.iter().map(|c| sanitize_terminal_str(c)).collect();
+        println!(
+            "    Clean: [{}] | Expires: {}",
+            clean_display.join(", "),
+            sanitize_terminal_str(m.payload.expires.as_deref().unwrap_or("(none)"))
         );
 
         // Fetch existing live manifest from explicit --server and VERIFY its Ed25519+ML-DSA-87 signature before diffing
@@ -1443,6 +1652,26 @@ pub fn run_sign_proposal(opts: SignProposalOptions<'_>) -> Result<(), String> {
                 &f.sha256[..12]
             );
         }
+        if let Some(ref prev) = old_mf {
+            let old_urls: HashMap<&str, (&str, &str)> = prev
+                .files
+                .iter()
+                .map(|f| (f.path.as_str(), (f.sha256.as_str(), f.url.as_str())))
+                .collect();
+            for f in &m.payload.files {
+                if let Some(&(old_sha, old_url)) = old_urls.get(f.path.as_str())
+                    && old_sha == f.sha256
+                    && old_url != f.url
+                {
+                    println!(
+                        "      ~ {}  [URL CHANGED: {} -> {}]",
+                        sanitize_terminal_str(&f.path),
+                        sanitize_terminal_str(old_url),
+                        sanitize_terminal_str(&f.url),
+                    );
+                }
+            }
+        }
         for p in &removed {
             println!("      - {}", sanitize_terminal_str(p));
         }
@@ -1464,6 +1693,13 @@ pub fn run_sign_proposal(opts: SignProposalOptions<'_>) -> Result<(), String> {
         println!("  Removed packs: {}", rp.join(", "));
     }
     println!("============================================================");
+
+    if sensitive_index_change && opts.yes && !opts.allow_index_changes {
+        return Err(
+            "refusing to auto-sign (--yes) because sensitive/unlisted packs/index.json changes were detected; review warnings above and re-run interactively or pass --allow-index-changes"
+                .into(),
+        );
+    }
 
     if !opts.yes {
         print!("Sign this release with Ed25519 + ML-DSA-87? [y/N]: ");
@@ -1575,7 +1811,7 @@ pub fn export_unsigned_unpublish(
     public_base_url: &str,
     actor_user: &str,
 ) -> Result<ExportUnsignedResponse, String> {
-    if !PACK_RE.is_match(pack_name) {
+    if !is_valid_pack_name(pack_name) {
         return Err(format!("Invalid pack name '{pack_name}'"));
     }
     let packs_dir = data_dir.join("packs");

@@ -7,14 +7,27 @@ use std::sync::LazyLock;
 
 pub static SHA256_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[0-9a-f]{64}$").unwrap());
 pub static PACK_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^[a-z0-9][a-z0-9._-]*$").unwrap());
+    LazyLock::new(|| Regex::new(r"^[a-z0-9]([a-z0-9._-]{0,62}[a-z0-9_-])?$").unwrap());
 pub static VARIANT_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^[a-z0-9][a-z0-9_-]*$").unwrap());
+    LazyLock::new(|| Regex::new(r"^[a-z0-9][a-z0-9_-]{0,63}$").unwrap());
 
 const WIN_RESERVED: &[&str] = &[
     "con", "prn", "aux", "nul", "com1", "com2", "com3", "com4", "com5", "com6", "com7", "com8",
     "com9", "lpt1", "lpt2", "lpt3", "lpt4", "lpt5", "lpt6", "lpt7", "lpt8", "lpt9",
 ];
+
+fn is_win_reserved(name: &str) -> bool {
+    let stem = name.split('.').next().unwrap_or("").to_ascii_lowercase();
+    WIN_RESERVED.contains(&stem.as_str())
+}
+
+pub fn is_valid_pack_name(name: &str) -> bool {
+    PACK_RE.is_match(name) && !is_win_reserved(name)
+}
+
+pub fn is_valid_variant_name(name: &str) -> bool {
+    VARIANT_RE.is_match(name) && !is_win_reserved(name)
+}
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct PackConfig {
@@ -144,7 +157,7 @@ pub fn resolve_variants(pack: &PackConfig) -> Result<BTreeMap<String, ResolvedVa
         raw.insert("full".to_string(), VariantConfig::default());
     }
     for name in raw.keys() {
-        if !VARIANT_RE.is_match(name) {
+        if !is_valid_variant_name(name) {
             return Err(format!("bad variant name '{name}'"));
         }
     }
@@ -441,6 +454,20 @@ mod tests {
         assert!(check_path("mods/del\x7f.jar").is_err());
         assert!(check_path("mods/csi\u{009b}2J.jar").is_err());
         assert!(check_path("mods/bidi\u{202e}jar.exe").is_err());
+    }
+
+    #[test]
+    fn pack_and_variant_name_rules() {
+        assert!(is_valid_pack_name("survival-1.21.1"));
+        assert!(is_valid_pack_name("a"));
+        assert!(!is_valid_pack_name("foo."));
+        assert!(!is_valid_pack_name("con"));
+        assert!(!is_valid_pack_name("nul.pack"));
+        assert!(!is_valid_pack_name(&"a".repeat(65)));
+        assert!(is_valid_variant_name("full"));
+        assert!(!is_valid_variant_name("aux"));
+        assert!(!is_valid_variant_name("com1"));
+        assert!(!is_valid_variant_name(&"v".repeat(65)));
     }
 
     #[test]

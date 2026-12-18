@@ -19,7 +19,7 @@ services:
       OIDC_REQUIRED_GROUP: packsync-maintainers
       OIDC_GROUPS_CLAIM: groups
       SESSION_SECRET: ${SESSION_SECRET}
-      # Optional: enforce per-user signing key binding ("alice=<key_id>,bob=<key_id>" or Authentik sub=<key_id>)
+      # Optional: enforce per-user signing key binding (prefer immutable Authentik sub=<key_id> over mutable username)
       # PACKSYNC_KEY_BINDINGS: ${PACKSYNC_KEY_BINDINGS:-}
     volumes:
       - ../../data:/data
