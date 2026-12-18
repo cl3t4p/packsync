@@ -101,8 +101,8 @@ pub struct ReleasePreview {
 }
 
 const MAX_BUNDLE_ENTRIES: usize = 20_000;
-const MAX_META_ENTRY_BYTES: u64 = 32 * 1024 * 1024; // 32 MiB for bundle.json / index.json / manifest.json
-const MAX_TOTAL_META_RAM_BYTES: u64 = 64 * 1024 * 1024; // 64 MiB cumulative RAM cap across all JSON metadata entries
+const MAX_META_ENTRY_BYTES: u64 = 16 * 1024 * 1024; // 16 MiB for bundle.json / index.json / manifest.json
+const MAX_TOTAL_META_RAM_BYTES: u64 = 32 * 1024 * 1024; // 32 MiB cumulative RAM cap across all JSON metadata entries
 const MAX_BLOB_ENTRY_BYTES: u64 = 512 * 1024 * 1024; // 512 MiB per blob or aux file
 const MAX_TOTAL_UNCOMPRESSED_BYTES: u64 = 2 * 1024 * 1024 * 1024; // 2 GiB total decompressed cap
 
@@ -910,6 +910,66 @@ fn verify_bundle_reader<R: Read + Seek>(
     })
 }
 
+/// Removes any valid pack or variant directory under `data/packs/` that is no longer present in the
+/// committed signed `index_payload`, ensuring omitted `removed_packs`/`removed_variants` never leave
+/// orphaned manifests served publicly or pinning blobs against GC.
+fn prune_orphaned_pack_dirs(packs_dir: &Path, index_payload: &IndexPayload) -> Result<(), String> {
+    if !packs_dir.is_dir() {
+        return Ok(());
+    }
+    let active_packs: HashMap<&str, &BTreeMap<String, IndexVariantInfo>> = index_payload
+        .packs
+        .iter()
+        .map(|p| (p.name.as_str(), &p.variants))
+        .collect();
+
+    let mut removed_top = false;
+    for entry in fs::read_dir(packs_dir).map_err(|e| format!("read {}: {e}", packs_dir.display()))? {
+        let entry = entry.map_err(|e| format!("read dir entry: {e}"))?;
+        let ppath = entry.path();
+        if !ppath.is_dir() {
+            continue;
+        }
+        let pname = entry.file_name().to_string_lossy().into_owned();
+        if !is_valid_pack_name(&pname) {
+            continue;
+        }
+        match active_packs.get(pname.as_str()) {
+            None => {
+                fs::remove_dir_all(&ppath)
+                    .map_err(|e| format!("prune orphaned pack '{pname}': {e}"))?;
+                removed_top = true;
+            }
+            Some(variants) => {
+                let mut removed_var = false;
+                for ventry in fs::read_dir(&ppath).map_err(|e| format!("read {}: {e}", ppath.display()))? {
+                    let ventry = ventry.map_err(|e| format!("read dir entry: {e}"))?;
+                    let vpath = ventry.path();
+                    if !vpath.is_dir() {
+                        continue;
+                    }
+                    let vname = ventry.file_name().to_string_lossy().into_owned();
+                    if !is_valid_variant_name(&vname) {
+                        continue;
+                    }
+                    if !variants.contains_key(&vname) {
+                        fs::remove_dir_all(&vpath)
+                            .map_err(|e| format!("prune orphaned variant '{pname}/{vname}': {e}"))?;
+                        removed_var = true;
+                    }
+                }
+                if removed_var {
+                    let _ = fsync_dir(&ppath);
+                }
+            }
+        }
+    }
+    if removed_top {
+        let _ = fsync_dir(packs_dir);
+    }
+    Ok(())
+}
+
 fn apply_bundle_reader<R: Read + Seek>(
     z: &mut ZipArchive<R>,
     data_dir: &Path,
@@ -1050,6 +1110,8 @@ fn apply_bundle_reader<R: Read + Seek>(
             let _ = fsync_dir(&packs_dir);
         }
     }
+
+    prune_orphaned_pack_dirs(&packs_dir, &verified.index_payload)?;
 
     // 5. Write signed packs/index.json and regenerate static data/index.html
     atomic_write_json(&packs_dir.join("index.json"), &verified.index_envelope)?;
@@ -1341,6 +1403,7 @@ pub fn apply_commit_request(
             let _ = fsync_dir(&packs_dir);
         }
     }
+    prune_orphaned_pack_dirs(&packs_dir, &index_payload)?;
     atomic_write_json(&packs_dir.join("index.json"), &req.index_envelope)?;
     let key_id_vec: Vec<String> = key_ids.into_iter().collect();
     let idx_val = serde_json::to_value(&index_payload).unwrap();
@@ -2390,5 +2453,40 @@ mod tests {
         }
         let err = preview_psbundle(&cur.into_inner(), dir.path(), &[pk], None).unwrap_err();
         assert!(err.contains("updated manifest was omitted"), "got: {err}");
+    }
+
+    #[test]
+    fn apply_prunes_orphaned_pack_omitted_from_removed_packs() {
+        let dir = tempfile::tempdir().unwrap();
+        let kp = HybridKeyPair::generate(Some("test".into())).unwrap();
+        let pk = kp.to_public().unwrap();
+        let b1 = make_signed_bundle(&kp, "publish", &[], true, None);
+        apply_psbundle(&b1, dir.path(), &[pk.clone()], None, "alice", "test").unwrap();
+        assert!(dir.path().join("packs/demo/full/manifest.json").is_file());
+
+        // Publish rev 2 index dropping "demo" WITHOUT listing it in removed_packs
+        let now = Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true);
+        let idx = IndexPayload {
+            schema: 2,
+            revision: 2,
+            generated: now.clone(),
+            expires: None,
+            installer: None,
+            installer_sha256: None,
+            packs: vec![],
+        };
+        let idx_env = sign_envelope(&serde_json::to_vec_pretty(&idx).unwrap(), CTX_INDEX, &[&kp]).unwrap();
+        let req = PublishCommitRequest {
+            action: "unpublish".into(),
+            index_envelope: idx_env,
+            manifests: vec![],
+            removed_variants: vec![],
+            removed_packs: vec![],
+        };
+        apply_commit_request(req, dir.path(), &[pk], None, "alice", "test").unwrap();
+        assert!(
+            !dir.path().join("packs/demo").exists(),
+            "orphaned pack directory should be pruned when absent from signed index.json"
+        );
     }
 }

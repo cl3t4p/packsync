@@ -28,8 +28,8 @@
    OIDC_REQUIRED_GROUP=packsync-maintainers
    OIDC_GROUPS_CLAIM=groups
    SESSION_SECRET=<openssl rand -hex 32>
-   # Optional: bind maintainers to specific signing key IDs (prefer immutable Authentik `sub` over username):
-   # PACKSYNC_KEY_BINDINGS=<your_authentik_sub>=<your_key_id>,<friend1_sub>=<friend1_key_id>
+   # Optional: bind maintainers to specific signing key IDs (always use the `sub:` prefix for immutable Authentik subjects):
+   # PACKSYNC_KEY_BINDINGS=sub:<your_authentik_sub>=<your_key_id>,sub:<friend1_sub>=<friend1_key_id>
    ```
 
 5. **Multi-maintainer workflow (zero private keys on the server):**

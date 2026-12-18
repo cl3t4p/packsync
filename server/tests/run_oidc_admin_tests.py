@@ -220,6 +220,7 @@ def start_server(
     idp: MockAuthentikIdP,
     key_bindings: str | None = None,
     allow_key_management: bool = False,
+    extra_args: list[str] | None = None,
 ):
     cmd = [
         str(SRV), "serve",
@@ -238,6 +239,8 @@ def start_server(
         cmd += ["--key-bindings", key_bindings]
     if allow_key_management:
         cmd += ["--allow-key-management"]
+    if extra_args:
+        cmd += extra_args
     proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     for _ in range(60):
         try:
@@ -1481,6 +1484,75 @@ def main():
         finally:
             fake404_rb_srv.shutdown()
             fake404_rb_srv.server_close()
+
+        # 14d. /admin CSP restricts img-src to cdn.modrinth.com, and CLI tokens cannot read key_bindings in /api/admin/status
+        idp.next_user = {"sub": "bob-sub", "preferred_username": "bob", "email": "bob@example.com", "groups": ["packsync-maintainers"]}
+        _, op_bob3 = make_opener()
+        st_l3, _, _ = oidc_login(op_bob3, base)
+        assert st_l3 in (302, 307), st_l3
+        st_m3, _, me_b3 = req_raw(op_bob3, f"{base}/api/admin/me")
+        assert st_m3 == 200, st_m3
+        csrf_bob3 = json.loads(me_b3)["csrf_token"]
+        st_adm_csp, hdrs_adm_csp, _ = req_raw(op_bob3, f"{base}/admin")
+        assert st_adm_csp == 200, st_adm_csp
+        csp_val = hdrs_adm_csp.get("content-security-policy", "")
+        assert "img-src 'self' https://cdn.modrinth.com data:" in csp_val, csp_val
+
+        st_st_web, _, b_st_web = req_raw(op_bob3, f"{base}/api/admin/status")
+        assert st_st_web == 200 and len(json.loads(b_st_web).get("key_bindings", {})) >= 2, b_st_web
+        st_tok_s, _, b_tok_s = req_raw(
+            op_bob3, f"{base}/api/admin/tokens", method="POST",
+            data=json.dumps({"label": "status-scope-test", "ttl_mins": 10}).encode(),
+            headers={"Content-Type": "application/json", "X-CSRF-Token": csrf_bob3},
+        )
+        assert st_tok_s == 200, (st_tok_s, b_tok_s)
+        tok_s = json.loads(b_tok_s)["token"]
+        st_st_cli, _, b_st_cli = req_raw(
+            op_anon, f"{base}/api/admin/status",
+            headers={"Authorization": f"Bearer {tok_s}"},
+        )
+        assert st_st_cli == 200 and json.loads(b_st_cli).get("key_bindings") == {}, b_st_cli
+
+        # 14e. In-app per-IP rate limiting + trust-proxy header handling
+        srv.terminate()
+        srv.wait(timeout=5)
+        port_rl = free_port()
+        base_rl = f"http://127.0.0.1:{port_rl}"
+        srv = start_server(
+            data, port_rl, pub_bundle, idp,
+            key_bindings=f"sub:alice-sub={alice_kid},sub:bob-sub={bob_kid}",
+            extra_args=["--auth-rate-limit", "3", "--admin-rate-limit", "4"],
+        )
+        # Without --trust-proxy, X-Forwarded-For / X-Real-IP MUST be ignored (4th request hits 429)
+        for idx_rl in range(3):
+            st_r, _, _ = req_raw(
+                op_no_redir, f"{base_rl}/auth/login",
+                headers={"X-Real-IP": f"203.0.113.{idx_rl + 1}"},
+            )
+            assert st_r in (302, 307), (idx_rl, st_r)
+        st_429, hdrs_429, _ = req_raw(
+            op_no_redir, f"{base_rl}/auth/login",
+            headers={"X-Real-IP": "203.0.113.99"},
+        )
+        assert st_429 == 429 and int(hdrs_429.get("retry-after", "0")) >= 1, (st_429, hdrs_429)
+
+        # With --trust-proxy enabled from loopback, distinct X-Real-IP clients get isolated buckets
+        srv.terminate()
+        srv.wait(timeout=5)
+        port_rl2 = free_port()
+        base_rl2 = f"http://127.0.0.1:{port_rl2}"
+        srv = start_server(
+            data, port_rl2, pub_bundle, idp,
+            key_bindings=f"sub:alice-sub={alice_kid},sub:bob-sub={bob_kid}",
+            extra_args=["--trust-proxy", "--auth-rate-limit", "2"],
+        )
+        for _ in range(2):
+            st_a, _, _ = req_raw(op_no_redir, f"{base_rl2}/auth/login", headers={"X-Real-IP": "198.51.100.1"})
+            assert st_a in (302, 307), st_a
+        st_a3, _, _ = req_raw(op_no_redir, f"{base_rl2}/auth/login", headers={"X-Real-IP": "198.51.100.1"})
+        assert st_a3 == 429, st_a3
+        st_b1, _, _ = req_raw(op_no_redir, f"{base_rl2}/auth/login", headers={"X-Real-IP": "198.51.100.2"})
+        assert st_b1 in (302, 307), st_b1
 
         print("\nALL 14 OIDC + ADMIN UI + PACK BUILDER + FTS5 + KEY MGMT + SECURITY REGRESSION TESTS PASSED!")
     finally:

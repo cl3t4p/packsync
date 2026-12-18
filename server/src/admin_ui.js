@@ -12,6 +12,15 @@ function safeUrl(u, allowMailto = false) {
   if (allowMailto && /^mailto:/i.test(trimmed)) return trimmed;
   return null;
 }
+function safeModrinthCdnUrl(u) {
+  const clean = safeUrl(u, false);
+  if (!clean) return null;
+  try {
+    const parsed = new URL(clean);
+    if (parsed.protocol === 'https:' && parsed.hostname === 'cdn.modrinth.com') return clean;
+  } catch {}
+  return null;
+}
 function fmtBytes(n) {
   if (n >= 1e9) return (n / 1e9).toFixed(2) + ' GB';
   if (n >= 1e6) return (n / 1e6).toFixed(1) + ' MB';
@@ -1148,16 +1157,31 @@ function sanitizeHtmlToFragment(dirtyHtml) {
         el.setAttribute('rel', 'noopener noreferrer');
       }
     } else if (tag === 'IMG') {
-      const src = safeUrl(node.getAttribute('src'), false);
-      if (!src) return null;
-      el.setAttribute('src', src);
-      el.setAttribute('loading', 'lazy');
-      if (node.hasAttribute('alt')) el.setAttribute('alt', node.getAttribute('alt'));
-      if (node.hasAttribute('title')) el.setAttribute('title', node.getAttribute('title'));
-      const w = node.getAttribute('width');
-      if (w && /^\d+(px|%)?$/.test(w.trim())) el.setAttribute('width', w.trim());
-      const h = node.getAttribute('height');
-      if (h && /^\d+(px|%)?$/.test(h.trim())) el.setAttribute('height', h.trim());
+      const rawSrc = node.getAttribute('src');
+      const cdnSrc = safeModrinthCdnUrl(rawSrc);
+      if (cdnSrc) {
+        el.setAttribute('src', cdnSrc);
+        el.setAttribute('loading', 'lazy');
+        if (node.hasAttribute('alt')) el.setAttribute('alt', node.getAttribute('alt'));
+        if (node.hasAttribute('title')) el.setAttribute('title', node.getAttribute('title'));
+        const w = node.getAttribute('width');
+        if (w && /^\d+(px|%)?$/.test(w.trim())) el.setAttribute('width', w.trim());
+        const h = node.getAttribute('height');
+        if (h && /^\d+(px|%)?$/.test(h.trim())) el.setAttribute('height', h.trim());
+      } else {
+        // Do not auto-load third-party HTTPS images in /admin (prevents IP beacons & LAN probing)
+        const extSrc = safeUrl(rawSrc, false);
+        if (!extSrc) return null;
+        let host = 'external';
+        try { host = new URL(extSrc).hostname || host; } catch {}
+        const alt = (node.getAttribute('alt') || '').trim();
+        const link = document.createElement('a');
+        link.setAttribute('href', extSrc);
+        link.setAttribute('target', '_blank');
+        link.setAttribute('rel', 'noopener noreferrer');
+        link.textContent = alt ? `[External image: ${alt} (${host})]` : `[External image: ${host}]`;
+        return link;
+      }
     }
     const align = (node.getAttribute('align') || '').toLowerCase();
     if (['left', 'center', 'right'].includes(align)) el.style.textAlign = align;
@@ -1353,7 +1377,7 @@ async function searchModrinth() {
     }
     box.innerHTML = hits.map(h => `
       <div class="mr-item" data-action="open-modrinth-modal" data-project-id="${esc(h.project_id)}" data-title="${esc(h.title || '')}" data-author="${esc(h.author || '')}">
-        <img class="mr-icon" src="${esc(safeUrl(h.icon_url) || '')}" alt="">
+        <img class="mr-icon" src="${esc(safeModrinthCdnUrl(h.icon_url) || '')}" alt="">
         <div class="mr-meta">
           <div class="mr-title">
             <span>${esc(h.title)}</span>
@@ -1427,7 +1451,7 @@ async function openModrinthModal(projectId, fallbackTitle, author) {
 
     bodyEl.innerHTML = `
       <div class="mr-modal-head">
-        <img class="mr-icon" src="${esc(safeUrl(proj.icon_url) || '')}" alt="">
+        <img class="mr-icon" src="${esc(safeModrinthCdnUrl(proj.icon_url) || '')}" alt="">
         <div style="flex:1;min-width:0">
           <div class="muted" style="margin-bottom:0.35rem">${esc(proj.description || '')}</div>
           <div class="chip-wrap">

@@ -111,7 +111,7 @@ public final class Sync {
 
     static boolean isWindowsReservedName(String name) {
         if (name == null || name.isEmpty()) return false;
-        String stem = name.split("\\.", 2)[0].toLowerCase(Locale.ROOT);
+        String stem = name.split("\\.", 2)[0].stripTrailing().toLowerCase(Locale.ROOT);
         return WIN_RESERVED.contains(stem);
     }
 
@@ -713,8 +713,7 @@ public final class Sync {
                 if (Character.isISOControl(c) || bidi || "<>\"|?*".indexOf(c) >= 0)
                     throw new IllegalArgumentException("Disallowed control or Windows-invalid character in '" + rel + "'");
             }
-            String stem = seg.split("\\.", 2)[0].toLowerCase(Locale.ROOT);
-            if (WIN_RESERVED.contains(stem))
+            if (isWindowsReservedName(seg))
                 throw new IllegalArgumentException("Windows reserved name in '" + rel + "'");
         }
         Path normBase = base.toAbsolutePath().normalize();

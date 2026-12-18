@@ -19,8 +19,10 @@ services:
       OIDC_REQUIRED_GROUP: packsync-maintainers
       OIDC_GROUPS_CLAIM: groups
       SESSION_SECRET: ${SESSION_SECRET}
-      # Optional: enforce per-user signing key binding (prefer immutable Authentik sub=<key_id> over mutable username)
-      # PACKSYNC_KEY_BINDINGS: ${PACKSYNC_KEY_BINDINGS:-}
+      # Trust X-Real-IP / rightmost X-Forwarded-For from host reverse proxy (container port is bound strictly to 127.0.0.1)
+      PACKSYNC_TRUST_PROXY: "true"
+      # Optional: enforce per-user signing key binding (always prefix with immutable Authentik `sub:` over mutable username)
+      # PACKSYNC_KEY_BINDINGS: sub:<authentik_sub>=<key_id>
     volumes:
       - ../../data:/data
       - ../../packsync-keys.json:/config/packsync-keys.json:ro
@@ -31,5 +33,5 @@ services:
       - no-new-privileges:true
     cap_drop:
       - ALL
-    mem_limit: 512m
+    mem_limit: 1g
     pids_limit: 128

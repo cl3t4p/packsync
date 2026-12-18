@@ -22,8 +22,9 @@ packs.nocturn9x.space {
         -X-Powered-By
     }
 
-    # Optional: if built with github.com/mholt/caddy-ratelimit (xcaddy), uncomment to
-    # enforce per-IP rate limits on auth and admin endpoints:
+    # Defense-in-depth reverse-proxy rate limiting (packsync-srv ALSO enforces built-in
+    # per-IP rate limits on /auth/*, /admin, and /api/admin/*). If built with
+    # github.com/mholt/caddy-ratelimit (xcaddy), uncomment to also rate-limit at the edge:
     # rate_limit {
     #     zone packsync_auth {
     #         match {
@@ -55,8 +56,11 @@ packs.nocturn9x.space {
         path_regexp ^(/|/packs/index\.json|/packsync-installer\.jar|/packs/[a-z0-9][a-z0-9._-]*/[a-z0-9][a-z0-9_-]*/(manifest\.json|pack\.mrpack|prism\.zip))$
         not method GET HEAD
     }
-    @public_catalog {
-        path_regexp ^(/|/packs/index\.json|/packsync-installer\.jar|/packs/[a-z0-9][a-z0-9._-]*/[a-z0-9][a-z0-9_-]*/(manifest\.json|pack\.mrpack|prism\.zip))$
+    @public_catalog_text {
+        path_regexp ^(/|/packs/index\.json|/packs/[a-z0-9][a-z0-9._-]*/[a-z0-9][a-z0-9_-]*/manifest\.json)$
+    }
+    @public_catalog_archives {
+        path_regexp ^(/packsync-installer\.jar|/packs/[a-z0-9][a-z0-9._-]*/[a-z0-9][a-z0-9_-]*/(pack\.mrpack|prism\.zip))$
     }
     @auth_and_ui {
         path_regexp ^/(auth/|admin(/app\.js)?$)
@@ -91,10 +95,22 @@ packs.nocturn9x.space {
         }
     }
 
-    # 3. Public signed manifests, index, landing page, installer, and launcher bundles
-    handle @public_catalog {
+    # 3a. Public signed manifests, index, and landing page (compressed)
+    handle @public_catalog_text {
         encode zstd gzip
         reverse_proxy 127.0.0.1:8080 {
+            header_up X-Real-IP {remote_host}
+            header_down -X-Content-Type-Options
+            header_down -X-Frame-Options
+            header_down -Referrer-Policy
+        }
+    }
+
+    # 3b. Pre-compressed installer JAR and launcher bundles (no re-compression, streamed)
+    handle @public_catalog_archives {
+        reverse_proxy 127.0.0.1:8080 {
+            flush_interval -1
+            header_up X-Real-IP {remote_host}
             header_down -X-Content-Type-Options
             header_down -X-Frame-Options
             header_down -Referrer-Policy
@@ -107,6 +123,7 @@ packs.nocturn9x.space {
             max_size 2MB
         }
         reverse_proxy 127.0.0.1:8080 {
+            header_up X-Real-IP {remote_host}
             header_down -X-Content-Type-Options
             header_down -X-Frame-Options
             header_down -Referrer-Policy
@@ -120,6 +137,7 @@ packs.nocturn9x.space {
         }
         reverse_proxy 127.0.0.1:8080 {
             flush_interval -1
+            header_up X-Real-IP {remote_host}
             transport http {
                 read_timeout 300s
                 write_timeout 300s
@@ -137,6 +155,7 @@ packs.nocturn9x.space {
         }
         reverse_proxy 127.0.0.1:8080 {
             flush_interval -1
+            header_up X-Real-IP {remote_host}
             transport http {
                 read_timeout 300s
                 write_timeout 300s
@@ -153,6 +172,7 @@ packs.nocturn9x.space {
             max_size 2MB
         }
         reverse_proxy 127.0.0.1:8080 {
+            header_up X-Real-IP {remote_host}
             header_down -X-Content-Type-Options
             header_down -X-Frame-Options
             header_down -Referrer-Policy

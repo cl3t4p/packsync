@@ -17,7 +17,7 @@ const WIN_RESERVED: &[&str] = &[
 ];
 
 fn is_win_reserved(name: &str) -> bool {
-    let stem = name.split('.').next().unwrap_or("").to_ascii_lowercase();
+    let stem = name.split('.').next().unwrap_or("").trim_end().to_ascii_lowercase();
     WIN_RESERVED.contains(&stem.as_str())
 }
 
@@ -117,8 +117,7 @@ pub fn check_path(p: &str) -> Result<(), String> {
         if s.ends_with('.') || s.ends_with(' ') {
             return Err("segment ends with '.' or space".into());
         }
-        let stem = s.split('.').next().unwrap_or("").to_ascii_lowercase();
-        if WIN_RESERVED.contains(&stem.as_str()) {
+        if is_win_reserved(s) {
             return Err(format!("reserved Windows device name '{s}'"));
         }
     }
@@ -451,6 +450,8 @@ mod tests {
         assert!(check_path("packsync.jar").is_err());
         assert!(check_path("PACKSYNC.JAR").is_err());
         assert!(check_path("mods/CON.jar").is_err());
+        assert!(check_path("mods/CON .jar").is_err());
+        assert!(check_path("mods/nul   .txt").is_err());
         assert!(check_path("mods/nul").is_err());
         assert!(check_path("mods/bad?.jar").is_err());
         assert!(check_path("mods/trailing.").is_err());

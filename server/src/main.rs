@@ -573,6 +573,15 @@ enum Commands {
         /// Maximum total bytes allowed in private staging directory data/draft-blobs/ (default 4 GiB)
         #[arg(long, env = "PACKSYNC_MAX_DRAFT_BLOB_BYTES", default_value_t = http::DEFAULT_MAX_DRAFT_BLOB_BYTES)]
         max_draft_blob_bytes: u64,
+        /// Trust X-Real-IP / rightmost X-Forwarded-For from loopback/private reverse-proxy peers for rate limiting
+        #[arg(long, env = "PACKSYNC_TRUST_PROXY")]
+        trust_proxy: bool,
+        /// Per-IP requests/min limit for /auth/* and /admin (0 disables in-app limiting)
+        #[arg(long, env = "PACKSYNC_AUTH_RATE_LIMIT", default_value_t = http::DEFAULT_AUTH_RATE_LIMIT_PER_MIN)]
+        auth_rate_limit: u32,
+        /// Per-IP requests/min limit for /api/admin/* and /auth/logout (0 disables in-app limiting)
+        #[arg(long, env = "PACKSYNC_ADMIN_RATE_LIMIT", default_value_t = http::DEFAULT_ADMIN_RATE_LIMIT_PER_MIN)]
+        admin_rate_limit: u32,
         #[arg(long, env = "PACKSYNC_INSECURE_DEV")]
         insecure_dev: bool,
     },
@@ -1499,6 +1508,9 @@ fn run() -> Result<(), String> {
             key_bindings,
             allow_key_management,
             max_draft_blob_bytes,
+            trust_proxy,
+            auth_rate_limit,
+            admin_rate_limit,
             insecure_dev,
         } => {
             let explicit_pub = pub_keys.is_some();
@@ -1541,6 +1553,12 @@ fn run() -> Result<(), String> {
                 }
                 let bindings = AuthManager::parse_key_bindings(key_bindings.as_deref())?;
                 for (principal, kid) in &bindings {
+                    if !principal.starts_with("sub:") && !principal.starts_with("user:") {
+                        eprintln!(
+                            "WARNING: PACKSYNC_KEY_BINDINGS entry '{principal}' has no 'sub:' or 'user:' prefix; \
+                             prefer 'sub:<authentik_sub>=<key_id>' to bind strictly to immutable OIDC subjects"
+                        );
+                    }
                     if kid.len() != 32 || !kid.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()) {
                         return Err(format!(
                             "PACKSYNC_KEY_BINDINGS: invalid key_id '{kid}' for '{principal}' (expected 32 lowercase hex chars)"
@@ -1587,6 +1605,9 @@ fn run() -> Result<(), String> {
                 pub_keys_path: effective_pub_path,
                 allow_key_management,
                 max_draft_blob_bytes,
+                trust_proxy,
+                auth_rate_limit_per_min: auth_rate_limit,
+                admin_rate_limit_per_min: admin_rate_limit,
             })
         }
         Commands::Example { dest } => run_example(&dest),

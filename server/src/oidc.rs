@@ -24,6 +24,7 @@ pub const SESSION_COOKIE: &str = "packsync_session";
 pub const OIDC_TX_COOKIE: &str = "packsync_oidc_tx";
 pub const HOST_SESSION_COOKIE: &str = "__Host-packsync_session";
 pub const HOST_OIDC_TX_COOKIE: &str = "__Host-packsync_oidc_tx";
+const DISCOVERY_CACHE_TTL: StdDuration = StdDuration::from_secs(3600);
 const JWKS_CACHE_TTL: StdDuration = StdDuration::from_secs(3600);
 const MAX_CONSUMED_OIDC_STATES: i64 = 10_000;
 const MAX_READ_POOL_CONNS: usize = 8;
@@ -122,7 +123,7 @@ pub struct CliTokenView {
 pub struct AuthManager {
     pub cfg: OidcConfig,
     db_path: PathBuf,
-    discovery: RwLock<Option<DiscoveryDoc>>,
+    discovery: RwLock<Option<(DiscoveryDoc, Instant)>>,
     jwks: RwLock<Option<(JwkSet, Instant)>>,
     db: Mutex<Connection>,
     read_pool: Mutex<Vec<Connection>>,
@@ -347,7 +348,8 @@ impl AuthManager {
 
     pub fn get_discovery(&self) -> Result<DiscoveryDoc, String> {
         if let Ok(guard) = self.discovery.read()
-            && let Some(ref doc) = *guard
+            && let Some((ref doc, fetched_at)) = *guard
+            && fetched_at.elapsed() < DISCOVERY_CACHE_TTL
         {
             return Ok(doc.clone());
         }
@@ -384,7 +386,7 @@ impl AuthManager {
             }
         }
         if let Ok(mut guard) = self.discovery.write() {
-            *guard = Some(doc.clone());
+            *guard = Some((doc.clone(), Instant::now()));
         }
         Ok(doc)
     }
@@ -474,18 +476,35 @@ impl AuthManager {
             "DELETE FROM consumed_oidc_states WHERE expires_at <= ?1",
             params![now_ts],
         );
-        let count: i64 = conn
-            .query_row("SELECT COUNT(*) FROM consumed_oidc_states", [], |r| r.get(0))
-            .unwrap_or(MAX_CONSUMED_OIDC_STATES);
-        if count >= MAX_CONSUMED_OIDC_STATES {
+        // Insert first (returns 0 if already consumed); if table is at cap, evict oldest entries
+        // instead of failing closed globally, so a flood cannot lock out legitimate admin logins.
+        let inserted = conn
+            .execute(
+                "INSERT OR IGNORE INTO consumed_oidc_states (state_hash, expires_at) VALUES (?1, ?2)",
+                params![state_hash, expires_at],
+            )
+            .map(|n| n == 1)
+            .unwrap_or(false);
+        if !inserted {
             return false;
         }
-        conn.execute(
-            "INSERT OR IGNORE INTO consumed_oidc_states (state_hash, expires_at) VALUES (?1, ?2)",
-            params![state_hash, expires_at],
-        )
-        .map(|n| n == 1)
-        .unwrap_or(false)
+        let count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM consumed_oidc_states", [], |r| r.get(0))
+            .unwrap_or(0);
+        if count > MAX_CONSUMED_OIDC_STATES {
+            let excess = count - MAX_CONSUMED_OIDC_STATES;
+            let _ = conn.execute(
+                "DELETE FROM consumed_oidc_states
+                 WHERE state_hash IN (
+                     SELECT state_hash FROM consumed_oidc_states
+                     WHERE state_hash != ?1
+                     ORDER BY expires_at ASC
+                     LIMIT ?2
+                 )",
+                params![state_hash, excess],
+            );
+        }
+        true
     }
 
     pub fn end_session_url(&self) -> Option<String> {
@@ -1151,5 +1170,53 @@ mod tests {
             mgr.bound_key_for_identity(&bob),
             Some("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
         );
+    }
+
+    #[test]
+    fn consume_oidc_state_evicts_oldest_without_global_lockout() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = AuthManager::new(
+            OidcConfig {
+                issuer_url: "https://auth.example.com/o/packsync".into(),
+                client_id: "cid".into(),
+                client_secret: None,
+                required_group: "maintainers".into(),
+                groups_claim: "groups".into(),
+                public_base_url: "https://packs.example.com".into(),
+                session_key: [9u8; 32],
+                insecure_dev: false,
+                key_bindings: HashMap::new(),
+            },
+            &dir.path().join(".packsync.db"),
+        )
+        .unwrap();
+
+        let future = Utc::now().timestamp() + 600;
+        // Pre-populate table to the cap with older expirations
+        mgr.with_db(|conn| {
+            let tx = conn.unchecked_transaction().unwrap();
+            for i in 0..MAX_CONSUMED_OIDC_STATES {
+                tx.execute(
+                    "INSERT INTO consumed_oidc_states (state_hash, expires_at) VALUES (?1, ?2)",
+                    params![format!("old-{i:06}"), future - 100 + (i % 50)],
+                )
+                .unwrap();
+            }
+            tx.commit().unwrap();
+            Ok(())
+        })
+        .unwrap();
+
+        // Fresh login state MUST still succeed (no global lockout) and evict oldest entry
+        assert!(mgr.consume_oidc_state("fresh-state-1", future));
+        // Replaying the same fresh state MUST still be rejected
+        assert!(!mgr.consume_oidc_state("fresh-state-1", future));
+        let count: i64 = mgr
+            .with_read_db(|c| {
+                c.query_row("SELECT COUNT(*) FROM consumed_oidc_states", [], |r| r.get(0))
+                    .map_err(|e| e.to_string())
+            })
+            .unwrap();
+        assert_eq!(count, MAX_CONSUMED_OIDC_STATES);
     }
 }

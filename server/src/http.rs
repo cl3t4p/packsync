@@ -14,7 +14,7 @@ use crate::validate::{SHA256_RE, is_valid_pack_name, is_valid_variant_name};
 use axum::{
     Extension, Json, Router,
     body::Body,
-    extract::{DefaultBodyLimit, Path as AxumPath, Query, State},
+    extract::{ConnectInfo, DefaultBodyLimit, Path as AxumPath, Query, State},
     http::{HeaderMap, HeaderValue, Method, Request, StatusCode, header},
     middleware::{self, Next},
     response::{Html, IntoResponse, Redirect, Response},
@@ -26,6 +26,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::fs;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::io::AsyncWriteExt;
@@ -40,6 +41,7 @@ const MAX_DRAFT_UPLOAD_BYTES: u64 = 256 * 1024 * 1024; // 256 MiB
 const MAX_BLOB_CHECK_HASHES: usize = 10_000;
 const MAX_AUDIT_TAIL_BYTES: u64 = 1024 * 1024; // 1 MiB tail read
 const MAX_CONCURRENT_UPLOADS: usize = 4;
+const MAX_CONCURRENT_BUNDLES: usize = 2;
 const MAX_CONCURRENT_MODRINTH: usize = 8;
 const MAX_CONCURRENT_AUTH_CALLBACKS: usize = 8;
 const VERSIONS_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(900);
@@ -47,6 +49,113 @@ const MAX_LOADER_CACHE_ENTRIES: usize = 64;
 const UPLOAD_CHUNK_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 const UPLOAD_TOTAL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(600);
 pub const DEFAULT_MAX_DRAFT_BLOB_BYTES: u64 = 4 * 1024 * 1024 * 1024; // 4 GiB staging cap
+pub const DEFAULT_AUTH_RATE_LIMIT_PER_MIN: u32 = 30;
+pub const DEFAULT_ADMIN_RATE_LIMIT_PER_MIN: u32 = 180;
+const MAX_RATE_LIMIT_BUCKETS: usize = 8_192;
+const RATE_LIMIT_IDLE_EVICT_SECS: u64 = 300;
+
+struct RateBucket {
+    tokens: f64,
+    last: std::time::Instant,
+}
+
+/// Bounded-memory per-IP token-bucket rate limiter (defense-in-depth alongside reverse proxy limits).
+struct IpRateLimiter {
+    capacity: f64,
+    refill_per_sec: f64,
+    buckets: std::sync::Mutex<HashMap<IpAddr, RateBucket>>,
+}
+
+impl IpRateLimiter {
+    fn new(per_min: u32, burst: u32) -> Self {
+        if per_min == 0 {
+            return Self {
+                capacity: 0.0,
+                refill_per_sec: 0.0,
+                buckets: std::sync::Mutex::new(HashMap::new()),
+            };
+        }
+        Self {
+            capacity: burst.max(1) as f64,
+            refill_per_sec: (per_min as f64) / 60.0,
+            buckets: std::sync::Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn check(&self, ip: IpAddr) -> Result<(), u64> {
+        if self.refill_per_sec <= 0.0 {
+            return Ok(());
+        }
+        let now = std::time::Instant::now();
+        let Ok(mut map) = self.buckets.lock() else {
+            return Ok(());
+        };
+        if !map.contains_key(&ip) && map.len() >= MAX_RATE_LIMIT_BUCKETS {
+            let idle = std::time::Duration::from_secs(RATE_LIMIT_IDLE_EVICT_SECS);
+            map.retain(|_, b| now.saturating_duration_since(b.last) < idle);
+            if map.len() >= MAX_RATE_LIMIT_BUCKETS {
+                // Evict oldest 10% so an IP-spray cannot OOM the map
+                let mut by_age: Vec<(IpAddr, std::time::Instant)> =
+                    map.iter().map(|(k, b)| (*k, b.last)).collect();
+                by_age.sort_by_key(|(_, ts)| *ts);
+                let drop_n = (MAX_RATE_LIMIT_BUCKETS / 10).max(1);
+                for (old_ip, _) in by_age.into_iter().take(drop_n) {
+                    map.remove(&old_ip);
+                }
+            }
+        }
+        let entry = map.entry(ip).or_insert_with(|| RateBucket {
+            tokens: self.capacity,
+            last: now,
+        });
+        let elapsed = now.saturating_duration_since(entry.last).as_secs_f64();
+        entry.tokens = (entry.tokens + elapsed * self.refill_per_sec).min(self.capacity);
+        entry.last = now;
+        if entry.tokens >= 1.0 {
+            entry.tokens -= 1.0;
+            Ok(())
+        } else {
+            let wait = ((1.0 - entry.tokens) / self.refill_per_sec).ceil().max(1.0) as u64;
+            Err(wait)
+        }
+    }
+}
+
+fn is_trusted_proxy_peer(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => v4.is_loopback() || v4.is_private() || v4.is_link_local(),
+        IpAddr::V6(v6) => {
+            v6.is_loopback()
+                || (v6.segments()[0] & 0xfe00) == 0xfc00
+                || (v6.segments()[0] & 0xffc0) == 0xfe80
+        }
+    }
+}
+
+/// Extracts the client IP for rate limiting. Proxy headers (`X-Real-IP`, rightmost `X-Forwarded-For`)
+/// are ONLY honored when `trust_proxy` is enabled AND the direct TCP peer is loopback/private.
+fn extract_client_ip(headers: &HeaderMap, peer: Option<IpAddr>, trust_proxy: bool) -> IpAddr {
+    let direct = peer.unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST));
+    if trust_proxy && peer.map(is_trusted_proxy_peer).unwrap_or(false) {
+        if let Some(real_ip) = headers
+            .get("x-real-ip")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.trim().parse::<IpAddr>().ok())
+        {
+            return real_ip;
+        }
+        if let Some(xff) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok())
+            && let Some(rightmost) = xff
+                .rsplit(',')
+                .map(str::trim)
+                .find(|part| !part.is_empty())
+                .and_then(|s| s.parse::<IpAddr>().ok())
+        {
+            return rightmost;
+        }
+    }
+    direct
+}
 
 pub struct ServeConfig {
     pub data_dir: PathBuf,
@@ -56,6 +165,9 @@ pub struct ServeConfig {
     pub pub_keys_path: Option<PathBuf>,
     pub allow_key_management: bool,
     pub max_draft_blob_bytes: u64,
+    pub trust_proxy: bool,
+    pub auth_rate_limit_per_min: u32,
+    pub admin_rate_limit_per_min: u32,
 }
 
 struct AppState {
@@ -65,12 +177,16 @@ struct AppState {
     pub_keys_path: Option<PathBuf>,
     allow_key_management: bool,
     max_draft_blob_bytes: u64,
+    trust_proxy: bool,
     mc_versions_cache: std::sync::RwLock<HashMap<bool, (Vec<String>, std::time::Instant)>>,
     loader_versions_cache: std::sync::RwLock<HashMap<(String, String), (Vec<String>, std::time::Instant)>>,
     verify_in_progress: Arc<std::sync::atomic::AtomicBool>,
     upload_semaphore: Arc<tokio::sync::Semaphore>,
+    bundle_semaphore: Arc<tokio::sync::Semaphore>,
     modrinth_semaphore: Arc<tokio::sync::Semaphore>,
     auth_callback_semaphore: Arc<tokio::sync::Semaphore>,
+    auth_rate_limiter: Arc<IpRateLimiter>,
+    admin_rate_limiter: Arc<IpRateLimiter>,
     draft_quota_lock: Arc<std::sync::Mutex<()>>,
     draft_reserved_bytes: Arc<std::sync::atomic::AtomicU64>,
 }
@@ -475,6 +591,46 @@ fn cli_token_allowed(method: &Method, path: &str) -> bool {
     }
 }
 
+async fn auth_rate_limit_middleware(
+    State(st): State<Arc<AppState>>,
+    req: Request<Body>,
+    next: Next,
+) -> Response {
+    let peer = req.extensions().get::<ConnectInfo<SocketAddr>>().map(|ci| ci.0.ip());
+    let ip = extract_client_ip(req.headers(), peer, st.trust_proxy);
+    if let Err(retry_after) = st.auth_rate_limiter.check(ip) {
+        let mut resp = text_status(
+            StatusCode::TOO_MANY_REQUESTS,
+            "Too many requests; please retry shortly\n",
+        );
+        if let Ok(v) = HeaderValue::from_str(&retry_after.to_string()) {
+            resp.headers_mut().insert(header::RETRY_AFTER, v);
+        }
+        return resp;
+    }
+    next.run(req).await
+}
+
+async fn admin_rate_limit_middleware(
+    State(st): State<Arc<AppState>>,
+    req: Request<Body>,
+    next: Next,
+) -> Response {
+    let peer = req.extensions().get::<ConnectInfo<SocketAddr>>().map(|ci| ci.0.ip());
+    let ip = extract_client_ip(req.headers(), peer, st.trust_proxy);
+    if let Err(retry_after) = st.admin_rate_limiter.check(ip) {
+        let mut resp = json_error(
+            StatusCode::TOO_MANY_REQUESTS,
+            "Too many admin API requests; please retry shortly",
+        );
+        if let Ok(v) = HeaderValue::from_str(&retry_after.to_string()) {
+            resp.headers_mut().insert(header::RETRY_AFTER, v);
+        }
+        return resp;
+    }
+    next.run(req).await
+}
+
 /// Runs BEFORE any Axum body extractor on `/api/admin/*` and `/auth/logout` so unauthenticated
 /// or missing-CSRF requests are rejected on headers before buffering a single byte of body.
 async fn admin_auth_middleware(
@@ -521,12 +677,12 @@ async fn security_headers_middleware(req: Request<Body>, next: Next) -> Response
     } else if path == "/admin" {
         hdrs.entry(header::CONTENT_SECURITY_POLICY).or_insert_with(|| {
             HeaderValue::from_static(
-                "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' https: data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; object-src 'none'; form-action 'self'",
+                "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' https://cdn.modrinth.com data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; object-src 'none'; form-action 'self'",
             )
         });
     } else if path == "/" {
         let csp = format!(
-            "default-src 'self'; script-src {INDEX_HTML_SCRIPT_CSP_HASH}; style-src 'self' 'unsafe-inline'; img-src 'self' https: data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; object-src 'none'; form-action 'self'"
+            "default-src 'self'; script-src {INDEX_HTML_SCRIPT_CSP_HASH}; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; object-src 'none'; form-action 'self'"
         );
         if let Ok(val) = HeaderValue::from_str(&csp) {
             hdrs.entry(header::CONTENT_SECURITY_POLICY).or_insert(val);
@@ -781,11 +937,16 @@ async fn api_me(
 
 async fn api_status(
     State(st): State<Arc<AppState>>,
-    Extension((auth, _)): Extension<(Arc<AuthManager>, AuthIdentity)>,
+    Extension((auth, ident)): Extension<(Arc<AuthManager>, AuthIdentity)>,
 ) -> Response {
     let data_dir = st.data_dir.clone();
     let keys = st.snapshot_keys();
-    let bindings = auth.cfg.key_bindings.clone();
+    // Do not expose all maintainers' OIDC subjects/usernames to scoped CLI push tokens
+    let bindings = if ident.via_cli_token {
+        HashMap::new()
+    } else {
+        auth.cfg.key_bindings.clone()
+    };
 
     let res = tokio::task::spawn_blocking(move || build_status_json(&data_dir, &keys, &bindings)).await;
     match res {
@@ -1076,6 +1237,12 @@ async fn api_bundle_preview(
         Ok(opt) => opt.map(ToString::to_string),
         Err(e) => return json_error(StatusCode::FORBIDDEN, e),
     };
+    let Ok(bundle_permit) = Arc::clone(&st.bundle_semaphore).try_acquire_owned() else {
+        return json_error(
+            StatusCode::TOO_MANY_REQUESTS,
+            "Too many concurrent bundle uploads; please retry shortly",
+        );
+    };
     let (tmp_guard, permit, _, _, _) =
         match stream_body_to_temp(&st, "bundle-prev", MAX_BUNDLE_UPLOAD_BYTES, None, req.into_body()).await {
             Ok(v) => v,
@@ -1085,7 +1252,7 @@ async fn api_bundle_preview(
     let keys = st.snapshot_keys();
 
     let res = tokio::task::spawn_blocking(move || {
-        let _keep = (&tmp_guard, permit);
+        let _keep = (&tmp_guard, permit, bundle_permit);
         preview_psbundle_file(&tmp_guard.0, &data_dir, &keys, bound.as_deref())
     })
     .await;
@@ -1105,6 +1272,12 @@ async fn api_bundle_apply(
         Ok(opt) => opt.map(ToString::to_string),
         Err(e) => return json_error(StatusCode::FORBIDDEN, e),
     };
+    let Ok(bundle_permit) = Arc::clone(&st.bundle_semaphore).try_acquire_owned() else {
+        return json_error(
+            StatusCode::TOO_MANY_REQUESTS,
+            "Too many concurrent bundle uploads; please retry shortly",
+        );
+    };
     let (tmp_guard, permit, _, _, _) =
         match stream_body_to_temp(&st, "bundle-apply", MAX_BUNDLE_UPLOAD_BYTES, None, req.into_body()).await {
             Ok(v) => v,
@@ -1116,7 +1289,7 @@ async fn api_bundle_apply(
     let via = if ident.via_cli_token { "cli-token" } else { "oidc-ui" }.to_string();
 
     let res = tokio::task::spawn_blocking(move || {
-        let _keep = (&tmp_guard, permit);
+        let _keep = (&tmp_guard, permit, bundle_permit);
         apply_psbundle_file(&tmp_guard.0, &data_dir, &keys, bound.as_deref(), &user, &via)
     })
     .await;
@@ -2014,12 +2187,22 @@ pub fn run_serve(cfg: ServeConfig) -> Result<(), String> {
             pub_keys_path: cfg.pub_keys_path,
             allow_key_management: cfg.allow_key_management,
             max_draft_blob_bytes: cfg.max_draft_blob_bytes,
+            trust_proxy: cfg.trust_proxy,
             mc_versions_cache: std::sync::RwLock::new(HashMap::new()),
             loader_versions_cache: std::sync::RwLock::new(HashMap::new()),
             verify_in_progress: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             upload_semaphore: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_UPLOADS)),
+            bundle_semaphore: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_BUNDLES)),
             modrinth_semaphore: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_MODRINTH)),
             auth_callback_semaphore: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_AUTH_CALLBACKS)),
+            auth_rate_limiter: Arc::new(IpRateLimiter::new(
+                cfg.auth_rate_limit_per_min,
+                cfg.auth_rate_limit_per_min.min(30),
+            )),
+            admin_rate_limiter: Arc::new(IpRateLimiter::new(
+                cfg.admin_rate_limit_per_min,
+                cfg.admin_rate_limit_per_min.min(60),
+            )),
             draft_quota_lock: Arc::new(std::sync::Mutex::new(())),
             draft_reserved_bytes: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         });
@@ -2072,6 +2255,20 @@ pub fn run_serve(cfg: ServeConfig) -> Result<(), String> {
             .route_layer(middleware::from_fn_with_state(
                 Arc::clone(&state),
                 admin_auth_middleware,
+            ))
+            .route_layer(middleware::from_fn_with_state(
+                Arc::clone(&state),
+                admin_rate_limit_middleware,
+            ));
+
+        let auth_and_ui_routes = Router::new()
+            .route("/auth/login", get(auth_login))
+            .route("/auth/callback", get(auth_callback))
+            .route("/admin", get(admin_ui))
+            .route("/admin/app.js", get(admin_ui_js))
+            .route_layer(middleware::from_fn_with_state(
+                Arc::clone(&state),
+                auth_rate_limit_middleware,
             ));
 
         let app = Router::new()
@@ -2099,11 +2296,8 @@ pub fn run_serve(cfg: ServeConfig) -> Result<(), String> {
                     .head(public_pack_file)
                     .fallback(method_not_allowed_handler),
             )
-            // OIDC Auth & Admin UI
-            .route("/auth/login", get(auth_login))
-            .route("/auth/callback", get(auth_callback))
-            .route("/admin", get(admin_ui))
-            .route("/admin/app.js", get(admin_ui_js))
+            // OIDC Auth & Admin UI (in-app per-IP rate limited)
+            .merge(auth_and_ui_routes)
             .merge(admin_api_routes)
             .fallback(fallback_handler)
             .layer(middleware::from_fn(security_headers_middleware))
@@ -2119,8 +2313,60 @@ pub fn run_serve(cfg: ServeConfig) -> Result<(), String> {
             cfg.listen,
             if admin_enabled { "ENABLED at /admin" } else { "disabled (read-only static mode)" }
         );
-        axum::serve(listener, app)
-            .await
-            .map_err(|e| format!("server error: {e}"))
+        axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await
+        .map_err(|e| format!("server error: {e}"))
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rate_limiter_enforces_burst_and_allows_different_ips() {
+        let rl = IpRateLimiter::new(60, 3);
+        let ip1: IpAddr = "198.51.100.10".parse().unwrap();
+        let ip2: IpAddr = "198.51.100.11".parse().unwrap();
+        assert!(rl.check(ip1).is_ok());
+        assert!(rl.check(ip1).is_ok());
+        assert!(rl.check(ip1).is_ok());
+        assert!(rl.check(ip1).is_err());
+        // Distinct IP is unaffected
+        assert!(rl.check(ip2).is_ok());
+    }
+
+    #[test]
+    fn client_ip_ignores_spoofed_headers_unless_trusted_proxy_peer() {
+        let mut hdrs = HeaderMap::new();
+        hdrs.insert("x-real-ip", HeaderValue::from_static("203.0.113.5"));
+        hdrs.insert(
+            "x-forwarded-for",
+            HeaderValue::from_static("1.2.3.4, 203.0.113.9"),
+        );
+
+        let public_peer: IpAddr = "198.51.100.42".parse().unwrap();
+        let loopback_peer: IpAddr = "127.0.0.1".parse().unwrap();
+        let docker_peer: IpAddr = "172.18.0.1".parse().unwrap();
+
+        // trust_proxy=false ignores headers even from loopback
+        assert_eq!(extract_client_ip(&hdrs, Some(loopback_peer), false), loopback_peer);
+        // trust_proxy=true ignores headers from non-private/public peer
+        assert_eq!(extract_client_ip(&hdrs, Some(public_peer), true), public_peer);
+        // trust_proxy=true honors X-Real-IP from loopback/Docker bridge
+        assert_eq!(
+            extract_client_ip(&hdrs, Some(docker_peer), true),
+            "203.0.113.5".parse::<IpAddr>().unwrap()
+        );
+
+        // Without X-Real-IP, uses rightmost X-Forwarded-For (not spoofed leftmost)
+        hdrs.remove("x-real-ip");
+        assert_eq!(
+            extract_client_ip(&hdrs, Some(loopback_peer), true),
+            "203.0.113.9".parse::<IpAddr>().unwrap()
+        );
+    }
 }
