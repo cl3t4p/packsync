@@ -212,11 +212,35 @@ pub(crate) fn diff_files(
     (added, updated, removed)
 }
 
-pub(crate) fn iso_now_plus_days(days: Option<u64>) -> (String, Option<String>) {
+pub const MAX_EXPIRES_DAYS: u64 = 3650; // 10 years
+
+pub fn validate_expires_days(days: Option<u64>) -> Result<(), String> {
+    if let Some(d) = days
+        && d > MAX_EXPIRES_DAYS
+    {
+        return Err(format!(
+            "expires_days exceeds maximum allowed ({MAX_EXPIRES_DAYS} days)"
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn iso_now_plus_days(days: Option<u64>) -> Result<(String, Option<String>), String> {
+    validate_expires_days(days)?;
     let now = Utc::now();
     let generated_ts = now.to_rfc3339_opts(SecondsFormat::Secs, true);
-    let exp = days.map(|d| (now + Duration::days(d as i64)).to_rfc3339_opts(SecondsFormat::Secs, true));
-    (generated_ts, exp)
+    let exp = match days {
+        Some(d) => {
+            let dur = Duration::try_days(d as i64)
+                .ok_or_else(|| "expires_days out of range".to_string())?;
+            let dt = now
+                .checked_add_signed(dur)
+                .ok_or_else(|| "expires_days timestamp overflow".to_string())?;
+            Some(dt.to_rfc3339_opts(SecondsFormat::Secs, true))
+        }
+        None => None,
+    };
+    Ok((generated_ts, exp))
 }
 
 struct PackPlan {
@@ -234,6 +258,7 @@ pub fn run_publish(opts: PublishOptions<'_>) -> Result<(), String> {
     if opts.signers.is_empty() {
         return Err("at least one signing key is required".into());
     }
+    validate_expires_days(opts.index_expires_days)?;
 
     let _lock = if !opts.dry_run {
         Some(PublishLock::acquire(&opts.data_dir)?)
@@ -263,6 +288,8 @@ pub fn run_publish(opts: PublishOptions<'_>) -> Result<(), String> {
         if !is_valid_pack_name(&pack.name) {
             return Err(format!("{}: bad pack name '{}'", pj.display(), pack.name));
         }
+        validate_expires_days(pack.expires_days)
+            .map_err(|e| format!("{}: invalid expires_days: {e}", pj.display()))?;
         if !seen_names.insert(pack.name.clone()) {
             return Err(format!("duplicate pack name '{}'", pack.name));
         }
@@ -346,7 +373,7 @@ pub fn run_publish(opts: PublishOptions<'_>) -> Result<(), String> {
     for plan in &plans {
         let name = &plan.pack.name;
         let pdir = packs_dir.join(name);
-        let (generated, expires) = iso_now_plus_days(plan.pack.expires_days);
+        let (generated, expires) = iso_now_plus_days(plan.pack.expires_days)?;
         let (deps_opt, deps_warn) = if opts.client_jar.is_some() {
             mrpack_dependencies(&plan.pack)
         } else {
@@ -546,7 +573,7 @@ pub fn run_publish(opts: PublishOptions<'_>) -> Result<(), String> {
         )
     };
 
-    let (idx_gen, idx_exp) = iso_now_plus_days(opts.index_expires_days);
+    let (idx_gen, idx_exp) = iso_now_plus_days(opts.index_expires_days)?;
     let idx_rev = old_index.as_ref().map(|i| i.revision + 1).unwrap_or(1);
     let index_payload = IndexPayload {
         schema: 2,
@@ -600,7 +627,7 @@ pub fn run_resign(
     };
     let _lock = PublishLock::acquire(data_dir)?;
     let key_ids: Vec<String> = signers.iter().map(|s| s.key_id.clone()).collect();
-    let (generated, new_expires) = iso_now_plus_days(expires_days);
+    let (generated, new_expires) = iso_now_plus_days(expires_days)?;
 
     let manifests = list_manifests(data_dir)?;
     for (pack, variant, mf_path) in &manifests {
@@ -803,4 +830,20 @@ pub fn run_example(dest: &Path) -> Result<(), String> {
     .map_err(|e| e.to_string())?;
     println!("Created example pack in {}", src.display());
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn expires_days_bounds_checked() {
+        assert!(iso_now_plus_days(None).unwrap().1.is_none());
+        assert!(iso_now_plus_days(Some(1)).unwrap().1.is_some());
+        assert!(iso_now_plus_days(Some(MAX_EXPIRES_DAYS)).unwrap().1.is_some());
+        assert!(iso_now_plus_days(Some(0)).unwrap().1.is_some());
+        assert!(iso_now_plus_days(Some(MAX_EXPIRES_DAYS + 1)).is_err());
+        assert!(iso_now_plus_days(Some(u64::MAX)).is_err());
+        assert!(iso_now_plus_days(Some(100_000_000_000)).is_err());
+    }
 }

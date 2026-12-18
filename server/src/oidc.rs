@@ -74,6 +74,30 @@ pub struct SessionData {
 }
 
 #[derive(Debug, Clone)]
+pub struct OidcFinishError {
+    pub forbidden: bool,
+    pub message: String,
+    pub clear_tx: bool,
+}
+
+impl OidcFinishError {
+    fn auth(msg: impl Into<String>, clear_tx: bool) -> Self {
+        Self {
+            forbidden: false,
+            message: msg.into(),
+            clear_tx,
+        }
+    }
+    fn forbidden(msg: impl Into<String>) -> Self {
+        Self {
+            forbidden: true,
+            message: msg.into(),
+            clear_tx: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
 pub struct AuthIdentity {
     pub sid: Option<String>,
     pub sub: Option<String>,
@@ -487,20 +511,32 @@ impl AuthManager {
         Ok((auth_url.to_string(), cookie))
     }
 
-    pub fn finish_login(&self, code: &str, state: &str, tx_cookie: &str) -> Result<SessionData, String> {
-        let tx: OidcTxState = self.open_json(b"packsync-oidc-tx", tx_cookie)?;
-        if Utc::now().timestamp() > tx.exp {
-            return Err("OIDC login transaction expired; please try again".into());
-        }
+    pub fn finish_login(&self, code: &str, state: &str, tx_cookie: &str) -> Result<SessionData, OidcFinishError> {
+        let tx: OidcTxState = self
+            .open_json(b"packsync-oidc-tx", tx_cookie)
+            .map_err(|e| OidcFinishError::auth(e, false))?;
+        // Check state match BEFORE clearing or consuming the transaction cookie so a cross-site
+        // forged callback cannot disrupt an in-progress legitimate login.
         if !constant_time_eq(tx.state.as_bytes(), state.as_bytes()) {
-            return Err("OIDC state mismatch (possible CSRF)".into());
+            return Err(OidcFinishError::auth("OIDC state mismatch (possible CSRF)", false));
+        }
+        if Utc::now().timestamp() > tx.exp {
+            return Err(OidcFinishError::auth(
+                "OIDC login transaction expired; please try again",
+                true,
+            ));
         }
         // Single-use OIDC transaction consumption BEFORE any outbound token exchange
         if !self.consume_oidc_state(&tx.state, tx.exp) {
-            return Err("OIDC login transaction already used or expired; please try again".into());
+            return Err(OidcFinishError::auth(
+                "OIDC login transaction already used or expired; please try again",
+                true,
+            ));
         }
 
-        let doc = self.get_discovery()?;
+        let doc = self
+            .get_discovery()
+            .map_err(|e| OidcFinishError::auth(e, true))?;
         let agent = Self::http_agent();
         let redirect = self.redirect_uri();
         let mut form: Vec<(&str, &str)> = vec![
@@ -521,32 +557,37 @@ impl AuthManager {
 
         let mut resp = req
             .send_form(form)
-            .map_err(|e| format!("OIDC token exchange failed: {e}"))?;
+            .map_err(|e| OidcFinishError::auth(format!("OIDC token exchange failed: {e}"), true))?;
         let token_json: Value = resp
             .body_mut()
             .read_json()
-            .map_err(|e| format!("parse OIDC token response: {e}"))?;
+            .map_err(|e| OidcFinishError::auth(format!("parse OIDC token response: {e}"), true))?;
 
         let id_token = token_json
             .get("id_token")
             .and_then(Value::as_str)
-            .ok_or_else(|| "OIDC token response missing id_token".to_string())?;
+            .ok_or_else(|| OidcFinishError::auth("OIDC token response missing id_token", true))?;
         let access_token = token_json.get("access_token").and_then(Value::as_str);
 
-        let claims = self.verify_id_token(&doc, id_token, &tx.nonce)?;
+        let claims = self
+            .verify_id_token(&doc, id_token, &tx.nonce)
+            .map_err(|e| OidcFinishError::auth(e, true))?;
+
+        let sub_str = claims
+            .get("sub")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| OidcFinishError::auth("OIDC ID Token missing valid string sub claim", true))?
+            .to_string();
+        let sub = Some(sub_str.clone());
 
         let mut groups = extract_groups(&claims, &self.cfg.groups_claim);
         let mut user = claims
             .get("preferred_username")
             .and_then(Value::as_str)
             .or_else(|| claims.get("email").and_then(Value::as_str))
-            .or_else(|| claims.get("sub").and_then(Value::as_str))
-            .unwrap_or("")
+            .unwrap_or(&sub_str)
             .to_string();
-        let sub = claims
-            .get("sub")
-            .and_then(Value::as_str)
-            .map(ToString::to_string);
         let mut email = claims
             .get("email")
             .and_then(Value::as_str)
@@ -562,11 +603,12 @@ impl AuthManager {
             && let Ok(ui_json) = ui_resp.body_mut().read_json::<Value>()
         {
             // OIDC Core §5.3.4: UserInfo sub MUST match ID Token sub
-            if let Some(ref expected_sub) = sub {
-                let ui_sub = ui_json.get("sub").and_then(Value::as_str);
-                if ui_sub != Some(expected_sub.as_str()) {
-                    return Err("OIDC UserInfo sub mismatch with ID Token sub".into());
-                }
+            let ui_sub = ui_json.get("sub").and_then(Value::as_str);
+            if ui_sub != Some(sub_str.as_str()) {
+                return Err(OidcFinishError::auth(
+                    "OIDC UserInfo sub mismatch with ID Token sub",
+                    true,
+                ));
             }
             groups = extract_groups(&ui_json, &self.cfg.groups_claim);
             if user.is_empty()
@@ -587,28 +629,33 @@ impl AuthManager {
         }
 
         if user.is_empty() {
-            return Err("OIDC token missing user identity (preferred_username/email/sub)".into());
+            return Err(OidcFinishError::auth(
+                "OIDC token missing user identity (preferred_username/email/sub)",
+                true,
+            ));
         }
         if self.cfg.required_group.trim().is_empty()
             || !groups.iter().any(|g| g == &self.cfg.required_group)
         {
-            return Err(format!(
-                "FORBIDDEN: user '{user}' is not a member of required Authentik group '{}'",
-                self.cfg.required_group
-            ));
+            return Err(OidcFinishError::forbidden(format!(
+                "FORBIDDEN: user '{user}' is not authorized to access this server"
+            )));
         }
 
         let sid = random_b64url(24);
         let now_ts = Utc::now().timestamp();
         let exp_ts = (Utc::now() + Duration::hours(8)).timestamp();
         {
-            let conn = self.db.lock().map_err(|_| "DB lock poisoned".to_string())?;
+            let conn = self
+                .db
+                .lock()
+                .map_err(|_| OidcFinishError::auth("DB lock poisoned", true))?;
             let _ = conn.execute("DELETE FROM sessions WHERE expires_at <= ?1", params![now_ts]);
             conn.execute(
                 "INSERT INTO sessions (sid, sub, user, created_at, expires_at) VALUES (?1, ?2, ?3, ?4, ?5)",
                 params![sid, sub, user, now_ts, exp_ts],
             )
-            .map_err(|e| format!("store session: {e}"))?;
+            .map_err(|e| OidcFinishError::auth(format!("store session: {e}"), true))?;
         }
 
         Ok(SessionData {

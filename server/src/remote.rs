@@ -12,8 +12,9 @@ use crate::publish::{
     iso_now_plus_days, read_existing_index, read_existing_manifest,
 };
 use crate::storage::{
-    AuditLogEntry, DRAFT_BLOBS_DIR, PublishLock, append_audit_log, atomic_write_json, fsync_dir,
-    promote_draft_blob, sha256_file,
+    AuditLogEntry, DRAFT_BLOBS_DIR, PublishLock, append_audit_log, atomic_write_json,
+    check_known_index_revision, check_known_manifest_revision, fsync_dir, promote_draft_blob,
+    record_known_index_state, record_known_manifest_revision, sha256_file,
 };
 use crate::validate::{
     PackConfig, SHA256_RE, build_variant, check_path, is_valid_pack_name, is_valid_variant_name,
@@ -1357,6 +1358,13 @@ fn fetch_remote_index(
     let idx: IndexPayload =
         serde_json::from_slice(&raw).map_err(|e| format!("parse remote index JSON: {e}"))?;
     validate_index_payload(&idx)?;
+    check_known_index_revision(server_url, idx.revision)?;
+    let active_scopes: HashSet<String> = idx
+        .packs
+        .iter()
+        .flat_map(|p| p.variants.keys().map(move |vn| format!("{}/{vn}", p.name)))
+        .collect();
+    record_known_index_state(server_url, idx.revision, &active_scopes);
     Ok(Some(idx))
 }
 
@@ -1403,6 +1411,8 @@ fn fetch_remote_manifest(
             mf.pack, mf.variant
         ));
     }
+    check_known_manifest_revision(server_url, pack, variant, mf.revision)?;
+    record_known_manifest_revision(server_url, pack, variant, mf.revision);
     Ok(Some(mf))
 }
 
@@ -1474,6 +1484,7 @@ fn prepare_offline_release(
     if sources.is_empty() {
         return Err("at least one pack source folder is required".into());
     }
+    crate::publish::validate_expires_days(index_expires_days)?;
     let agent = remote_agent();
     let fallback_pks = signer_public_keys(signers);
     let remote_index = if let Some(ref srv) = validated_server {
@@ -1499,6 +1510,8 @@ fn prepare_offline_release(
         if !is_valid_pack_name(&pack.name) {
             return Err(format!("{}: bad pack name '{}'", pj.display(), pack.name));
         }
+        crate::publish::validate_expires_days(pack.expires_days)
+            .map_err(|e| format!("{}: invalid expires_days: {e}", pj.display()))?;
         if !seen_names.insert(pack.name.clone()) {
             return Err(format!("duplicate pack name '{}'", pack.name));
         }
@@ -1563,7 +1576,7 @@ fn prepare_offline_release(
 
     for (pack, variants, variant_files, external) in prepared_packs {
         let name = &pack.name;
-        let (generated, expires) = iso_now_plus_days(pack.expires_days);
+        let (generated, expires) = iso_now_plus_days(pack.expires_days)?;
         let (deps_opt, deps_warn) = if client_jar.is_some() {
             mrpack_dependencies(&pack)
         } else {
@@ -1698,7 +1711,7 @@ fn prepare_offline_release(
         )
     };
     let idx_rev = remote_index.as_ref().map(|i| i.revision + 1).unwrap_or(1);
-    let (idx_gen, idx_exp) = iso_now_plus_days(index_expires_days);
+    let (idx_gen, idx_exp) = iso_now_plus_days(index_expires_days)?;
     let index_payload = IndexPayload {
         schema: 2,
         revision: idx_rev,

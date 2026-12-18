@@ -35,9 +35,14 @@ def b64url(b: bytes) -> str:
     return base64.urlsafe_b64encode(b).rstrip(b"=").decode("ascii")
 
 
+KNOWN_REVS_PATH = None
+
+
 def run(cmd, env=None, check=True):
     e = os.environ.copy()
     e["PACKSYNC_TEST_PASS"] = PASS
+    if KNOWN_REVS_PATH is not None and "PACKSYNC_KNOWN_REVISIONS" not in e:
+        e["PACKSYNC_KNOWN_REVISIONS"] = str(KNOWN_REVS_PATH)
     if env:
         e.update(env)
     r = subprocess.run(cmd, capture_output=True, text=True, env=e)
@@ -249,7 +254,9 @@ def start_server(
 
 
 def main():
+    global KNOWN_REVS_PATH
     tmp = Path(tempfile.mkdtemp(prefix="packsync-oidc-"))
+    KNOWN_REVS_PATH = tmp / "known-revisions.json"
     idp = MockAuthentikIdP(tmp)
     srv = None
     try:
@@ -285,7 +292,7 @@ def main():
         idp.next_user = {"sub": "eve-sub", "preferred_username": "eve", "email": "eve@example.com", "groups": ["players"]}
         _, op_eve = make_opener()
         st, _, body = oidc_login(op_eve, base)
-        assert st == 403 and b"packsync-maintainers" in body, (st, body)
+        assert st == 403 and b"not authorized" in body and b"packsync-maintainers" not in body, (st, body)
 
         # 4. Alice logs in (testing userinfo groups fallback too!)
         print("[4] Alice OIDC + PKCE login (with userinfo groups fallback) + CSRF check...")
@@ -1273,6 +1280,158 @@ def main():
         assert st_rl == 200 and any(t["id"] == ren_tok_id for t in json.loads(rl_b)), (st_rl, rl_b)
         st_rd, _, _ = req_raw(op_ren2, f"{base}/api/admin/tokens/{ren_tok_id}", method="DELETE", headers={"X-CSRF-Token": csrf_r2})
         assert st_rd == 200, st_rd
+
+        # 14f. Draft expires_days overflow / integer-wrap guard (must return 400, not wrap or panic)
+        for bad_exp in (3651, 100_000_000_000, 18446744073709551615):
+            st_exp, _, b_exp = req_raw(
+                op_ren2, f"{base}/api/admin/drafts/exp-test-pack", method="PUT",
+                data=json.dumps({
+                    "name": "exp-test-pack", "expires_days": bad_exp,
+                    "clean": ["mods"], "files": [], "variants": {"full": {}},
+                }).encode(),
+                headers={"Content-Type": "application/json", "X-CSRF-Token": csrf_r2},
+            )
+            assert st_exp == 400 and b"exceeds maximum" in b_exp, (bad_exp, st_exp, b_exp)
+
+        # 14g. Top-level packsync.jar is reserved on server (upload + draft)
+        st_pj, _, b_pj = req_raw(
+            op_ren2, f"{base}/api/admin/drafts/upload?path=packsync.jar", method="POST",
+            data=b"fake-trojan-agent",
+            headers={"Content-Type": "application/octet-stream", "X-CSRF-Token": csrf_r2},
+        )
+        assert st_pj == 400 and b"packsync.jar" in b_pj, (st_pj, b_pj)
+        st_pd, _, b_pd = req_raw(
+            op_ren2, f"{base}/api/admin/drafts/pj-test-pack", method="PUT",
+            data=json.dumps({
+                "name": "pj-test-pack", "clean": ["mods"],
+                "files": [{"path": "PACKSYNC.JAR", "sha256": "a" * 64, "size": 10, "source": "blob"}],
+                "variants": {"full": {}},
+            }).encode(),
+            headers={"Content-Type": "application/json", "X-CSRF-Token": csrf_r2},
+        )
+        assert st_pd == 400 and b"packsync.jar" in b_pd, (st_pd, b_pd)
+
+        # 14h. Offline `sign --server --yes` displays sanitized description, blocks revision mismatch,
+        # blocks manifest-vs-index mismatch, and blocks rolled-back live index/manifest
+        # First re-import & export a fresh proposal against current live revision
+        st_imp_f, _, _ = req_raw(
+            op_ren2, f"{base}/api/admin/drafts/import/survival-1.21.1", method="POST",
+            headers={"X-CSRF-Token": csrf_r2},
+        )
+        assert st_imp_f == 200, st_imp_f
+        st_exp_f, _, b_exp_f = req_raw(
+            op_ren2, f"{base}/api/admin/drafts/survival-1.21.1/export-unsigned", method="POST",
+            headers={"X-CSRF-Token": csrf_r2},
+        )
+        assert st_exp_f == 200, (st_exp_f, b_exp_f)
+        desc_prop = json.loads(b_exp_f)["proposal"]
+        for p_entry in desc_prop["index_payload"]["packs"]:
+            if p_entry["name"] == "survival-1.21.1":
+                p_entry["description"] = "Official SMP\x1b[31m Pack"
+        desc_prop_path = tmp / "desc_prop.psunsigned"
+        desc_prop_path.write_text(json.dumps(desc_prop, indent=2))
+        r_desc = run([
+            str(SRV), "sign", str(desc_prop_path),
+            "--server", base, "--pub", str(pub_bundle),
+            "--key", str(key_bob), "-o", str(tmp / "desc_signed.psbundle"),
+            "--yes", "--passphrase-env", "PACKSYNC_TEST_PASS",
+        ])
+        assert "desc: Official SMP?[31m Pack" in r_desc.stdout and "\x1b" not in r_desc.stdout, r_desc.stdout
+        assert "rev 2 -> rev 3" in r_desc.stdout, r_desc.stdout
+
+        # Stale/jumped revision proposal MUST be blocked under --yes
+        jumped_prop = json.loads(json.dumps(desc_prop))
+        jumped_prop["index_payload"]["revision"] += 5
+        jumped_prop["manifests"][0]["payload"]["revision"] += 5
+        jumped_path = tmp / "jumped_prop.psunsigned"
+        jumped_path.write_text(json.dumps(jumped_prop, indent=2))
+        r_jump = run([
+            str(SRV), "sign", str(jumped_path),
+            "--server", base, "--pub", str(pub_bundle),
+            "--key", str(key_bob), "-o", str(tmp / "jump_fail.psbundle"),
+            "--yes", "--passphrase-env", "PACKSYNC_TEST_PASS",
+        ], check=False)
+        assert r_jump.returncode != 0 and "INDEX REVISION MISMATCH" in r_jump.stderr and "MANIFEST REVISION MISMATCH" in r_jump.stderr, (
+            r_jump.returncode, r_jump.stderr
+        )
+
+        # Serve older signed index & manifest on a mock server whose workstation high-water mark is higher -> MUST fail!
+        live_idx_now = (data / "packs/index.json").read_bytes()
+        live_mf_now = (data / "packs/survival-1.21.1/full/manifest.json").read_bytes()
+        rb_port = free_port()
+        rb_base = f"http://127.0.0.1:{rb_port}"
+
+        class _RbHandler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                if self.path == "/packs/index.json":
+                    body = live_idx_now
+                elif self.path.endswith("/manifest.json"):
+                    body = live_mf_now
+                else:
+                    self.send_response(404)
+                    self.end_headers()
+                    return
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+            def log_message(self, fmt, *args):
+                pass
+
+        rb_srv = ThreadingHTTPServer(("127.0.0.1", rb_port), _RbHandler)
+        threading.Thread(target=rb_srv.serve_forever, daemon=True).start()
+        try:
+            kr = json.loads(KNOWN_REVS_PATH.read_text()) if KNOWN_REVS_PATH.exists() else {"servers": {}}
+            kr.setdefault("servers", {})[rb_base] = {"index_revision": 999, "manifests": {"survival-1.21.1/full": 999}}
+            KNOWN_REVS_PATH.write_text(json.dumps(kr))
+            rb_prop = json.loads(json.dumps(desc_prop))
+            rb_prop["base_url"] = rb_base
+            for p_entry in rb_prop["index_payload"]["packs"]:
+                for vn, vi in p_entry["variants"].items():
+                    vi["url"] = f"{rb_base}/packs/{p_entry['name']}/{vn}/manifest.json"
+            rb_prop_path = tmp / "rb_prop.psunsigned"
+            rb_prop_path.write_text(json.dumps(rb_prop, indent=2))
+            r_rb = run([
+                str(SRV), "sign", str(rb_prop_path),
+                "--server", rb_base, "--pub", str(pub_bundle),
+                "--key", str(key_bob), "-o", str(tmp / "rb_should_fail.psbundle"),
+                "--yes", "--passphrase-env", "PACKSYNC_TEST_PASS",
+            ], check=False)
+            assert r_rb.returncode != 0 and "LIVE INDEX ROLLBACK" in r_rb.stderr and "LIVE MANIFEST ROLLBACK" in r_rb.stderr, (
+                r_rb.returncode, r_rb.stdout, r_rb.stderr
+            )
+        finally:
+            rb_srv.shutdown()
+            rb_srv.server_close()
+
+        # 14i. Forged /auth/callback?code=...&state=wrong MUST NOT clear an active OIDC tx cookie
+        st_l3, hdrs_l3, _ = req_raw(op_no_redir, f"{base}/auth/login")
+        assert st_l3 in (302, 307), st_l3
+        tx_cookie3 = hdrs_l3.get("set-cookie", "").split(";", 1)[0]
+        st_wrong_st, hdrs_wrong_st, _ = req_raw(
+            op_no_redir,
+            f"{base}/auth/callback?code=fake&state=wrong-state-value",
+            headers={"Cookie": tx_cookie3},
+        )
+        assert st_wrong_st == 401, st_wrong_st
+        assert "packsync_oidc_tx=" not in hdrs_wrong_st.get("set-cookie", ""), (
+            f"State mismatch must NOT clear tx cookie: {hdrs_wrong_st}"
+        )
+
+        # 14j. Startup PACKSYNC_KEY_BINDINGS fails fast on invalid or unknown key_id
+        r_bad_bind = run([
+            str(SRV), "serve", "--data", str(data), "--listen", f"127.0.0.1:{free_port()}",
+            "--public-url", base, "--pub", str(pub_bundle),
+            "--oidc-issuer", idp.issuer, "--oidc-client-id", "c",
+            "--oidc-required-group", "packsync-maintainers",
+            "--key-bindings", "alice=00000000000000000000000000000000", "--insecure-dev",
+        ], check=False)
+        assert r_bad_bind.returncode != 0 and "not present in loaded trusted keys" in r_bad_bind.stderr, r_bad_bind.stderr
+
+        # 14k. Restrictive permissions on publish.log (0600) and draft-blobs/ (0700)
+        assert (os.stat(data / "publish.log").st_mode & 0o777) == 0o600, oct(os.stat(data / "publish.log").st_mode)
+        assert (os.stat(data / "draft-blobs").st_mode & 0o777) == 0o700, oct(os.stat(data / "draft-blobs").st_mode)
 
         print("\nALL 14 OIDC + ADMIN UI + PACK BUILDER + FTS5 + KEY MGMT + SECURITY REGRESSION TESTS PASSED!")
     finally:

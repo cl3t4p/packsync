@@ -102,6 +102,9 @@ pub fn check_path(p: &str) -> Result<(), String> {
     if segs[0].eq_ignore_ascii_case(".packsync") {
         return Err(".packsync is reserved by the client".into());
     }
+    if segs.len() == 1 && segs[0].eq_ignore_ascii_case("packsync.jar") {
+        return Err("packsync.jar is reserved by the client".into());
+    }
     for s in &segs {
         if *s == "" || *s == "." || *s == ".." {
             return Err("empty, '.' or '..' segment".into());
@@ -445,6 +448,8 @@ mod tests {
         assert!(check_path("mods//a.jar").is_err());
         assert!(check_path(".packsync/state.json").is_err());
         assert!(check_path(".PACKSYNC/x").is_err());
+        assert!(check_path("packsync.jar").is_err());
+        assert!(check_path("PACKSYNC.JAR").is_err());
         assert!(check_path("mods/CON.jar").is_err());
         assert!(check_path("mods/nul").is_err());
         assert!(check_path("mods/bad?.jar").is_err());

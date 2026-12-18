@@ -11,6 +11,7 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 
@@ -68,11 +69,49 @@ pub fn atomic_write_bytes(dest: &Path, bytes: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
+pub fn ensure_private_dir(dir: &Path) -> Result<(), String> {
+    fs::create_dir_all(dir).map_err(|e| format!("create dir {}: {e}", dir.display()))?;
+    let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
+    Ok(())
+}
+
+pub fn set_mode_0600(path: &Path) {
+    let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+}
+
+pub fn atomic_write_bytes_private(dest: &Path, bytes: &[u8]) -> Result<(), String> {
+    let parent = dest
+        .parent()
+        .ok_or_else(|| format!("destination {} has no parent", dest.display()))?;
+    fs::create_dir_all(parent)
+        .map_err(|e| format!("create dir {}: {e}", parent.display()))?;
+    let mut tmp = tempfile::Builder::new()
+        .prefix(".tmp-")
+        .tempfile_in(parent)
+        .map_err(|e| format!("create temp file in {}: {e}", parent.display()))?;
+    let _ = tmp.as_file().set_permissions(fs::Permissions::from_mode(0o600));
+    tmp.write_all(bytes)
+        .and_then(|_| tmp.as_file().sync_all())
+        .map_err(|e| format!("write/fsync temp for {}: {e}", dest.display()))?;
+    tmp.persist(dest)
+        .map_err(|e| format!("atomic rename to {}: {}", dest.display(), e.error))?;
+    set_mode_0600(dest);
+    fsync_dir(parent)?;
+    Ok(())
+}
+
 pub fn atomic_write_json<T: Serialize>(dest: &Path, value: &T) -> Result<(), String> {
     let mut bytes = serde_json::to_vec_pretty(value)
         .map_err(|e| format!("serialize JSON for {}: {e}", dest.display()))?;
     bytes.push(b'\n');
     atomic_write_bytes(dest, &bytes)
+}
+
+pub fn atomic_write_json_private<T: Serialize>(dest: &Path, value: &T) -> Result<(), String> {
+    let mut bytes = serde_json::to_vec_pretty(value)
+        .map_err(|e| format!("serialize JSON for {}: {e}", dest.display()))?;
+    bytes.push(b'\n');
+    atomic_write_bytes_private(dest, &bytes)
 }
 
 pub fn sha256_file(path: &Path) -> Result<(String, u64), String> {
@@ -164,8 +203,10 @@ pub fn append_audit_log(data_dir: &Path, entry: &AuditLogEntry) -> Result<(), St
     let mut f = OpenOptions::new()
         .create(true)
         .append(true)
+        .mode(0o600)
         .open(&path)
         .map_err(|e| format!("open audit log {}: {e}", path.display()))?;
+    set_mode_0600(&path);
     f.write_all(line.as_bytes())
         .and_then(|_| f.sync_all())
         .map_err(|e| format!("write audit log {}: {e}", path.display()))
@@ -734,7 +775,7 @@ pub fn gc_data_report(data_dir: &Path, grace_secs: u64, dry_run: bool) -> Result
         if !to_delete_draft.is_empty() && draft_blobs_dir.is_dir() {
             fsync_dir(&draft_blobs_dir)?;
         }
-        atomic_write_json(&state_path, &state)?;
+        atomic_write_json_private(&state_path, &state)?;
         let _ = cleanup_stale_tmp(data_dir, MIN_GC_GRACE_SECS);
     }
 
@@ -746,6 +787,167 @@ pub fn gc_data_report(data_dir: &Path, grace_secs: u64, dry_run: bool) -> Result
         newly_marked,
         waiting_in_grace: waiting,
     })
+}
+
+
+// =============================================================================
+// Workstation Anti-Rollback Cache for Offline Signer / Remote CLI Commands
+// =============================================================================
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct KnownServerRevisions {
+    #[serde(default)]
+    index_revision: u64,
+    #[serde(default)]
+    manifests: BTreeMap<String, u64>,
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct KnownRevisionsFile {
+    #[serde(default)]
+    servers: BTreeMap<String, KnownServerRevisions>,
+}
+
+pub fn canonical_origin_key(raw_url: &str) -> Option<String> {
+    let u = url::Url::parse(raw_url).ok()?;
+    let scheme = u.scheme().to_ascii_lowercase();
+    let host = u.host_str()?.to_ascii_lowercase();
+    let port_part = match u.port() {
+        Some(p) if !((scheme == "https" && p == 443) || (scheme == "http" && p == 80)) => {
+            format!(":{p}")
+        }
+        _ => String::new(),
+    };
+    Some(format!("{scheme}://{host}{port_part}"))
+}
+
+fn known_revisions_path() -> Option<PathBuf> {
+    if let Ok(override_path) = std::env::var("PACKSYNC_KNOWN_REVISIONS") {
+        let trimmed = override_path.trim();
+        if !trimmed.is_empty() {
+            return Some(PathBuf::from(trimmed));
+        }
+    }
+    if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME")
+        && !xdg.trim().is_empty()
+    {
+        return Some(PathBuf::from(xdg).join("packsync").join("known-revisions.json"));
+    }
+    if let Ok(home) = std::env::var("HOME")
+        && !home.trim().is_empty()
+    {
+        return Some(
+            PathBuf::from(home)
+                .join(".config")
+                .join("packsync")
+                .join("known-revisions.json"),
+        );
+    }
+    None
+}
+
+fn load_known_revisions(path: &Path) -> KnownRevisionsFile {
+    fs::read_to_string(path)
+        .ok()
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default()
+}
+
+fn save_known_revisions(path: &Path, data: &KnownRevisionsFile) {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        let _ = ensure_private_dir(parent);
+    }
+    let _ = atomic_write_json_private(path, data);
+}
+
+pub fn check_known_index_revision(server_url: &str, rev: u64) -> Result<(), String> {
+    let Some(origin) = canonical_origin_key(server_url) else {
+        return Ok(());
+    };
+    let Some(path) = known_revisions_path() else {
+        return Ok(());
+    };
+    let known = load_known_revisions(&path);
+    if let Some(s) = known.servers.get(&origin)
+        && rev < s.index_revision
+    {
+        return Err(format!(
+            "ROLLBACK DETECTED for {origin} packs/index.json: server offered revision {rev},              but this workstation previously verified revision {}",
+            s.index_revision
+        ));
+    }
+    Ok(())
+}
+
+/// Records a cryptographically verified, non-rolled-back `index.json` revision and prunes
+/// manifest high-water marks for packs/variants that are cryptographically confirmed absent
+/// from that signed index (so legitimate unpublish + re-publish does not trigger false rollbacks).
+pub fn record_known_index_state(
+    server_url: &str,
+    rev: u64,
+    active_scopes: &HashSet<String>,
+) {
+    let Some(origin) = canonical_origin_key(server_url) else {
+        return;
+    };
+    let Some(path) = known_revisions_path() else {
+        return;
+    };
+    let mut known = load_known_revisions(&path);
+    let entry = known.servers.entry(origin).or_default();
+    if rev < entry.index_revision {
+        return;
+    }
+    let before_len = entry.manifests.len();
+    entry.manifests.retain(|scope, _| active_scopes.contains(scope));
+    if rev > entry.index_revision || entry.manifests.len() != before_len {
+        entry.index_revision = rev;
+        save_known_revisions(&path, &known);
+    }
+}
+
+pub fn check_known_manifest_revision(
+    server_url: &str,
+    pack: &str,
+    variant: &str,
+    rev: u64,
+) -> Result<(), String> {
+    let Some(origin) = canonical_origin_key(server_url) else {
+        return Ok(());
+    };
+    let Some(path) = known_revisions_path() else {
+        return Ok(());
+    };
+    let scope = format!("{pack}/{variant}");
+    let known = load_known_revisions(&path);
+    if let Some(s) = known.servers.get(&origin)
+        && let Some(&prev) = s.manifests.get(&scope)
+        && rev < prev
+    {
+        return Err(format!(
+            "ROLLBACK DETECTED for {origin} {scope}: server offered revision {rev},              but this workstation previously verified revision {prev}"
+        ));
+    }
+    Ok(())
+}
+
+pub fn record_known_manifest_revision(server_url: &str, pack: &str, variant: &str, rev: u64) {
+    let Some(origin) = canonical_origin_key(server_url) else {
+        return;
+    };
+    let Some(path) = known_revisions_path() else {
+        return;
+    };
+    let scope = format!("{pack}/{variant}");
+    let mut known = load_known_revisions(&path);
+    let entry = known.servers.entry(origin).or_default();
+    let prev = entry.manifests.get(&scope).copied().unwrap_or(0);
+    if rev > prev {
+        entry.manifests.insert(scope, rev);
+        save_known_revisions(&path, &known);
+    }
 }
 
 #[cfg(test)]

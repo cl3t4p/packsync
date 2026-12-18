@@ -40,6 +40,7 @@ const MAX_DRAFT_UPLOAD_BYTES: u64 = 256 * 1024 * 1024; // 256 MiB
 const MAX_BLOB_CHECK_HASHES: usize = 10_000;
 const MAX_AUDIT_TAIL_BYTES: u64 = 1024 * 1024; // 1 MiB tail read
 const MAX_CONCURRENT_UPLOADS: usize = 4;
+const MAX_CONCURRENT_MODRINTH: usize = 4;
 const UPLOAD_CHUNK_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 const UPLOAD_TOTAL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(600);
 pub const DEFAULT_MAX_DRAFT_BLOB_BYTES: u64 = 4 * 1024 * 1024 * 1024; // 4 GiB staging cap
@@ -64,6 +65,7 @@ struct AppState {
     mc_versions_cache: std::sync::RwLock<Option<Vec<String>>>,
     verify_in_progress: Arc<std::sync::atomic::AtomicBool>,
     upload_semaphore: Arc<tokio::sync::Semaphore>,
+    modrinth_semaphore: Arc<tokio::sync::Semaphore>,
     draft_quota_lock: Arc<std::sync::Mutex<()>>,
     draft_reserved_bytes: Arc<std::sync::atomic::AtomicU64>,
 }
@@ -637,32 +639,36 @@ async fn auth_callback(
                 .append(header::SET_COOKIE, HeaderValue::from_str(&clear_tx).unwrap());
             resp
         }
-        Ok(Err(e)) if e.starts_with("FORBIDDEN:") => {
-            let clear_tx = auth.format_cookie(auth.oidc_tx_cookie_name(), "", 0);
+        Ok(Err(e)) if e.forbidden => {
             let mut resp = (
                 StatusCode::FORBIDDEN,
                 Html(format!(
                     "<!DOCTYPE html><meta charset='utf-8'><h1>Access denied</h1><p>{}</p><p><a href='/'>Return to public catalog</a></p>",
-                    escape_html(&e)
+                    escape_html(&e.message)
                 )),
             )
                 .into_response();
-            resp.headers_mut()
-                .append(header::SET_COOKIE, HeaderValue::from_str(&clear_tx).unwrap());
+            if e.clear_tx {
+                let clear_tx = auth.format_cookie(auth.oidc_tx_cookie_name(), "", 0);
+                resp.headers_mut()
+                    .append(header::SET_COOKIE, HeaderValue::from_str(&clear_tx).unwrap());
+            }
             resp
         }
         Ok(Err(e)) => {
-            let clear_tx = auth.format_cookie(auth.oidc_tx_cookie_name(), "", 0);
             let mut resp = (
                 StatusCode::UNAUTHORIZED,
                 Html(format!(
                     "<!DOCTYPE html><meta charset='utf-8'><h1>Authentication failed</h1><p>{}</p><p><a href='/auth/login'>Try again</a></p>",
-                    escape_html(&e)
+                    escape_html(&e.message)
                 )),
             )
                 .into_response();
-            resp.headers_mut()
-                .append(header::SET_COOKIE, HeaderValue::from_str(&clear_tx).unwrap());
+            if e.clear_tx {
+                let clear_tx = auth.format_cookie(auth.oidc_tx_cookie_name(), "", 0);
+                resp.headers_mut()
+                    .append(header::SET_COOKIE, HeaderValue::from_str(&clear_tx).unwrap());
+            }
             resp
         }
         Err(_) => text_status(StatusCode::INTERNAL_SERVER_ERROR, "Internal error\n"),
@@ -950,6 +956,7 @@ async fn api_blob_put(
     if let Err(e) = tokio::fs::create_dir_all(&draft_blobs_dir).await {
         return json_error(StatusCode::INTERNAL_SERVER_ERROR, format!("mkdir failed: {e}"));
     }
+    let _ = fs::set_permissions(&draft_blobs_dir, std::os::unix::fs::PermissionsExt::from_mode(0o700));
 
     let dest = draft_blobs_dir.join(&sha);
     if tokio::fs::metadata(&pub_dest).await.map(|m| m.is_file()).unwrap_or(false)
@@ -1391,9 +1398,17 @@ struct ModrinthDepsReq {
 }
 
 async fn api_modrinth_deps(
+    State(st): State<Arc<AppState>>,
     Json(req): Json<ModrinthDepsReq>,
 ) -> Response {
+    let Ok(permit) = Arc::clone(&st.modrinth_semaphore).try_acquire_owned() else {
+        return json_error(
+            StatusCode::TOO_MANY_REQUESTS,
+            "Too many concurrent Modrinth lookups; please retry shortly",
+        );
+    };
     let res = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
         builder::modrinth_required_deps(
             &req.version_id,
             req.minecraft.as_deref(),
@@ -1411,9 +1426,17 @@ async fn api_modrinth_deps(
 }
 
 async fn api_modrinth_resolve(
+    State(st): State<Arc<AppState>>,
     Json(req): Json<ModrinthResolveReq>,
 ) -> Response {
+    let Ok(permit) = Arc::clone(&st.modrinth_semaphore).try_acquire_owned() else {
+        return json_error(
+            StatusCode::TOO_MANY_REQUESTS,
+            "Too many concurrent Modrinth downloads; please retry shortly",
+        );
+    };
     let res = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
         builder::modrinth_resolve_version(
             &req.version_id,
             req.title,
@@ -1899,6 +1922,7 @@ pub fn run_serve(cfg: ServeConfig) -> Result<(), String> {
             mc_versions_cache: std::sync::RwLock::new(None),
             verify_in_progress: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             upload_semaphore: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_UPLOADS)),
+            modrinth_semaphore: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_MODRINTH)),
             draft_quota_lock: Arc::new(std::sync::Mutex::new(())),
             draft_reserved_bytes: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         });

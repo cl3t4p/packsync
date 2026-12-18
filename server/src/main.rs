@@ -968,10 +968,15 @@ fn run() -> Result<(), String> {
                             .and_then(Value::as_array)
                             .map(|a| a.iter().filter_map(Value::as_str).collect())
                             .unwrap_or_default();
+                        let safe_name = builder::sanitize_terminal_str(name);
                         if files.is_empty() {
-                            println!("  {name}");
+                            println!("  {safe_name}");
                         } else {
-                            println!("  {name}  [files: {}]", files.join(", "));
+                            let safe_files: Vec<String> = files
+                                .iter()
+                                .map(|f| builder::sanitize_terminal_str(f))
+                                .collect();
+                            println!("  {safe_name}  [files: {}]", safe_files.join(", "));
                         }
                     }
                 }
@@ -1003,22 +1008,30 @@ fn run() -> Result<(), String> {
                 for h in hits {
                     println!(
                         "{:<10}  {:<28}  client:{:<8} server:{:<8}  {}",
-                        h.get("project_id").and_then(Value::as_str).unwrap_or(""),
-                        h.get("slug").and_then(Value::as_str).unwrap_or(""),
-                        h.get("client_side").and_then(Value::as_str).unwrap_or("?"),
-                        h.get("server_side").and_then(Value::as_str).unwrap_or("?"),
-                        h.get("title").and_then(Value::as_str).unwrap_or(""),
+                        builder::sanitize_terminal_str(h.get("project_id").and_then(Value::as_str).unwrap_or("")),
+                        builder::sanitize_terminal_str(h.get("slug").and_then(Value::as_str).unwrap_or("")),
+                        builder::sanitize_terminal_str(h.get("client_side").and_then(Value::as_str).unwrap_or("?")),
+                        builder::sanitize_terminal_str(h.get("server_side").and_then(Value::as_str).unwrap_or("?")),
+                        builder::sanitize_terminal_str(h.get("title").and_then(Value::as_str).unwrap_or("")),
                     );
                 }
                 Ok(())
             }
             ModrinthCmd::Info { project_id } => {
                 let p = modrinth_project(&project_id)?;
-                println!("{} ({})", p.get("title").and_then(Value::as_str).unwrap_or(""), p.get("slug").and_then(Value::as_str).unwrap_or(""));
-                println!("  ID:        {}", p.get("id").and_then(Value::as_str).unwrap_or(""));
-                println!("  Client:    {} | Server: {}", p.get("client_side").and_then(Value::as_str).unwrap_or("?"), p.get("server_side").and_then(Value::as_str).unwrap_or("?"));
+                println!(
+                    "{} ({})",
+                    builder::sanitize_terminal_str(p.get("title").and_then(Value::as_str).unwrap_or("")),
+                    builder::sanitize_terminal_str(p.get("slug").and_then(Value::as_str).unwrap_or("")),
+                );
+                println!("  ID:        {}", builder::sanitize_terminal_str(p.get("id").and_then(Value::as_str).unwrap_or("")));
+                println!(
+                    "  Client:    {} | Server: {}",
+                    builder::sanitize_terminal_str(p.get("client_side").and_then(Value::as_str).unwrap_or("?")),
+                    builder::sanitize_terminal_str(p.get("server_side").and_then(Value::as_str).unwrap_or("?")),
+                );
                 println!("  Downloads: {}", p.get("downloads").and_then(Value::as_u64).unwrap_or(0));
-                println!("  Summary:   {}", p.get("description").and_then(Value::as_str).unwrap_or(""));
+                println!("  Summary:   {}", builder::sanitize_terminal_str(p.get("description").and_then(Value::as_str).unwrap_or("")));
                 Ok(())
             }
             ModrinthCmd::Versions { project_id, mc, loader } => {
@@ -1027,10 +1040,10 @@ fn run() -> Result<(), String> {
                 for v in arr.iter().take(20) {
                     println!(
                         "{:<10}  {:<22}  ({:<7})  {}",
-                        v.get("id").and_then(Value::as_str).unwrap_or(""),
-                        v.get("version_number").and_then(Value::as_str).unwrap_or(""),
-                        v.get("version_type").and_then(Value::as_str).unwrap_or(""),
-                        v.get("name").and_then(Value::as_str).unwrap_or(""),
+                        builder::sanitize_terminal_str(v.get("id").and_then(Value::as_str).unwrap_or("")),
+                        builder::sanitize_terminal_str(v.get("version_number").and_then(Value::as_str).unwrap_or("")),
+                        builder::sanitize_terminal_str(v.get("version_type").and_then(Value::as_str).unwrap_or("")),
+                        builder::sanitize_terminal_str(v.get("name").and_then(Value::as_str).unwrap_or("")),
                     );
                 }
                 Ok(())
@@ -1527,6 +1540,27 @@ fn run() -> Result<(), String> {
                     }
                 }
                 let bindings = AuthManager::parse_key_bindings(key_bindings.as_deref())?;
+                for (principal, kid) in &bindings {
+                    if kid.len() != 32 || !kid.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()) {
+                        return Err(format!(
+                            "PACKSYNC_KEY_BINDINGS: invalid key_id '{kid}' for '{principal}' (expected 32 lowercase hex chars)"
+                        ));
+                    }
+                    if !trusted_keys.is_empty() && !trusted_keys.iter().any(|k| k.key_id == *kid) {
+                        return Err(format!(
+                            "PACKSYNC_KEY_BINDINGS: bound key_id '{kid}' for '{principal}' is not present in loaded trusted keys"
+                        ));
+                    }
+                }
+                if data.join(storage::DRAFT_BLOBS_DIR).is_dir() {
+                    let _ = storage::ensure_private_dir(&data.join(storage::DRAFT_BLOBS_DIR));
+                }
+                for private_file in ["publish.log", ".gc-state.json"] {
+                    let pf = data.join(private_file);
+                    if pf.is_file() {
+                        storage::set_mode_0600(&pf);
+                    }
+                }
                 let session_key = AuthManager::derive_session_key(session_secret.as_deref());
                 Some(AuthManager::new(
                     OidcConfig {

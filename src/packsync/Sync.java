@@ -289,6 +289,7 @@ public final class Sync {
             if (listedLower.contains(old.toLowerCase(Locale.ROOT))) continue;
             try {
                 Path p = resolveSafe(old);
+                assertNotSelfJar(p);
                 assertNoSymlinkUnderRoot(root, p);
                 if (Files.deleteIfExists(p)) {
                     result.removed++;
@@ -402,6 +403,7 @@ public final class Sync {
             } catch (IllegalArgumentException ex) {
                 throw new SecurityViolationException("Invalid manifest: " + ex.getMessage(), ex);
             }
+            assertNotSelfJar(e.target);
             if (!seen.add(e.path.toLowerCase(Locale.ROOT)))
                 throw new IOException("Invalid manifest: duplicate path " + e.path);
             try {
@@ -413,6 +415,12 @@ public final class Sync {
                 throw new IOException("Invalid manifest: bad url for " + e.path + ": " + ex.getMessage());
             }
             checkTransportSecurity(e.url, "file".equalsIgnoreCase(manifestUri.getScheme()));
+            if ("https".equalsIgnoreCase(manifestUri.getScheme())
+                    && !Boolean.getBoolean("packsync.insecureDev")
+                    && !"https".equalsIgnoreCase(e.url.getScheme())) {
+                throw new SecurityViolationException(
+                        "Refusing non-HTTPS file URL inside HTTPS manifest: " + e.url);
+            }
             out.add(e);
         }
         if (!unknown.isEmpty()) Log.warn("Ignoring unknown manifest keys (misspelled?): " + String.join(", ", unknown));
@@ -546,6 +554,7 @@ public final class Sync {
 
     /** Replaces the game's file with the verified download. */
     private void install(Entry e, Map<String, Map<String, Object>> newState) throws IOException {
+        assertNotSelfJar(e.target);
         assertNoSymlinkUnderRoot(root, e.target);
         Files.createDirectories(e.target.getParent());
         assertNoSymlinkUnderRoot(root, e.target);
@@ -644,6 +653,15 @@ public final class Sync {
 
     // ---------------------------------------------------------------- helpers
 
+    /** Refuses to overwrite or delete the running packsync agent jar itself. */
+    private static void assertNotSelfJar(Path target) throws SecurityViolationException {
+        Path self = Installer.selfJar();
+        if (self != null && target.toAbsolutePath().normalize().equals(self.toAbsolutePath().normalize())) {
+            throw new SecurityViolationException(
+                    "Refusing to overwrite or delete the running packsync agent jar: " + target);
+        }
+    }
+
     /** Verifies no path component strictly under {@code base} (up to and including {@code target}) is a symlink. */
     static void assertNoSymlinkUnderRoot(Path base, Path target) throws IOException {
         Path normBase = base.toAbsolutePath().normalize();
@@ -667,6 +685,8 @@ public final class Sync {
             throw new IllegalArgumentException("unsafe path '" + rel + "'");
         String[] segs = rel.split("/", -1);
         if (segs[0].equalsIgnoreCase(STATE_DIR))
+            throw new IllegalArgumentException("reserved path '" + rel + "'");
+        if (segs.length == 1 && segs[0].equalsIgnoreCase("packsync.jar"))
             throw new IllegalArgumentException("reserved path '" + rel + "'");
         for (String seg : segs) {
             if (seg.isEmpty() || seg.equals(".") || seg.equals(".."))
@@ -783,10 +803,18 @@ public final class Sync {
     }
 
     @SuppressWarnings("unchecked")
-    private LocalState loadState() {
+    private LocalState loadState() throws SecurityViolationException {
         LocalState out = new LocalState();
         Path f = stateFile();
-        if (!Files.isRegularFile(f)) return out;
+        try {
+            assertNoSymlinkUnderRoot(root, f);
+        } catch (SecurityViolationException ex) {
+            throw ex;
+        } catch (IOException ex) {
+            Log.warn("Ignoring unreadable state file path: " + ex.getMessage());
+            return out;
+        }
+        if (!Files.isRegularFile(f, java.nio.file.LinkOption.NOFOLLOW_LINKS)) return out;
         try {
             Map<String, Object> parsed = Json.parseObject(Files.readString(f, StandardCharsets.UTF_8));
             Object files = parsed.get("files");

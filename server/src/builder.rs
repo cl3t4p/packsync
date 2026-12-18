@@ -6,7 +6,10 @@ use crate::publish::{
 use crate::remote::{
     BUNDLE_FORMAT, BundleMeta, PublishCommitRequest, SignedManifestCommit,
 };
-use crate::storage::{DRAFT_BLOBS_DIR, fsync_dir};
+use crate::storage::{
+    DRAFT_BLOBS_DIR, check_known_index_revision, check_known_manifest_revision, ensure_private_dir,
+    fsync_dir, record_known_index_state, record_known_manifest_revision,
+};
 use crate::validate::{
     SHA256_RE, check_path, glob_to_regex, is_valid_pack_name, is_valid_variant_name,
     validate_public_base_url,
@@ -222,6 +225,7 @@ fn validate_draft_basic(draft: &DraftPack) -> Result<(), String> {
     if !is_valid_pack_name(&draft.name) {
         return Err(format!("Invalid pack name '{}'", draft.name));
     }
+    crate::publish::validate_expires_days(draft.expires_days)?;
     if let Some(ref ld) = draft.loader
         && !ld.trim().is_empty()
     {
@@ -803,7 +807,7 @@ pub fn ingest_custom_draft_file(
     let blobs_dir = data_dir.join("blobs");
     let draft_blobs_dir = data_dir.join(DRAFT_BLOBS_DIR);
     let tmp_dir = data_dir.join("tmp");
-    fs::create_dir_all(&draft_blobs_dir).map_err(|e| format!("mkdir draft-blobs: {e}"))?;
+    ensure_private_dir(&draft_blobs_dir).map_err(|e| format!("mkdir draft-blobs: {e}"))?;
     fs::create_dir_all(&tmp_dir).map_err(|e| format!("mkdir tmp: {e}"))?;
 
     let sha256 = hex::encode(Sha256::digest(bytes));
@@ -865,7 +869,7 @@ pub fn ingest_custom_draft_file_from_path(
     }
     let blobs_dir = data_dir.join("blobs");
     let draft_blobs_dir = data_dir.join(DRAFT_BLOBS_DIR);
-    fs::create_dir_all(&draft_blobs_dir).map_err(|e| format!("mkdir draft-blobs: {e}"))?;
+    ensure_private_dir(&draft_blobs_dir).map_err(|e| format!("mkdir draft-blobs: {e}"))?;
 
     let pub_dest = blobs_dir.join(&sha256);
     let draft_dest = draft_blobs_dir.join(&sha256);
@@ -997,7 +1001,7 @@ pub fn export_unsigned_from_draft(
         resolved_variants.insert(vn.clone(), r);
     }
 
-    let (generated, expires) = iso_now_plus_days(draft.expires_days);
+    let (generated, expires) = iso_now_plus_days(draft.expires_days)?;
     let mut warnings = Vec::new();
     let mut manifests = Vec::new();
     let mut var_infos = BTreeMap::new();
@@ -1235,6 +1239,13 @@ pub fn run_sign_proposal(opts: SignProposalOptions<'_>) -> Result<(), String> {
     if prop.index_payload.schema != 2 || prop.index_payload.revision < 1 {
         return Err("index_payload has invalid schema or revision".into());
     }
+    if let Some(ref exp_str) = prop.index_payload.expires {
+        let dt = chrono::DateTime::parse_from_rfc3339(exp_str)
+            .map_err(|e| format!("index_payload: invalid expires timestamp '{}': {e}", sanitize_terminal_str(exp_str)))?;
+        if Utc::now() > dt.with_timezone(&Utc) {
+            return Err(format!("index_payload: expires timestamp '{}' is already in the past", sanitize_terminal_str(exp_str)));
+        }
+    }
     if let Some(ref inst_url) = prop.index_payload.installer {
         let _ = validate_public_base_url(inst_url, opts.insecure_dev)
             .map_err(|e| format!("index_payload.installer invalid: {e}"))?;
@@ -1292,6 +1303,13 @@ pub fn run_sign_proposal(opts: SignProposalOptions<'_>) -> Result<(), String> {
         }
         if m.payload.revision < 1 {
             return Err(format!("{}/{}: revision must be >= 1", m.pack, m.variant));
+        }
+        if let Some(ref exp_str) = m.payload.expires {
+            let dt = chrono::DateTime::parse_from_rfc3339(exp_str)
+                .map_err(|e| format!("{}/{}: invalid expires timestamp '{}': {e}", m.pack, m.variant, sanitize_terminal_str(exp_str)))?;
+            if Utc::now() > dt.with_timezone(&Utc) {
+                return Err(format!("{}/{}: expires timestamp '{}' is already in the past", m.pack, m.variant, sanitize_terminal_str(exp_str)));
+            }
         }
         // Verify manifest is consistently listed in index_payload
         let idx_v = prop
@@ -1376,7 +1394,22 @@ pub fn run_sign_proposal(opts: SignProposalOptions<'_>) -> Result<(), String> {
                 match r.body_mut().read_json::<crate::crypto::SignedEnvelope>() {
                     Ok(env) => match verify_envelope(&env, CTX_INDEX, &verify_keys) {
                         Ok((bytes, _kid)) => match serde_json::from_slice::<IndexPayload>(&bytes) {
-                            Ok(parsed) => Some(parsed),
+                            Ok(parsed) => match check_known_index_revision(srv, parsed.revision) {
+                                Ok(()) => {
+                                    let active_scopes: HashSet<String> = parsed
+                                        .packs
+                                        .iter()
+                                        .flat_map(|p| p.variants.keys().map(move |vn| format!("{}/{vn}", p.name)))
+                                        .collect();
+                                    record_known_index_state(srv, parsed.revision, &active_scopes);
+                                    Some(parsed)
+                                }
+                                Err(rb_err) => {
+                                    sensitive_index_change = true;
+                                    index_diff_warnings.push(format!("LIVE INDEX ROLLBACK: {rb_err}"));
+                                    None
+                                }
+                            },
                             Err(e) => {
                                 sensitive_index_change = true;
                                 index_diff_warnings.push(format!(
@@ -1465,6 +1498,15 @@ pub fn run_sign_proposal(opts: SignProposalOptions<'_>) -> Result<(), String> {
     let removed_packs: HashSet<&str> = prop.removed_packs.iter().map(String::as_str).collect();
 
     if let Some(ref live) = live_index {
+        if prop.index_payload.revision != live.revision + 1 {
+            sensitive_index_change = true;
+            index_diff_warnings.push(format!(
+                "INDEX REVISION MISMATCH: live index is rev {}, but proposal claims rev {} (expected {})",
+                live.revision,
+                prop.index_payload.revision,
+                live.revision + 1,
+            ));
+        }
         if prop.index_payload.installer != live.installer
             || prop.index_payload.installer_sha256 != live.installer_sha256
         {
@@ -1682,6 +1724,11 @@ pub fn run_sign_proposal(opts: SignProposalOptions<'_>) -> Result<(), String> {
                 sanitize_terminal_str(p.minecraft.as_deref().unwrap_or("-")),
                 sanitize_terminal_str(p.loader.as_deref().unwrap_or("-")),
             );
+            if let Some(ref desc) = p.description
+                && !desc.trim().is_empty()
+            {
+                println!("        desc: {}", sanitize_terminal_str(desc));
+            }
             for (vn, vi) in &p.variants {
                 println!(
                     "        - {} ({} files, {} bytes) -> {}",
@@ -1737,11 +1784,126 @@ pub fn run_sign_proposal(opts: SignProposalOptions<'_>) -> Result<(), String> {
                 other_hosts.insert(sanitize_terminal_str(u.host_str().unwrap_or("?")));
             }
         }
+        // Fetch existing live manifest from explicit --server and VERIFY its Ed25519+ML-DSA-87 signature,
+        // workstation anti-rollback high-water mark, and consistency with live packs/index.json before diffing.
+        let live_idx_variant = live_index
+            .as_ref()
+            .and_then(|li| li.packs.iter().find(|p| p.name == m.pack))
+            .and_then(|p| p.variants.get(&m.variant));
+        let mut mf_warnings: Vec<String> = Vec::new();
+        let old_mf: Option<ManifestPayload> = if let Some(srv) = validated_server_override.as_deref() {
+            let live_url = format!(
+                "{}/packs/{}/{}/manifest.json",
+                srv.trim_end_matches('/'),
+                m.pack,
+                m.variant
+            );
+            match agent.get(&live_url).call() {
+                Ok(mut r) if r.status().as_u16() == 200 => {
+                    match r.body_mut().read_json::<crate::crypto::SignedEnvelope>() {
+                        Ok(env) => match verify_envelope(&env, CTX_MANIFEST, &verify_keys) {
+                            Ok((bytes, _kid)) => match serde_json::from_slice::<ManifestPayload>(&bytes) {
+                                Ok(parsed) => {
+                                    if parsed.pack != m.pack || parsed.variant != m.variant {
+                                        sensitive_index_change = true;
+                                        mf_warnings.push("live manifest scope mismatch — showing ALL files instead of diff".into());
+                                        None
+                                    } else if let Err(rb_err) = check_known_manifest_revision(srv, &m.pack, &m.variant, parsed.revision) {
+                                        sensitive_index_change = true;
+                                        mf_warnings.push(format!("LIVE MANIFEST ROLLBACK: {rb_err} — showing ALL files instead of diff"));
+                                        None
+                                    } else {
+                                        let live_bytes: u64 = parsed.files.iter().map(|f| f.size).sum();
+                                        let idx_mismatch = live_idx_variant.map(|vi| {
+                                            vi.files != parsed.files.len() || vi.bytes != live_bytes
+                                        }).unwrap_or(false);
+                                        if idx_mismatch {
+                                            sensitive_index_change = true;
+                                            let vi = live_idx_variant.unwrap();
+                                            mf_warnings.push(format!(
+                                                "LIVE MANIFEST INCONSISTENT WITH LIVE INDEX: live manifest rev {} has {} files / {} bytes,                                                  but live index.json declares {} files / {} bytes — possible diff-hiding rollback; showing ALL files",
+                                                parsed.revision, parsed.files.len(), live_bytes, vi.files, vi.bytes
+                                            ));
+                                            None
+                                        } else {
+                                            record_known_manifest_revision(srv, &m.pack, &m.variant, parsed.revision);
+                                            if m.payload.revision != parsed.revision + 1 {
+                                                sensitive_index_change = true;
+                                                mf_warnings.push(format!(
+                                                    "MANIFEST REVISION MISMATCH: live manifest is rev {}, but proposal claims rev {} (expected {})",
+                                                    parsed.revision, m.payload.revision, parsed.revision + 1
+                                                ));
+                                            }
+                                            Some(parsed)
+                                        }
+                                    }
+                                }
+                                Err(e) => {
+                                    sensitive_index_change = true;
+                                    mf_warnings.push(format!("live manifest JSON parse failed ({e}) — showing ALL files"));
+                                    None
+                                }
+                            },
+                            Err(e) => {
+                                sensitive_index_change = true;
+                                mf_warnings.push(format!("live manifest signature NOT verified ({e}); pass --pub to verify — showing ALL files"));
+                                None
+                            }
+                        },
+                        Err(e) => {
+                            sensitive_index_change = true;
+                            mf_warnings.push(format!("live manifest envelope parse failed ({e}) — showing ALL files"));
+                            None
+                        }
+                    }
+                }
+                Ok(r) if r.status().as_u16() == 404 => {
+                    if live_idx_variant.is_some() {
+                        sensitive_index_change = true;
+                        mf_warnings.push(format!(
+                            "LIVE MANIFEST MISSING (HTTP 404): {}/{} is listed in live index.json but returned 404 — showing ALL files",
+                            sanitize_terminal_str(&m.pack), sanitize_terminal_str(&m.variant)
+                        ));
+                    } else if m.payload.revision > 1 {
+                        sensitive_index_change = true;
+                        mf_warnings.push(format!(
+                            "MANIFEST REVISION MISMATCH: new variant {}/{} returned 404 but proposal claims rev {} (expected 1)",
+                            sanitize_terminal_str(&m.pack), sanitize_terminal_str(&m.variant), m.payload.revision
+                        ));
+                    }
+                    None
+                }
+                Ok(r) => {
+                    if live_idx_variant.is_some() {
+                        sensitive_index_change = true;
+                        mf_warnings.push(format!(
+                            "live manifest returned HTTP {} — showing ALL files",
+                            r.status().as_u16()
+                        ));
+                    }
+                    None
+                }
+                Err(e) => {
+                    if live_idx_variant.is_some() {
+                        sensitive_index_change = true;
+                        mf_warnings.push(format!("could not fetch live manifest ({e}) — showing ALL files"));
+                    }
+                    None
+                }
+            }
+        } else {
+            None
+        };
+
+        let rev_label = match old_mf.as_ref() {
+            Some(prev) => format!("rev {} -> rev {}", prev.revision, m.payload.revision),
+            None => format!("-> rev {}", m.payload.revision),
+        };
         println!(
-            "  {}/{} -> rev {} ({} files: {} Modrinth CDN, {} server blobs{})",
+            "  {}/{} {} ({} files: {} Modrinth CDN, {} server blobs{})",
             sanitize_terminal_str(&m.pack),
             sanitize_terminal_str(&m.variant),
-            m.payload.revision,
+            rev_label,
             m.payload.files.len(),
             modrinth_cnt,
             local_cnt,
@@ -1757,37 +1919,19 @@ pub fn run_sign_proposal(opts: SignProposalOptions<'_>) -> Result<(), String> {
             clean_display.join(", "),
             sanitize_terminal_str(m.payload.expires.as_deref().unwrap_or("(none)"))
         );
-
-        // Fetch existing live manifest from explicit --server and VERIFY its Ed25519+ML-DSA-87 signature before diffing
-        let old_mf: Option<ManifestPayload> = validated_server_override.as_deref().and_then(|srv| {
-            let live_url = format!(
-                "{}/packs/{}/{}/manifest.json",
-                srv.trim_end_matches('/'),
-                m.pack,
-                m.variant
+        if let Some(ref prev) = old_mf
+            && prev.clean != m.payload.clean
+        {
+            let old_clean: Vec<String> = prev.clean.iter().map(|c| sanitize_terminal_str(c)).collect();
+            println!(
+                "    CLEAN FOLDERS CHANGED: [{}] -> [{}]",
+                old_clean.join(", "),
+                clean_display.join(", ")
             );
-            agent.get(&live_url).call().ok().and_then(|mut r| {
-                if r.status().as_u16() != 200 {
-                    return None;
-                }
-                let env: crate::crypto::SignedEnvelope = r.body_mut().read_json().ok()?;
-                match verify_envelope(&env, CTX_MANIFEST, &verify_keys) {
-                    Ok((bytes, _kid)) => {
-                        let parsed: ManifestPayload = serde_json::from_slice(&bytes).ok()?;
-                        if parsed.pack == m.pack && parsed.variant == m.variant {
-                            Some(parsed)
-                        } else {
-                            eprintln!("    WARNING: live manifest scope mismatch — showing ALL files instead of diff");
-                            None
-                        }
-                    }
-                    Err(e) => {
-                        eprintln!("    WARNING: live manifest signature NOT verified ({e}); pass --pub to verify — showing ALL files instead of diff");
-                        None
-                    }
-                }
-            })
-        });
+        }
+        for w in &mf_warnings {
+            eprintln!("    WARNING: {w}");
+        }
         let (added, updated, removed) = diff_files(old_mf.as_ref(), &m.payload.files);
         let by_path: HashMap<&str, &ManifestFileEntry> =
             m.payload.files.iter().map(|f| (f.path.as_str(), f)).collect();
@@ -1818,22 +1962,32 @@ pub fn run_sign_proposal(opts: SignProposalOptions<'_>) -> Result<(), String> {
             );
         }
         if let Some(ref prev) = old_mf {
-            let old_urls: HashMap<&str, (&str, &str)> = prev
+            let old_meta: HashMap<&str, (&str, &str, u64)> = prev
                 .files
                 .iter()
-                .map(|f| (f.path.as_str(), (f.sha256.as_str(), f.url.as_str())))
+                .map(|f| (f.path.as_str(), (f.sha256.as_str(), f.url.as_str(), f.size)))
                 .collect();
             for f in &m.payload.files {
-                if let Some(&(old_sha, old_url)) = old_urls.get(f.path.as_str())
+                if let Some(&(old_sha, old_url, old_size)) = old_meta.get(f.path.as_str())
                     && old_sha == f.sha256
-                    && old_url != f.url
                 {
-                    println!(
-                        "      ~ {}  [URL CHANGED: {} -> {}]",
-                        sanitize_terminal_str(&f.path),
-                        sanitize_terminal_str(old_url),
-                        sanitize_terminal_str(&f.url),
-                    );
+                    if old_url != f.url {
+                        println!(
+                            "      ~ {}  [URL CHANGED: {} -> {}]",
+                            sanitize_terminal_str(&f.path),
+                            sanitize_terminal_str(old_url),
+                            sanitize_terminal_str(&f.url),
+                        );
+                    }
+                    if old_size != f.size {
+                        sensitive_index_change = true;
+                        eprintln!(
+                            "    WARNING: {} size changed ({} -> {}) without sha256 change!",
+                            sanitize_terminal_str(&f.path),
+                            old_size,
+                            f.size
+                        );
+                    }
                 }
             }
         }
