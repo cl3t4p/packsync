@@ -329,6 +329,23 @@ pub fn collect_draft_referenced_blobs(data_dir: &Path) -> HashSet<String> {
     refs
 }
 
+
+/// Computes total bytes of regular files directly inside `dir` (returns 0 if dir does not exist).
+pub fn dir_total_bytes(dir: &Path) -> u64 {
+    let Ok(rd) = fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut total = 0u64;
+    for entry in rd.flatten() {
+        if let Ok(meta) = entry.metadata()
+            && meta.is_file()
+        {
+            total = total.saturating_add(meta.len());
+        }
+    }
+    total
+}
+
 /// Promotes a verified private draft/staged blob (`data/draft-blobs/<sha>`) into the public
 /// content-addressed store (`data/blobs/<sha>`). Re-hashes the file before publishing to guarantee
 /// integrity. Returns `Ok(true)` if a new public blob was created, `Ok(false)` if already public.

@@ -2,6 +2,7 @@
 """End-to-end OIDC + Admin UI + multi-maintainer offline-signed publishing tests."""
 import base64
 import hashlib
+import io
 import http.cookiejar
 import json
 import os
@@ -1036,6 +1037,86 @@ def main():
                 headers={"Content-Type": "application/json", "X-CSRF-Token": csrf_bob2},
             )
             assert st_bp == 400, f"Expected 400 for invalid pack name '{bad_pack}', got {st_bp}"
+
+        # 13x. Unreferenced blob stuffed into a validly signed .psbundle MUST be rejected (no arbitrary file hosting)
+        unpub_rogue_src = tmp / "unpub_rogue_src.psbundle"
+        run([
+            str(SRV), "bundle-unpublish", "survival-1.21.1",
+            "--server", base, "--key", str(key_bob), "--pub", str(pub_bundle),
+            "-o", str(unpub_rogue_src), "--passphrase-env", "PACKSYNC_TEST_PASS",
+        ])
+        rogue_payload = b"arbitrary-unsigned-file-bytes"
+        rogue_sha = hashlib.sha256(rogue_payload).hexdigest()
+        rogue_bundle_bytes = io.BytesIO()
+        with zipfile.ZipFile(unpub_rogue_src, "r") as zin, zipfile.ZipFile(rogue_bundle_bytes, "w") as zout:
+            for item in zin.infolist():
+                zout.writestr(item, zin.read(item.filename))
+            zout.writestr(f"blobs/{rogue_sha}", rogue_payload)
+        st_rb, _, b_rb = req_raw(
+            op_bob2, f"{base}/api/admin/bundle/preview", method="POST",
+            data=rogue_bundle_bytes.getvalue(),
+            headers={"Content-Type": "application/octet-stream", "X-CSRF-Token": csrf_bob2},
+        )
+        assert st_rb == 400 and b"unreferenced blob" in b_rb, (st_rb, b_rb)
+        assert not (data / "blobs" / rogue_sha).exists()
+
+        # 13y. Offline `sign --server --yes` fails closed on unreachable server AND on injected mrpack launcher bundle
+        r_unreach = run([
+            str(SRV), "sign", str(tampered_prop_path),
+            "--server", f"http://127.0.0.1:{free_port()}", "--pub", str(pub_bundle),
+            "--key", str(key_bob), "-o", str(tmp / "should_fail_unreach.psbundle"),
+            "--yes", "--passphrase-env", "PACKSYNC_TEST_PASS",
+        ], check=False)
+        assert r_unreach.returncode != 0 and "cannot verify untouched index entries" in r_unreach.stderr, (
+            r_unreach.returncode, r_unreach.stderr
+        )
+
+        # Import survival-1.21.1 draft, export proposal, then inject a malicious mrpack into touched pack
+        st_imp_s, _, _ = req_raw(
+            op_bob2, f"{base}/api/admin/drafts/import/survival-1.21.1", method="POST",
+            headers={"X-CSRF-Token": csrf_bob2},
+        )
+        assert st_imp_s == 200, st_imp_s
+        st_exp_s, _, b_exp_s = req_raw(
+            op_bob2, f"{base}/api/admin/drafts/survival-1.21.1/export-unsigned", method="POST",
+            headers={"X-CSRF-Token": csrf_bob2},
+        )
+        assert st_exp_s == 200, (st_exp_s, b_exp_s)
+        mr_prop = json.loads(b_exp_s)["proposal"]
+        for p_entry in mr_prop["index_payload"]["packs"]:
+            if p_entry["name"] == "survival-1.21.1":
+                p_entry["variants"]["full"]["mrpack"] = f"{base}/packs/survival-1.21.1/full/pack.mrpack"
+                p_entry["variants"]["full"]["mrpack_sha256"] = "1" * 64
+        mr_prop_path = tmp / "tampered_mrpack.psunsigned"
+        mr_prop_path.write_text(json.dumps(mr_prop, indent=2))
+        r_mr_sign = run([
+            str(SRV), "sign", str(mr_prop_path),
+            "--server", base, "--pub", str(pub_bundle),
+            "--key", str(key_bob), "-o", str(tmp / "should_fail_mrpack.psbundle"),
+            "--yes", "--passphrase-env", "PACKSYNC_TEST_PASS",
+        ], check=False)
+        assert r_mr_sign.returncode != 0 and "LAUNCHER BUNDLE CHANGED" in r_mr_sign.stderr, (
+            r_mr_sign.returncode, r_mr_sign.stderr
+        )
+
+        # 13z. Java client `isUpToDate` rejects a pre-existing symlink pointing to a hash-matching file outside gameDir
+        g_sym2 = tmp / "game_sym_uptodate"
+        (g_sym2 / "mods").mkdir(parents=True)
+        outside_copy = tmp / "outside_matching_mod.jar"
+        surv_mf_raw = json.loads((data / "packs/survival-1.21.1/full/manifest.json").read_text())
+        surv_mf_inner = json.loads(base64.b64decode(surv_mf_raw["payload_b64"]))
+        first_file = surv_mf_inner["files"][0]
+        outside_copy.write_bytes((data / "blobs" / first_file["sha256"]).read_bytes())
+        target_in_game = g_sym2 / first_file["path"]
+        target_in_game.parent.mkdir(parents=True, exist_ok=True)
+        os.symlink(outside_copy, target_in_game)
+        r_sym2 = run([
+            "java", f"-Dpacksync.keys={pub_bundle}", "-jar", str(JAR),
+            "sync", f"{base}/packs/survival-1.21.1/full/manifest.json", str(g_sym2),
+        ], check=False)
+        assert r_sym2.returncode != 0 and "symbolic link" in (r_sym2.stdout + r_sym2.stderr), (
+            r_sym2.returncode, r_sym2.stdout, r_sym2.stderr
+        )
 
         print("\nALL 13 OIDC + ADMIN UI + PACK BUILDER + FTS5 + KEY MGMT + SECURITY REGRESSION TESTS PASSED!")
     finally:

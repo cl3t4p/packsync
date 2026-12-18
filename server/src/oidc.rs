@@ -425,7 +425,7 @@ impl AuthManager {
     }
 
     pub fn end_session_url(&self) -> Option<String> {
-        let doc = self.discovery.read().ok()?.clone()?;
+        let doc = self.get_discovery().ok()?;
         let ep = doc.end_session_endpoint?;
         let mut u = url::Url::parse(&ep).ok()?;
         u.query_pairs_mut()

@@ -1,5 +1,4 @@
 use crate::crypto::{CTX_INDEX, CTX_MANIFEST, HybridKeyPair, HybridPublicKey, sign_envelope, verify_envelope};
-use ureq::ResponseExt;
 use crate::publish::{
     IndexPackInfo, IndexPayload, IndexVariantInfo, ManifestFileEntry, ManifestPayload, diff_files,
     iso_now_plus_days, read_existing_index, read_existing_manifest,
@@ -396,9 +395,52 @@ fn is_valid_modrinth_id(id: &str) -> bool {
 fn modrinth_agent() -> ureq::Agent {
     let cfg = ureq::Agent::config_builder()
         .timeout_global(Some(Duration::from_secs(60)))
-        .max_redirects(3)
+        .max_redirects(0)
         .build();
     ureq::Agent::new_with_config(cfg)
+}
+
+/// Performs a GET request following at most `max_hops` redirects, validating every redirect target
+/// with `validate_target` BEFORE connecting to it.
+fn get_with_validated_redirects<F>(
+    agent: &ureq::Agent,
+    initial_url: &str,
+    max_hops: usize,
+    validate_target: F,
+) -> Result<(ureq::http::Response<ureq::Body>, String), String>
+where
+    F: Fn(&str) -> Result<(), String>,
+{
+    let mut current = initial_url.to_string();
+    validate_target(&current)?;
+    for hop in 0..=max_hops {
+        let resp = agent
+            .get(&current)
+            .header("User-Agent", USER_AGENT)
+            .call()
+            .map_err(|e| format!("request {current}: {e}"))?;
+        let status = resp.status().as_u16();
+        if matches!(status, 301 | 302 | 303 | 307 | 308) {
+            if hop == max_hops {
+                return Err(format!("too many redirects fetching {initial_url}"));
+            }
+            let loc = resp
+                .headers()
+                .get("location")
+                .and_then(|v| v.to_str().ok())
+                .ok_or_else(|| format!("redirect ({status}) without Location header from {current}"))?;
+            let base = url::Url::parse(&current).map_err(|e| format!("parse URL {current}: {e}"))?;
+            let next = base
+                .join(loc)
+                .map_err(|e| format!("invalid redirect Location '{loc}': {e}"))?
+                .to_string();
+            validate_target(&next)?;
+            current = next;
+            continue;
+        }
+        return Ok((resp, current));
+    }
+    Err(format!("too many redirects fetching {initial_url}"))
 }
 
 fn loader_slug(loader: Option<&str>) -> Option<String> {
@@ -691,17 +733,16 @@ pub fn modrinth_resolve_version(
     let rel_path = format!("mods/{filename}");
     check_path(&rel_path).map_err(|e| format!("Modrinth filename '{filename}' invalid: {e}"))?;
 
-    // Stream from Modrinth CDN, verify final URL & SHA-512, enforce size cap, compute SHA-256 + size
+    // Stream from Modrinth CDN, validating every redirect BEFORE following, verify SHA-512, enforce size cap
     const MAX_MODRINTH_FILE_BYTES: u64 = 512 * 1024 * 1024; // 512 MiB cap
-    let mut dl = agent
-        .get(cdn_url)
-        .header("User-Agent", USER_AGENT)
-        .call()
-        .map_err(|e| format!("download {cdn_url}: {e}"))?;
-    let final_uri = dl.get_uri().to_string();
-    if !final_uri.starts_with("https://cdn.modrinth.com/") {
-        return Err(format!("Modrinth CDN redirected to unexpected URL: {final_uri}"));
-    }
+    let (mut dl, _final_uri) = get_with_validated_redirects(&agent, cdn_url, 3, |u| {
+        if u.starts_with("https://cdn.modrinth.com/") {
+            Ok(())
+        } else {
+            Err(format!("Refusing unexpected non-Modrinth CDN redirect URL: {u}"))
+        }
+    })
+    .map_err(|e| format!("download {cdn_url}: {e}"))?;
     let mut reader = dl.body_mut().as_reader();
     let mut h256 = Sha256::new();
     let mut h512 = Sha512::new();
@@ -1238,9 +1279,13 @@ pub fn run_sign_proposal(opts: SignProposalOptions<'_>) -> Result<(), String> {
         }
     }
 
+    let mut seen_manifest_scopes = HashSet::new();
     for m in &prop.manifests {
         if !is_valid_pack_name(&m.pack) || !is_valid_variant_name(&m.variant) {
             return Err(format!("invalid pack/variant '{}/{}'", m.pack, m.variant));
+        }
+        if !seen_manifest_scopes.insert((m.pack.clone(), m.variant.clone())) {
+            return Err(format!("duplicate manifest entry '{}/{}' in proposal", m.pack, m.variant));
         }
         if m.payload.pack != m.pack || m.payload.variant != m.variant || m.payload.schema != 2 {
             return Err(format!("{}/{}: invalid schema or scope", m.pack, m.variant));
@@ -1358,15 +1403,17 @@ pub fn run_sign_proposal(opts: SignProposalOptions<'_>) -> Result<(), String> {
             }
             Ok(r) if r.status().as_u16() == 404 => None,
             Ok(r) => {
+                sensitive_index_change = true;
                 index_diff_warnings.push(format!(
-                    "live packs/index.json returned HTTP {}; skipping live index diff",
+                    "live packs/index.json returned HTTP {}; cannot verify untouched index entries",
                     r.status().as_u16()
                 ));
                 None
             }
             Err(e) => {
+                sensitive_index_change = true;
                 index_diff_warnings.push(format!(
-                    "could not fetch live packs/index.json ({e}); skipping live index diff"
+                    "could not fetch live packs/index.json ({e}); cannot verify untouched index entries"
                 ));
                 None
             }
@@ -1429,6 +1476,9 @@ pub fn run_sign_proposal(opts: SignProposalOptions<'_>) -> Result<(), String> {
                                 || live_vi.and_then(|v| v.mrpack_sha256.as_ref())
                                     != prop_vi.mrpack_sha256.as_ref()
                             {
+                                if prop_vi.mrpack.is_some() || prop_vi.mrpack_sha256.is_some() {
+                                    sensitive_index_change = true;
+                                }
                                 index_diff_warnings.push(format!(
                                     "LAUNCHER BUNDLE CHANGED ({}/{} mrpack): url={} sha256={}",
                                     sanitize_terminal_str(pname),
@@ -1441,6 +1491,9 @@ pub fn run_sign_proposal(opts: SignProposalOptions<'_>) -> Result<(), String> {
                                 || live_vi.and_then(|v| v.prism_sha256.as_ref())
                                     != prop_vi.prism_sha256.as_ref()
                             {
+                                if prop_vi.prism.is_some() || prop_vi.prism_sha256.is_some() {
+                                    sensitive_index_change = true;
+                                }
                                 index_diff_warnings.push(format!(
                                     "LAUNCHER BUNDLE CHANGED ({}/{} prism): url={} sha256={}",
                                     sanitize_terminal_str(pname),
@@ -1860,6 +1913,7 @@ const FALLBACK_MC_VERSIONS: &[&str] = &[
 fn meta_agent() -> ureq::Agent {
     let cfg = ureq::Agent::config_builder()
         .timeout_global(Some(Duration::from_secs(12)))
+        .max_redirects(0)
         .build();
     ureq::Agent::new_with_config(cfg)
 }

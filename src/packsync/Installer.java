@@ -88,8 +88,14 @@ public final class Installer {
         public Path zip;
     }
 
+    private static final int MAX_REDIRECTS = 5;
+    private static final java.util.Set<String> FABRIC_HOSTS = java.util.Set.of("meta.fabricmc.net");
+    private static final java.util.Set<String> QUILT_HOSTS = java.util.Set.of("meta.quiltmc.org");
+    private static final java.util.Set<String> FORGE_HOSTS = java.util.Set.of("maven.minecraftforge.net", "files.minecraftforge.net");
+    private static final java.util.Set<String> NEOFORGE_HOSTS = java.util.Set.of("maven.neoforged.net");
+
     private static final HttpClient HTTP = HttpClient.newBuilder()
-            .followRedirects(HttpClient.Redirect.NORMAL)
+            .followRedirects(HttpClient.Redirect.NEVER)
             .connectTimeout(Duration.ofSeconds(10))
             .build();
 
@@ -144,6 +150,7 @@ public final class Installer {
                 checkName("variant name", var.name);
                 URI resolved = uri.resolve((String) v.get("url"));
                 checkSecure(resolved);
+                Sync.verifyUrlScope(resolved, pack.name, var.name);
                 var.url = resolved.toString();
                 if (v.get("files") instanceof Number n) var.files = n.longValue();
                 if (v.get("bytes") instanceof Number n) var.bytes = n.longValue();
@@ -294,9 +301,13 @@ public final class Installer {
                 Files.createDirectories(out.getParent());
                 Sync.assertNoSymlinkUnderRoot(root, out);
                 Path tmp = out.resolveSibling(out.getFileName() + ".packsync-tmp");
+                Sync.assertNoSymlinkUnderRoot(root, tmp);
+                Files.deleteIfExists(tmp);
                 long entryBytes = 0L;
                 try (InputStream in = z.getInputStream(e);
-                     var fos = Files.newOutputStream(tmp)) {
+                     var fos = Files.newOutputStream(tmp,
+                             java.nio.file.StandardOpenOption.CREATE_NEW,
+                             java.nio.file.StandardOpenOption.WRITE)) {
                     int n;
                     while ((n = in.read(buf)) > 0) {
                         entryBytes += n;
@@ -675,23 +686,23 @@ public final class Installer {
         String ver = parts[1];
         switch (kind) {
             case "fabric":
-                return installProfileJson(mc, "https://meta.fabricmc.net/v2/versions/loader/" + mcv + "/" + ver + "/profile/json", l);
+                return installProfileJson(mc, "https://meta.fabricmc.net/v2/versions/loader/" + mcv + "/" + ver + "/profile/json", FABRIC_HOSTS, l);
             case "quilt":
-                return installProfileJson(mc, "https://meta.quiltmc.org/v3/versions/loader/" + mcv + "/" + ver + "/profile/json", l);
+                return installProfileJson(mc, "https://meta.quiltmc.org/v3/versions/loader/" + mcv + "/" + ver + "/profile/json", QUILT_HOSTS, l);
             case "forge": {
                 String full = ver.startsWith(mcv + "-") ? ver : mcv + "-" + ver;
                 return runForgeInstaller(mc, "https://maven.minecraftforge.net/net/minecraftforge/forge/"
-                        + full + "/forge-" + full + "-installer.jar", l);
+                        + full + "/forge-" + full + "-installer.jar", FORGE_HOSTS, l);
             }
             case "neoforge": {
                 // NeoForge for 1.20.1 was still published as "forge"
                 if (mcv.equals("1.20.1")) {
                     String full = ver.startsWith("1.20.1-") ? ver : "1.20.1-" + ver;
                     return runForgeInstaller(mc, "https://maven.neoforged.net/releases/net/neoforged/forge/"
-                            + full + "/forge-" + full + "-installer.jar", l);
+                            + full + "/forge-" + full + "-installer.jar", NEOFORGE_HOSTS, l);
                 }
                 return runForgeInstaller(mc, "https://maven.neoforged.net/releases/net/neoforged/neoforge/"
-                        + ver + "/neoforge-" + ver + "-installer.jar", l);
+                        + ver + "/neoforge-" + ver + "-installer.jar", NEOFORGE_HOSTS, l);
             }
             default:
                 throw new IOException("Unsupported loader '" + kind + "' (forge, neoforge, fabric, quilt or vanilla)");
@@ -699,9 +710,9 @@ public final class Installer {
     }
 
     /** Fabric/Quilt: the launcher profile JSON is all that's needed; the launcher downloads the libraries. */
-    private static String installProfileJson(Path mc, String url, Listener l) throws Exception {
+    private static String installProfileJson(Path mc, String url, java.util.Set<String> allowedHosts, Listener l) throws Exception {
         l.log("Downloading " + url);
-        String body = new String(get(URI.create(url)), StandardCharsets.UTF_8);
+        String body = new String(get(URI.create(url), 32 * 1024 * 1024, allowedHosts), StandardCharsets.UTF_8);
         Object id = Json.parseObject(body).get("id");
         if (!(id instanceof String s) || s.isBlank() || s.contains("/") || s.contains("\\")
                 || s.contains("..") || s.contains(":") || s.chars().anyMatch(c -> c < 0x20)
@@ -715,13 +726,53 @@ public final class Installer {
         return s;
     }
 
+    /** Verifies a downloaded Maven artifact against its sidecar .sha256 or .sha512 digest on the same pinned host. */
+    private static void verifyMavenChecksum(String jarUrl, byte[] jarBytes, java.util.Set<String> allowedHosts, Listener l)
+            throws IOException, InterruptedException {
+        String[][] schemes = {
+                {".sha256", "SHA-256", "64"},
+                {".sha512", "SHA-512", "128"}
+        };
+        for (String[] sc : schemes) {
+            String ext = sc[0], alg = sc[1];
+            int hexLen = Integer.parseInt(sc[2]);
+            byte[] raw;
+            try {
+                raw = get(URI.create(jarUrl + ext), 4096, allowedHosts);
+            } catch (IOException ex) {
+                continue;
+            }
+            String text = new String(raw, StandardCharsets.UTF_8).trim();
+            String expected = text.isEmpty() ? "" : text.split("\s+")[0].toLowerCase(Locale.ROOT);
+            if (expected.length() != hexLen || !expected.matches("[0-9a-f]+")) {
+                throw new SecurityViolationException("Malformed " + alg + " checksum sidecar at " + jarUrl + ext);
+            }
+            try {
+                java.security.MessageDigest md = java.security.MessageDigest.getInstance(alg);
+                String actual = java.util.HexFormat.of().formatHex(md.digest(jarBytes));
+                if (!actual.equals(expected)) {
+                    throw new SecurityViolationException(
+                            "Loader installer " + alg + " mismatch for " + jarUrl + " (expected " + expected + ", got " + actual + ")");
+                }
+                l.log("Verified loader installer " + alg + " (" + actual.substring(0, 16) + "...)");
+                return;
+            } catch (java.security.NoSuchAlgorithmException e) {
+                throw new IllegalStateException(e);
+            }
+        }
+        throw new SecurityViolationException(
+                "Refusing to execute loader installer without verifiable SHA-256/SHA-512 checksum at " + jarUrl);
+    }
+
     /** Forge/NeoForge: run their installer, headless if it supports it, otherwise its own window. */
-    private static String runForgeInstaller(Path mc, String url, Listener l) throws Exception {
+    private static String runForgeInstaller(Path mc, String url, java.util.Set<String> allowedHosts, Listener l) throws Exception {
         Path tmp = Files.createTempDirectory("packsync-installer");
         try {
             Path jar = tmp.resolve("installer.jar");
             l.log("Downloading " + url);
-            Files.write(jar, get(URI.create(url), 128 * 1024 * 1024));
+            byte[] jarBytes = get(URI.create(url), 128 * 1024 * 1024, allowedHosts);
+            verifyMavenChecksum(url, jarBytes, allowedHosts, l);
+            Files.write(jar, jarBytes);
             String id = versionIdOf(jar);
             if (Files.exists(mc.resolve("versions").resolve(id).resolve(id + ".json"))) {
                 l.log(id + " is already installed");
@@ -807,7 +858,7 @@ public final class Installer {
             Files.copy(f, backup, StandardCopyOption.REPLACE_EXISTING);
             Path tmp = mc.resolve(fn + ".packsync-tmp");
             Files.writeString(tmp, Json.write(root), StandardCharsets.UTF_8);
-            Files.move(tmp, f, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+            Sync.moveWithRetry(tmp, f);
             l.log("Added installation \"" + p.get("name") + "\" to " + f + " (backup: " + backup.getFileName() + ")");
             wrote = true;
         }
@@ -1004,7 +1055,7 @@ public final class Installer {
         for (Map.Entry<String, String> e : ifMissing.entrySet()) if (!seen.contains(e.getKey())) lines.add(e.getKey() + "=" + iniQuote(e.getValue()));
         Path tmp = file.resolveSibling(file.getFileName() + ".packsync-tmp");
         Files.write(tmp, lines, StandardCharsets.UTF_8);
-        Files.move(tmp, file, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+        Sync.moveWithRetry(tmp, file);
     }
 
     // ------------------------------------------------------------------ manual install
@@ -1075,24 +1126,63 @@ public final class Installer {
     }
 
     static byte[] get(URI uri, int maxBytes) throws IOException, InterruptedException {
-        HttpRequest req = HttpRequest.newBuilder(uri)
-                .header("User-Agent", "packsync/" + Main.VERSION)
-                .header("Cache-Control", "no-cache")
-                .timeout(Duration.ofSeconds(120))
-                .GET().build();
-        HttpResponse<InputStream> r = HTTP.send(req, HttpResponse.BodyHandlers.ofInputStream());
-        if (r.statusCode() != 200) {
-            r.body().close();
-            throw new IOException("HTTP " + r.statusCode() + " for " + uri);
+        return get(uri, maxBytes, null);
+    }
+
+    static byte[] get(URI uri, int maxBytes, java.util.Set<String> allowedHosts) throws IOException, InterruptedException {
+        boolean requireHttps = "https".equalsIgnoreCase(uri.getScheme());
+        URI current = uri;
+        for (int hop = 0; hop <= MAX_REDIRECTS; hop++) {
+            checkSecure(current);
+            if (allowedHosts != null) {
+                String host = current.getHost() == null ? "" : current.getHost().toLowerCase(Locale.ROOT);
+                if (!allowedHosts.contains(host)) {
+                    throw new SecurityViolationException("Refusing unallowlisted host '" + host + "' for " + current);
+                }
+            }
+            HttpRequest req = HttpRequest.newBuilder(current)
+                    .header("User-Agent", "packsync/" + Main.VERSION)
+                    .header("Cache-Control", "no-cache")
+                    .timeout(Duration.ofSeconds(120))
+                    .GET().build();
+            HttpResponse<InputStream> r = HTTP.send(req, HttpResponse.BodyHandlers.ofInputStream());
+            int code = r.statusCode();
+            if (code == 301 || code == 302 || code == 303 || code == 307 || code == 308) {
+                r.body().close();
+                if (hop == MAX_REDIRECTS) {
+                    throw new IOException("Too many redirects for " + uri);
+                }
+                String loc = r.headers().firstValue("Location").orElse(null);
+                if (loc == null || loc.isBlank()) {
+                    throw new IOException("Redirect (" + code + ") without Location header for " + current);
+                }
+                URI next;
+                try {
+                    next = current.resolve(loc);
+                } catch (IllegalArgumentException ex) {
+                    throw new IOException("Invalid redirect Location '" + loc + "' from " + current, ex);
+                }
+                if (requireHttps && !"https".equalsIgnoreCase(next.getScheme())) {
+                    throw new SecurityViolationException(
+                            "Refusing HTTPS-to-non-HTTPS redirect from " + current + " to " + next);
+                }
+                current = next;
+                continue;
+            }
+            if (code != 200) {
+                r.body().close();
+                throw new IOException("HTTP " + code + " for " + current);
+            }
+            var cl = r.headers().firstValueAsLong("Content-Length");
+            if (cl.isPresent() && cl.getAsLong() > maxBytes) {
+                r.body().close();
+                throw new SecurityViolationException("Response exceeds maximum allowed size (" + maxBytes + " bytes): " + current);
+            }
+            try (InputStream in = r.body()) {
+                return Sync.readBounded(in, maxBytes, current.toString());
+            }
         }
-        var cl = r.headers().firstValueAsLong("Content-Length");
-        if (cl.isPresent() && cl.getAsLong() > maxBytes) {
-            r.body().close();
-            throw new SecurityViolationException("Response exceeds maximum allowed size (" + maxBytes + " bytes): " + uri);
-        }
-        try (InputStream in = r.body()) {
-            return Sync.readBounded(in, maxBytes, uri.toString());
-        }
+        throw new IOException("Too many redirects for " + uri);
     }
 
     private static void deleteTree(Path dir) {

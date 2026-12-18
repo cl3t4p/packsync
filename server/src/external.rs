@@ -1,4 +1,3 @@
-use ureq::ResponseExt;
 use crate::storage::sha256_file;
 use crate::validate::PackConfig;
 use serde_json::{Value, json};
@@ -31,6 +30,7 @@ fn sha512_file(path: &Path) -> Result<String, String> {
 fn http_agent() -> ureq::Agent {
     let cfg = ureq::Agent::config_builder()
         .timeout_global(Some(Duration::from_secs(60)))
+        .max_redirects(0)
         .build();
     ureq::Agent::new_with_config(cfg)
 }
@@ -116,17 +116,45 @@ fn validate_external_url(path: &str, raw: &str, insecure_dev: bool) -> Result<St
     Ok(parsed.to_string())
 }
 
-fn sha256_url(url_str: &str) -> Result<String, String> {
+fn sha256_url(url_str: &str, insecure_dev: bool) -> Result<String, String> {
     let agent = http_agent();
-    let mut resp = agent
-        .get(url_str)
-        .header("User-Agent", USER_AGENT)
-        .call()
-        .map_err(|e| format!("urls: cannot download {url_str}: {e}"))?;
-    let final_uri = resp.get_uri().to_string();
-    if url_str.starts_with("https://") && !final_uri.starts_with("https://") {
-        return Err(format!("urls: {url_str} redirected to plain HTTP ({final_uri})"));
-    }
+    let require_https = url_str.starts_with("https://");
+    let mut current = url_str.to_string();
+    let mut resp = {
+        let mut out = None;
+        for hop in 0..=5 {
+            let r = agent
+                .get(&current)
+                .header("User-Agent", USER_AGENT)
+                .call()
+                .map_err(|e| format!("urls: cannot download {current}: {e}"))?;
+            let status = r.status().as_u16();
+            if matches!(status, 301 | 302 | 303 | 307 | 308) {
+                if hop == 5 {
+                    return Err(format!("urls: too many redirects for {url_str}"));
+                }
+                let loc = r
+                    .headers()
+                    .get("location")
+                    .and_then(|v| v.to_str().ok())
+                    .ok_or_else(|| format!("urls: redirect without Location from {current}"))?;
+                let base = url::Url::parse(&current).map_err(|e| format!("urls: parse {current}: {e}"))?;
+                let next = base
+                    .join(loc)
+                    .map_err(|e| format!("urls: invalid redirect '{loc}': {e}"))?
+                    .to_string();
+                if require_https && !next.starts_with("https://") {
+                    return Err(format!("urls: {url_str} attempted redirect to non-HTTPS ({next})"));
+                }
+                let _ = validate_external_url("redirect", &next, insecure_dev)?;
+                current = next;
+                continue;
+            }
+            out = Some(r);
+            break;
+        }
+        out.ok_or_else(|| format!("urls: redirect loop for {url_str}"))?
+    };
     const MAX_EXTERNAL_FILE_BYTES: u64 = 512 * 1024 * 1024; // 512 MiB cap
     let mut reader = resp.body_mut().as_reader();
     let mut h = sha2::Sha256::new();
@@ -192,7 +220,7 @@ pub fn resolve_external_urls(
             continue;
         }
         let clean = validate_external_url(path, raw_url, insecure_dev)?;
-        let remote_sha = sha256_url(&clean)?;
+        let remote_sha = sha256_url(&clean, insecure_dev)?;
         let mut matched_any = false;
         for f in matching_files {
             let (local_sha, _) = sha256_file(&f)?;

@@ -560,6 +560,9 @@ enum Commands {
         /// Allow adding/removing trusted public keys at runtime via /api/admin/keys (disabled by default)
         #[arg(long, env = "PACKSYNC_ALLOW_KEY_MANAGEMENT")]
         allow_key_management: bool,
+        /// Maximum total bytes allowed in private staging directory data/draft-blobs/ (default 4 GiB)
+        #[arg(long, env = "PACKSYNC_MAX_DRAFT_BLOB_BYTES", default_value_t = http::DEFAULT_MAX_DRAFT_BLOB_BYTES)]
+        max_draft_blob_bytes: u64,
         #[arg(long, env = "PACKSYNC_INSECURE_DEV")]
         insecure_dev: bool,
     },
@@ -1427,6 +1430,7 @@ fn run() -> Result<(), String> {
             session_secret,
             key_bindings,
             allow_key_management,
+            max_draft_blob_bytes,
             insecure_dev,
         } => {
             let explicit_pub = pub_keys.is_some();
@@ -1493,6 +1497,7 @@ fn run() -> Result<(), String> {
                 trusted_keys,
                 pub_keys_path: effective_pub_path,
                 allow_key_management,
+                max_draft_blob_bytes,
             })
         }
         Commands::Example { dest } => run_example(&dest),

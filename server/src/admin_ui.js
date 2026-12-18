@@ -225,7 +225,8 @@ async function exportUnpublishPack(name) {
     a.href = url; a.download = res.filename;
     document.body.appendChild(a); a.click(); document.body.removeChild(a);
     setTimeout(() => URL.revokeObjectURL(url), 5000);
-    const signCmd = `packsync-srv sign ${res.filename} --key ~/packsync-signing.key --pub ./packsync-keys.json -o unpublish.psbundle`;
+    const base = (ME && ME.public_base_url) || location.origin;
+    const signCmd = `packsync-srv sign ${res.filename} --server ${base} --key ~/packsync-signing.key --pub ./packsync-keys.json -o unpublish.psbundle`;
     box.innerHTML = `
       <div class="alert ok" style="margin-bottom:0">
         <b>Downloaded unsigned unpublish proposal <code>${esc(res.filename)}</code></b> for <b>${esc(name)}</b>.

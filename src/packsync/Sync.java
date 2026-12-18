@@ -127,8 +127,9 @@ public final class Sync {
     private final Path root;
     private final Listener listener;
     private final List<SignedPayload.TrustedKey> trustedKeys;
+    private static final int MAX_REDIRECTS = 5;
     private final HttpClient http = HttpClient.newBuilder()
-            .followRedirects(HttpClient.Redirect.NORMAL)
+            .followRedirects(HttpClient.Redirect.NEVER)
             .connectTimeout(Duration.ofSeconds(10))
             .build();
 
@@ -399,7 +400,7 @@ public final class Sync {
             try {
                 e.target = resolveSafe(e.path);
             } catch (IllegalArgumentException ex) {
-                throw new IOException("Invalid manifest: " + ex.getMessage());
+                throw new SecurityViolationException("Invalid manifest: " + ex.getMessage(), ex);
             }
             if (!seen.add(e.path.toLowerCase(Locale.ROOT)))
                 throw new IOException("Invalid manifest: duplicate path " + e.path);
@@ -418,14 +419,19 @@ public final class Sync {
         return out;
     }
 
-    private static List<String> parseClean(Map<String, Object> manifest) throws IOException {
+    private List<String> parseClean(Map<String, Object> manifest) throws IOException {
         Object clean = manifest.get("clean");
         List<String> out = new ArrayList<>();
         if (clean == null) return out;
         if (!(clean instanceof List)) throw new IOException("Invalid manifest: \"clean\" must be an array of folders");
         for (Object d : (List<?>) clean) {
-            if (!(d instanceof String)) throw new IOException("Invalid manifest: \"clean\" must only contain strings");
-            out.add((String) d);
+            if (!(d instanceof String s)) throw new IOException("Invalid manifest: \"clean\" must only contain strings");
+            try {
+                resolveSafe(s);
+            } catch (IllegalArgumentException ex) {
+                throw new SecurityViolationException("Invalid manifest clean folder '" + s + "': " + ex.getMessage(), ex);
+            }
+            out.add(s);
         }
         return out;
     }
@@ -444,9 +450,11 @@ public final class Sync {
         }
     }
 
-    private boolean isUpToDate(Entry e, Map<String, Object> cached, Map<String, Map<String, Object>> newState) {
+    private boolean isUpToDate(Entry e, Map<String, Object> cached, Map<String, Map<String, Object>> newState)
+            throws SecurityViolationException {
         try {
-            if (!Files.isRegularFile(e.target)) return false;
+            assertNoSymlinkUnderRoot(root, e.target);
+            if (!Files.isRegularFile(e.target, java.nio.file.LinkOption.NOFOLLOW_LINKS)) return false;
             long size = Files.size(e.target);
             if (size != e.size) return false;
             long mtime = Files.getLastModifiedTime(e.target).toMillis();
@@ -460,6 +468,8 @@ public final class Sync {
                 newState.put(e.path, stateEntry(e.sha256, size, mtime));
                 return true;
             }
+        } catch (SecurityViolationException ex) {
+            throw ex;
         } catch (IOException ex) {
             Log.warn("Could not check " + e.path + ": " + ex.getMessage());
         }
@@ -571,7 +581,14 @@ public final class Sync {
     }
 
     private Path staged(Entry e) {
-        return stagingDir().resolve(e.sha256 + "-" + Integer.toHexString(e.path.hashCode()));
+        try {
+            MessageDigest md = MessageDigest.getInstance("SHA-256");
+            byte[] d = md.digest(e.path.getBytes(StandardCharsets.UTF_8));
+            String tag = HexFormat.of().formatHex(d, 0, 8);
+            return stagingDir().resolve(e.sha256 + "-" + tag);
+        } catch (NoSuchAlgorithmException ex) {
+            throw new IllegalStateException(ex);
+        }
     }
 
     private void clearStaging() {
@@ -683,18 +700,48 @@ public final class Sync {
         }
         if (!scheme.equals("http") && !scheme.equals("https"))
             throw new IOException("Unsupported URL scheme: " + uri);
-        HttpRequest req = HttpRequest.newBuilder(uri)
-                .timeout(Duration.ofSeconds(60))
-                .header("User-Agent", "packsync/" + Main.VERSION)
-                .header("Cache-Control", "no-cache")
-                .GET().build();
+        boolean requireHttps = scheme.equals("https");
+        URI current = uri;
         try {
-            HttpResponse<InputStream> resp = http.send(req, HttpResponse.BodyHandlers.ofInputStream());
-            if (resp.statusCode() != 200) {
-                resp.body().close();
-                throw new IOException("HTTP " + resp.statusCode() + " for " + uri);
+            for (int hop = 0; hop <= MAX_REDIRECTS; hop++) {
+                checkTransportSecurity(current, false);
+                HttpRequest req = HttpRequest.newBuilder(current)
+                        .timeout(Duration.ofSeconds(60))
+                        .header("User-Agent", "packsync/" + Main.VERSION)
+                        .header("Cache-Control", "no-cache")
+                        .GET().build();
+                HttpResponse<InputStream> resp = http.send(req, HttpResponse.BodyHandlers.ofInputStream());
+                int code = resp.statusCode();
+                if (code == 301 || code == 302 || code == 303 || code == 307 || code == 308) {
+                    resp.body().close();
+                    if (hop == MAX_REDIRECTS) {
+                        throw new IOException("Too many redirects for " + uri);
+                    }
+                    String loc = resp.headers().firstValue("Location").orElse(null);
+                    if (loc == null || loc.isBlank()) {
+                        throw new IOException("Redirect (" + code + ") without Location header for " + current);
+                    }
+                    URI next;
+                    try {
+                        next = current.resolve(loc);
+                    } catch (IllegalArgumentException ex) {
+                        throw new IOException("Invalid redirect Location '" + loc + "' from " + current, ex);
+                    }
+                    if (requireHttps && !"https".equalsIgnoreCase(next.getScheme())) {
+                        throw new SecurityViolationException(
+                                "Refusing HTTPS-to-non-HTTPS redirect from " + current + " to " + next);
+                    }
+                    checkTransportSecurity(next, false);
+                    current = next;
+                    continue;
+                }
+                if (code != 200) {
+                    resp.body().close();
+                    throw new IOException("HTTP " + code + " for " + current);
+                }
+                return new HttpStream(resp.body(), resp.headers().firstValueAsLong("Content-Length"));
             }
-            return new HttpStream(resp.body(), resp.headers().firstValueAsLong("Content-Length"));
+            throw new IOException("Too many redirects for " + uri);
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
             throw new IOException("interrupted", e);

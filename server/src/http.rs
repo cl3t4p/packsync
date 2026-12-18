@@ -9,7 +9,7 @@ use crate::packages::{INDEX_HTML_SCRIPT_CSP_HASH, escape_html};
 use crate::remote::{
     PublishCommitRequest, apply_commit_request, apply_psbundle_file, preview_psbundle_file,
 };
-use crate::storage::{AuditLogEntry, DRAFT_BLOBS_DIR, append_audit_log, decode_envelope_payload, fsync_dir, gc_data_report, verify_data_report};
+use crate::storage::{AuditLogEntry, DRAFT_BLOBS_DIR, append_audit_log, decode_envelope_payload, dir_total_bytes, fsync_dir, gc_data_report, verify_data_report};
 use crate::validate::{SHA256_RE, is_valid_pack_name, is_valid_variant_name};
 use axum::{
     Extension, Json, Router,
@@ -40,6 +40,7 @@ const MAX_DRAFT_UPLOAD_BYTES: u64 = 256 * 1024 * 1024; // 256 MiB
 const MAX_BLOB_CHECK_HASHES: usize = 10_000;
 const MAX_AUDIT_TAIL_BYTES: u64 = 1024 * 1024; // 1 MiB tail read
 const MAX_CONCURRENT_UPLOADS: usize = 4;
+pub const DEFAULT_MAX_DRAFT_BLOB_BYTES: u64 = 4 * 1024 * 1024 * 1024; // 4 GiB staging cap
 
 pub struct ServeConfig {
     pub data_dir: PathBuf,
@@ -48,6 +49,7 @@ pub struct ServeConfig {
     pub trusted_keys: Vec<HybridPublicKey>,
     pub pub_keys_path: Option<PathBuf>,
     pub allow_key_management: bool,
+    pub max_draft_blob_bytes: u64,
 }
 
 struct AppState {
@@ -56,6 +58,7 @@ struct AppState {
     trusted_keys: Arc<std::sync::RwLock<Vec<HybridPublicKey>>>,
     pub_keys_path: Option<PathBuf>,
     allow_key_management: bool,
+    max_draft_blob_bytes: u64,
     mc_versions_cache: std::sync::RwLock<Option<Vec<String>>>,
     verify_in_progress: Arc<std::sync::atomic::AtomicBool>,
     upload_semaphore: Arc<tokio::sync::Semaphore>,
@@ -73,8 +76,8 @@ async fn stream_body_to_temp(
     prefix: &str,
     max_bytes: u64,
     body: Body,
-) -> Result<(TempFileGuard, String, u64), Response> {
-    let _permit = match Arc::clone(&st.upload_semaphore).try_acquire_owned() {
+) -> Result<(TempFileGuard, tokio::sync::OwnedSemaphorePermit, String, u64), Response> {
+    let permit = match Arc::clone(&st.upload_semaphore).try_acquire_owned() {
         Ok(p) => p,
         Err(_) => {
             return Err(json_error(
@@ -118,7 +121,7 @@ async fn stream_body_to_temp(
         return Err(json_error(StatusCode::INTERNAL_SERVER_ERROR, format!("fsync tmp: {e}")));
     }
     drop(file);
-    Ok((guard, hex::encode(hasher.finalize()), size))
+    Ok((guard, permit, hex::encode(hasher.finalize()), size))
 }
 
 impl AppState {
@@ -558,11 +561,17 @@ async fn auth_callback(
 async fn auth_logout(
     Extension((auth, ident)): Extension<(Arc<AuthManager>, AuthIdentity)>,
 ) -> Response {
-    if let Some(sid) = ident.sid {
-        let auth_c = Arc::clone(&auth);
-        let _ = tokio::task::spawn_blocking(move || auth_c.revoke_session(&sid)).await;
-    }
-    let end_session_url = auth.end_session_url();
+    let auth_c = Arc::clone(&auth);
+    let sid_opt = ident.sid;
+    let end_session_url = tokio::task::spawn_blocking(move || {
+        if let Some(sid) = sid_opt {
+            let _ = auth_c.revoke_session(&sid);
+        }
+        auth_c.end_session_url()
+    })
+    .await
+    .ok()
+    .flatten();
     let clear = auth.format_cookie(auth.session_cookie_name(), "", 0);
     let mut resp = Json(json!({ "ok": true, "end_session_url": end_session_url })).into_response();
     resp.headers_mut()
@@ -838,11 +847,26 @@ async fn api_blob_put(
         return (StatusCode::OK, Json(json!({ "sha256": sha, "status": "exists" }))).into_response();
     }
 
+    // Reject early if staging directory is already at/over quota
+    let max_draft_bytes = st.max_draft_blob_bytes;
+    let draft_dir_check = draft_blobs_dir.clone();
+    let cur_staged = tokio::task::spawn_blocking(move || dir_total_bytes(&draft_dir_check))
+        .await
+        .unwrap_or(0);
+    if cur_staged >= max_draft_bytes {
+        return json_error(
+            StatusCode::INSUFFICIENT_STORAGE,
+            format!("Staging storage quota reached ({max_draft_bytes} bytes); publish pending drafts or run GC"),
+        );
+    }
+
     // stream_body_to_temp wraps the temp path in TempFileGuard so client disconnects never leak files.
     // Uploaded blobs are staged privately in data/draft-blobs/ and only promoted to public /files/<sha>
     // once a cryptographically signed manifest referencing them is committed.
-    let (tmp_guard, got, size) =
-        match stream_body_to_temp(&st, &format!("upload-{sha}"), MAX_BLOB_UPLOAD_BYTES, req.into_body()).await {
+    let remaining_quota = max_draft_bytes.saturating_sub(cur_staged);
+    let effective_limit = MAX_BLOB_UPLOAD_BYTES.min(remaining_quota);
+    let (tmp_guard, permit, got, size) =
+        match stream_body_to_temp(&st, &format!("upload-{sha}"), effective_limit, req.into_body()).await {
             Ok(v) => v,
             Err(r) => return r,
         };
@@ -855,9 +879,15 @@ async fn api_blob_put(
     }
 
     let tmp_path = tmp_guard.0.clone();
-    let res = tokio::task::spawn_blocking(move || -> Result<(), String> {
-        let _keep = tmp_guard;
+    let res = tokio::task::spawn_blocking(move || -> Result<(), (StatusCode, String)> {
+        let _keep = (tmp_guard, permit);
         if !pub_dest.exists() && !dest.exists() {
+            if dir_total_bytes(&draft_blobs_dir).saturating_add(size) > max_draft_bytes {
+                return Err((
+                    StatusCode::INSUFFICIENT_STORAGE,
+                    format!("Staging storage quota exceeded ({max_draft_bytes} bytes); run GC to free space"),
+                ));
+            }
             match fs::hard_link(&tmp_path, &dest) {
                 Ok(()) => {
                     let _ = fsync_dir(&draft_blobs_dir);
@@ -865,7 +895,8 @@ async fn api_blob_put(
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
                 Err(_) => {
                     if !dest.exists() {
-                        fs::rename(&tmp_path, &dest).map_err(|e| format!("rename staged blob: {e}"))?;
+                        fs::rename(&tmp_path, &dest)
+                            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("rename staged blob: {e}")))?;
                         let _ = fsync_dir(&draft_blobs_dir);
                     }
                 }
@@ -876,7 +907,7 @@ async fn api_blob_put(
     .await;
     match res {
         Ok(Ok(())) => (StatusCode::CREATED, Json(json!({ "sha256": sha, "size": size }))).into_response(),
-        Ok(Err(e)) => json_error(StatusCode::INTERNAL_SERVER_ERROR, e),
+        Ok(Err((code, e))) => json_error(code, e),
         Err(_) => json_error(StatusCode::INTERNAL_SERVER_ERROR, "blob finalize failed"),
     }
 }
@@ -890,7 +921,7 @@ async fn api_bundle_preview(
         Ok(opt) => opt.map(ToString::to_string),
         Err(e) => return json_error(StatusCode::FORBIDDEN, e),
     };
-    let (tmp_guard, _, _) =
+    let (tmp_guard, permit, _, _) =
         match stream_body_to_temp(&st, "bundle-prev", MAX_BUNDLE_UPLOAD_BYTES, req.into_body()).await {
             Ok(v) => v,
             Err(r) => return r,
@@ -899,7 +930,7 @@ async fn api_bundle_preview(
     let keys = st.snapshot_keys();
 
     let res = tokio::task::spawn_blocking(move || {
-        let _keep = &tmp_guard;
+        let _keep = (&tmp_guard, permit);
         preview_psbundle_file(&tmp_guard.0, &data_dir, &keys, bound.as_deref())
     })
     .await;
@@ -919,7 +950,7 @@ async fn api_bundle_apply(
         Ok(opt) => opt.map(ToString::to_string),
         Err(e) => return json_error(StatusCode::FORBIDDEN, e),
     };
-    let (tmp_guard, _, _) =
+    let (tmp_guard, permit, _, _) =
         match stream_body_to_temp(&st, "bundle-apply", MAX_BUNDLE_UPLOAD_BYTES, req.into_body()).await {
             Ok(v) => v,
             Err(r) => return r,
@@ -930,7 +961,7 @@ async fn api_bundle_apply(
     let via = if ident.via_cli_token { "cli-token" } else { "oidc-ui" }.to_string();
 
     let res = tokio::task::spawn_blocking(move || {
-        let _keep = &tmp_guard;
+        let _keep = (&tmp_guard, permit);
         apply_psbundle_file(&tmp_guard.0, &data_dir, &keys, bound.as_deref(), &user, &via)
     })
     .await;
@@ -1357,20 +1388,45 @@ async fn api_draft_upload_file(
     if let Err(e) = crate::validate::check_path(&q.path) {
         return json_error(StatusCode::BAD_REQUEST, format!("Invalid path '{}': {e}", q.path));
     }
-    let (tmp_guard, sha256, size) =
-        match stream_body_to_temp(&st, "draft", MAX_DRAFT_UPLOAD_BYTES, req.into_body()).await {
+    let max_draft_bytes = st.max_draft_blob_bytes;
+    let draft_blobs_dir = st.data_dir.join(DRAFT_BLOBS_DIR);
+    let draft_dir_check = draft_blobs_dir.clone();
+    let cur_staged = tokio::task::spawn_blocking(move || dir_total_bytes(&draft_dir_check))
+        .await
+        .unwrap_or(0);
+    if cur_staged >= max_draft_bytes {
+        return json_error(
+            StatusCode::INSUFFICIENT_STORAGE,
+            format!("Staging storage quota reached ({max_draft_bytes} bytes); publish pending drafts or run GC"),
+        );
+    }
+    let effective_limit = MAX_DRAFT_UPLOAD_BYTES.min(max_draft_bytes.saturating_sub(cur_staged));
+    let (tmp_guard, permit, sha256, size) =
+        match stream_body_to_temp(&st, "draft", effective_limit, req.into_body()).await {
             Ok(v) => v,
             Err(r) => return r,
         };
     let data_dir = st.data_dir.clone();
-    let res = tokio::task::spawn_blocking(move || {
-        let _keep = &tmp_guard;
+    let res = tokio::task::spawn_blocking(move || -> Result<builder::DraftFile, (StatusCode, String)> {
+        let _keep = (&tmp_guard, permit);
+        let pub_exists = data_dir.join("blobs").join(&sha256).is_file();
+        let draft_exists = draft_blobs_dir.join(&sha256).is_file();
+        if !pub_exists
+            && !draft_exists
+            && dir_total_bytes(&draft_blobs_dir).saturating_add(size) > max_draft_bytes
+        {
+            return Err((
+                StatusCode::INSUFFICIENT_STORAGE,
+                format!("Staging storage quota exceeded ({max_draft_bytes} bytes); run GC to free space"),
+            ));
+        }
         builder::ingest_custom_draft_file_from_path(&data_dir, &q.path, &tmp_guard.0, sha256, size)
+            .map_err(|e| (StatusCode::BAD_REQUEST, e))
     })
     .await;
     match res {
         Ok(Ok(df)) => Json(df).into_response(),
-        Ok(Err(e)) => json_error(StatusCode::BAD_REQUEST, e),
+        Ok(Err((code, e))) => json_error(code, e),
         Err(_) => json_error(StatusCode::INTERNAL_SERVER_ERROR, "upload failed"),
     }
 }
@@ -1680,6 +1736,7 @@ pub fn run_serve(cfg: ServeConfig) -> Result<(), String> {
             trusted_keys: Arc::new(std::sync::RwLock::new(cfg.trusted_keys)),
             pub_keys_path: cfg.pub_keys_path,
             allow_key_management: cfg.allow_key_management,
+            max_draft_blob_bytes: cfg.max_draft_blob_bytes,
             mc_versions_cache: std::sync::RwLock::new(None),
             verify_in_progress: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             upload_semaphore: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_UPLOADS)),

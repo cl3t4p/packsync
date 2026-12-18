@@ -143,13 +143,19 @@ pub fn ensure_fts_fresh(
     Ok(())
 }
 
+const MAX_FTS_TERMS: usize = 24;
+
 /// Builds a safe, injection-proof FTS5 prefix query from arbitrary user text.
 pub fn build_fts5_query(raw: &str) -> Option<(String, Vec<String>)> {
     let mut terms = Vec::new();
     for tok in raw.split_whitespace() {
+        if terms.len() >= MAX_FTS_TERMS {
+            break;
+        }
         let cleaned: String = tok
             .chars()
             .filter(|c| c.is_alphanumeric() || matches!(c, '.' | '_' | '-'))
+            .take(64)
             .collect();
         if !cleaned.is_empty() {
             terms.push(cleaned);
@@ -276,5 +282,10 @@ mod tests {
             )
             .unwrap();
         assert_eq!(hit2, "survival-1.21.1");
+
+        // Excessively many whitespace terms are capped at MAX_FTS_TERMS
+        let many = (0..100).map(|i| format!("t{i}")).collect::<Vec<_>>().join(" ");
+        let (_, terms) = build_fts5_query(&many).unwrap();
+        assert_eq!(terms.len(), MAX_FTS_TERMS);
     }
 }
