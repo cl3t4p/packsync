@@ -340,7 +340,9 @@ public final class Installer {
                 } catch (IllegalArgumentException | IOException ignored) { }
             }
         }
+        Sync.assertNoSymlinkUnderRoot(root, list);
         Files.createDirectories(list.getParent());
+        Sync.assertNoSymlinkUnderRoot(root, list);
         Files.write(list, written, StandardCharsets.UTF_8);
         return written.size();
     }
@@ -709,14 +711,29 @@ public final class Installer {
         }
     }
 
+    /** Validates a loader profile/version ID that becomes a directory and filename under versions/. */
+    static boolean isSafeVersionId(String s) {
+        if (s == null || s.isBlank() || s.length() > 128) return false;
+        if (s.equals(".") || s.equals("..") || s.contains("/") || s.contains("\\")
+                || s.contains("..") || s.contains(":")) return false;
+        if (s.endsWith(".") || s.endsWith(" ")) return false;
+        if (Sync.isWindowsReservedName(s)) return false;
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            boolean bidi = c == '\u061C' || c == '\u200E' || c == '\u200F'
+                    || (c >= '\u202A' && c <= '\u202E')
+                    || (c >= '\u2066' && c <= '\u2069');
+            if (Character.isISOControl(c) || bidi || "<>\"|?*".indexOf(c) >= 0) return false;
+        }
+        return true;
+    }
+
     /** Fabric/Quilt: the launcher profile JSON is all that's needed; the launcher downloads the libraries. */
     private static String installProfileJson(Path mc, String url, java.util.Set<String> allowedHosts, Listener l) throws Exception {
         l.log("Downloading " + url);
         String body = new String(get(URI.create(url), 32 * 1024 * 1024, allowedHosts), StandardCharsets.UTF_8);
         Object id = Json.parseObject(body).get("id");
-        if (!(id instanceof String s) || s.isBlank() || s.contains("/") || s.contains("\\")
-                || s.contains("..") || s.contains(":") || s.chars().anyMatch(c -> c < 0x20)
-                || Sync.isWindowsReservedName(s))
+        if (!(id instanceof String s) || !isSafeVersionId(s))
             throw new IOException("Unexpected profile from " + url);
         Path dir = mc.resolve("versions").resolve(s);
         Files.createDirectories(dir);
@@ -745,7 +762,7 @@ public final class Installer {
                 continue;
             }
             String text = new String(raw, StandardCharsets.UTF_8).trim();
-            String expected = text.isEmpty() ? "" : text.split("\s+")[0].toLowerCase(Locale.ROOT);
+            String expected = text.isEmpty() ? "" : text.split("\\s+")[0].toLowerCase(Locale.ROOT);
             if (expected.length() != hexLen || !expected.matches("[0-9a-f]+")) {
                 throw new SecurityViolationException("Malformed " + alg + " checksum sidecar at " + jarUrl + ext);
             }
@@ -806,9 +823,7 @@ public final class Installer {
             try (InputStream in = z.getInputStream(e)) {
                 byte[] raw = Sync.readBounded(in, 4 * 1024 * 1024, "version.json");
                 Object id = Json.parseObject(new String(raw, StandardCharsets.UTF_8)).get("id");
-                if (!(id instanceof String s) || s.isBlank() || s.contains("/") || s.contains("\\")
-                        || s.contains("..") || s.contains(":") || s.chars().anyMatch(c -> c < 0x20)
-                        || Sync.isWindowsReservedName(s))
+                if (!(id instanceof String s) || !isSafeVersionId(s))
                     throw new IOException("version.json has invalid id");
                 return s;
             }
@@ -1040,21 +1055,43 @@ public final class Installer {
         return v;
     }
 
-    /** Updates keys in place and keeps every other line, so Prism's own settings survive. */
+    /** Updates keys in place within [General] and keeps every other line/section intact. */
     static void iniUpdate(Path file, Map<String, String> set, Map<String, String> ifMissing) throws IOException {
         List<String> lines = Files.isRegularFile(file) ? new ArrayList<>(Files.readAllLines(file, StandardCharsets.UTF_8)) : new ArrayList<>();
         if (lines.isEmpty()) lines.add("[General]");
         java.util.Set<String> seen = new java.util.HashSet<>();
+        boolean inGeneral = true;
+        boolean sawGeneral = false;
+        int insertAt = -1;
         for (int i = 0; i < lines.size(); i++) {
-            String line = lines.get(i);
-            int eq = line.indexOf('=');
+            String trimmed = lines.get(i).trim();
+            if (trimmed.startsWith("[") && trimmed.endsWith("]")) {
+                if (trimmed.equalsIgnoreCase("[General]")) {
+                    inGeneral = true;
+                    sawGeneral = true;
+                } else {
+                    if (inGeneral && insertAt < 0) insertAt = i;
+                    inGeneral = false;
+                }
+                continue;
+            }
+            if (!inGeneral) continue;
+            int eq = lines.get(i).indexOf('=');
             if (eq <= 0) continue;
-            String k = line.substring(0, eq).trim();
+            String k = lines.get(i).substring(0, eq).trim();
             seen.add(k);
             if (set.containsKey(k)) lines.set(i, k + "=" + iniQuote(set.get(k)));
         }
-        for (Map.Entry<String, String> e : set.entrySet()) if (!seen.contains(e.getKey())) lines.add(e.getKey() + "=" + iniQuote(e.getValue()));
-        for (Map.Entry<String, String> e : ifMissing.entrySet()) if (!seen.contains(e.getKey())) lines.add(e.getKey() + "=" + iniQuote(e.getValue()));
+        List<String> toAdd = new ArrayList<>();
+        if (!sawGeneral && insertAt == 0) {
+            toAdd.add("[General]");
+        }
+        for (Map.Entry<String, String> e : set.entrySet()) if (!seen.contains(e.getKey())) toAdd.add(e.getKey() + "=" + iniQuote(e.getValue()));
+        for (Map.Entry<String, String> e : ifMissing.entrySet()) if (!seen.contains(e.getKey())) toAdd.add(e.getKey() + "=" + iniQuote(e.getValue()));
+        if (!toAdd.isEmpty()) {
+            if (insertAt >= 0) lines.addAll(insertAt, toAdd);
+            else lines.addAll(toAdd);
+        }
         Path tmp = file.resolveSibling(file.getFileName() + ".packsync-tmp");
         Files.write(tmp, lines, StandardCharsets.UTF_8);
         Sync.moveWithRetry(tmp, file);

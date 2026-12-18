@@ -28,7 +28,15 @@ public final class Agent {
 
     private static void run(String agentArgs, boolean required) {
         Path gameDir = gameDir();
-        Log.toFile(gameDir.resolve(".packsync").resolve("packsync.log"));
+        Path logFile = gameDir.resolve(".packsync").resolve("packsync.log");
+        try {
+            Sync.assertNoSymlinkUnderRoot(gameDir, logFile);
+            Log.toFile(logFile);
+        } catch (SecurityViolationException e) {
+            Log.error("SECURITY FAILURE", e);
+            System.exit(1);
+        } catch (java.io.IOException ignored) {
+        }
         String url = agentArgs != null && !agentArgs.isBlank() ? agentArgs.trim() : System.getProperty("packsync.url");
         if (url == null || url.isBlank()) {
             Log.warn("No manifest URL: use -javaagent:packsync.jar=https://your.server/packs/<pack>/<variant>/manifest.json");

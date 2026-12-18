@@ -725,12 +725,14 @@ def main():
         # 13. Security regression tests (XSS escaping, CSP/headers, CLI token scoping, signed aux files, logout revocation, loader SSRF, offline sign index validation)
         print("[13] Running security regression tests (XSS, headers, CLI token scope, signed aux files, logout revocation, offline sign)...")
 
-        # 13a. Reflected XSS in /auth/callback is HTML-escaped and carries strict CSP + X-Frame-Options
+        # 13a. /auth/callback?error= does NOT reflect untrusted text/HTML, carries strict CSP, and does not wipe tx cookie without valid state
         xss_url = f"{base}/auth/callback?error=" + urllib.parse.quote("<script>alert(1)</script>") + "&error_description=" + urllib.parse.quote("<img src=x onerror=alert(2)>")
         st, hdrs, body = req_raw(op_anon, xss_url)
         assert st == 403, st
-        assert b"<script>" not in body and b"&lt;script&gt;" in body, body
-        assert b"<img " not in body and b"&lt;img " in body, body
+        assert b"<script>" not in body and b"alert(1)" not in body, body
+        assert b"<img " not in body and b"alert(2)" not in body, body
+        assert b"authentication_error" in body, body
+        assert "set-cookie" not in hdrs, f"Unauthenticated error callback must not emit Set-Cookie: {hdrs}"
         assert hdrs.get("x-frame-options") == "DENY", hdrs
         assert "default-src 'none'" in hdrs.get("content-security-policy", ""), hdrs
 
@@ -1185,6 +1187,92 @@ def main():
             r_sym_st.returncode, r_sym_st.stdout, r_sym_st.stderr
         )
         assert outside_state.read_text() == "keep-me"
+
+        # 14d. Offline `sign --server --yes` blocks fake-404 live index, new-pack mrpack injection, and off-origin index URLs
+        class _Fake404Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.send_response(404)
+                self.end_headers()
+            def log_message(self, fmt, *args):
+                pass
+        fake404_port = free_port()
+        fake404_srv = http.server.HTTPServer(("127.0.0.1", fake404_port), _Fake404Handler)
+        threading.Thread(target=fake404_srv.serve_forever, daemon=True).start()
+        try:
+            r_404 = run([
+                str(SRV), "sign", str(tampered_prop_path),
+                "--server", f"http://127.0.0.1:{fake404_port}", "--pub", str(pub_bundle),
+                "--key", str(key_bob), "-o", str(tmp / "should_fail_404.psbundle"),
+                "--yes", "--passphrase-env", "PACKSYNC_TEST_PASS",
+            ], check=False)
+            assert r_404.returncode != 0 and "LIVE INDEX MISSING" in r_404.stderr, (r_404.returncode, r_404.stderr)
+        finally:
+            fake404_srv.shutdown()
+            fake404_srv.server_close()
+
+        # Brand-new pack with injected mrpack/prism MUST fail `--yes`
+        new_pack_mr = json.loads(json.dumps(exp["proposal"]))
+        for p_entry in new_pack_mr["index_payload"]["packs"]:
+            if p_entry["name"] == "ui-built-1.21.1":
+                p_entry["name"] = "brand-new-pack"
+                for vn, vi in p_entry["variants"].items():
+                    vi["url"] = f"{base}/packs/brand-new-pack/{vn}/manifest.json"
+                p_entry["variants"]["full"]["mrpack"] = f"{base}/packs/brand-new-pack/full/pack.mrpack"
+                p_entry["variants"]["full"]["mrpack_sha256"] = "2" * 64
+        for m_entry in new_pack_mr["manifests"]:
+            if m_entry["pack"] == "ui-built-1.21.1":
+                m_entry["pack"] = "brand-new-pack"
+                m_entry["payload"]["pack"] = "brand-new-pack"
+        new_pack_mr_path = tmp / "new_pack_mr.psunsigned"
+        new_pack_mr_path.write_text(json.dumps(new_pack_mr, indent=2))
+        r_new_mr = run([
+            str(SRV), "sign", str(new_pack_mr_path),
+            "--server", base, "--pub", str(pub_bundle),
+            "--key", str(key_bob), "-o", str(tmp / "should_fail_new_mr.psbundle"),
+            "--yes", "--passphrase-env", "PACKSYNC_TEST_PASS",
+        ], check=False)
+        assert r_new_mr.returncode != 0 and "LAUNCHER BUNDLE CHANGED" in r_new_mr.stderr, (r_new_mr.returncode, r_new_mr.stderr)
+
+        # Off-origin manifest URL in index_payload MUST fail `--yes`
+        off_origin_prop = json.loads(json.dumps(mr_prop))
+        for p_entry in off_origin_prop["index_payload"]["packs"]:
+            if p_entry["name"] == "survival-1.21.1":
+                p_entry["variants"]["full"].pop("mrpack", None)
+                p_entry["variants"]["full"].pop("mrpack_sha256", None)
+                p_entry["variants"]["full"]["url"] = "https://evil.example.com/packs/survival-1.21.1/full/manifest.json"
+        off_origin_path = tmp / "off_origin.psunsigned"
+        off_origin_path.write_text(json.dumps(off_origin_prop, indent=2))
+        r_off_orig = run([
+            str(SRV), "sign", str(off_origin_path),
+            "--server", base, "--pub", str(pub_bundle),
+            "--key", str(key_bob), "-o", str(tmp / "should_fail_origin.psbundle"),
+            "--yes", "--passphrase-env", "PACKSYNC_TEST_PASS",
+        ], check=False)
+        assert r_off_orig.returncode != 0 and "ORIGIN MISMATCH" in r_off_orig.stderr, (r_off_orig.returncode, r_off_orig.stderr)
+
+        # 14e. CLI token listing & revocation follow immutable `sub` across username renames
+        idp.next_user = {"sub": "rename-sub", "preferred_username": "alice_old", "email": "r@example.com", "groups": ["packsync-maintainers"]}
+        _, op_ren1 = make_opener()
+        st_r1, _, _ = oidc_login(op_ren1, base)
+        assert st_r1 in (302, 307), st_r1
+        csrf_r1 = json.loads(req_raw(op_ren1, f"{base}/api/admin/me")[2])["csrf_token"]
+        st_rt, _, rt_b = req_raw(
+            op_ren1, f"{base}/api/admin/tokens", method="POST",
+            data=json.dumps({"label": "rename-tok", "ttl_mins": 15}).encode(),
+            headers={"Content-Type": "application/json", "X-CSRF-Token": csrf_r1},
+        )
+        assert st_rt == 200, (st_rt, rt_b)
+        ren_tok_id = json.loads(rt_b)["info"]["id"]
+        # Same sub logs in after username change -> still sees & can revoke token!
+        idp.next_user = {"sub": "rename-sub", "preferred_username": "alice_new", "email": "r@example.com", "groups": ["packsync-maintainers"]}
+        _, op_ren2 = make_opener()
+        st_r2, _, _ = oidc_login(op_ren2, base)
+        assert st_r2 in (302, 307), st_r2
+        csrf_r2 = json.loads(req_raw(op_ren2, f"{base}/api/admin/me")[2])["csrf_token"]
+        st_rl, _, rl_b = req_raw(op_ren2, f"{base}/api/admin/tokens")
+        assert st_rl == 200 and any(t["id"] == ren_tok_id for t in json.loads(rl_b)), (st_rl, rl_b)
+        st_rd, _, _ = req_raw(op_ren2, f"{base}/api/admin/tokens/{ren_tok_id}", method="DELETE", headers={"X-CSRF-Token": csrf_r2})
+        assert st_rd == 200, st_rd
 
         print("\nALL 14 OIDC + ADMIN UI + PACK BUILDER + FTS5 + KEY MGMT + SECURITY REGRESSION TESTS PASSED!")
     finally:

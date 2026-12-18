@@ -180,6 +180,11 @@ impl AuthManager {
                     .map_err(|e| format!("migrate {table}.sub: {e}"))?;
             }
         }
+        conn.execute_batch(
+            "CREATE INDEX IF NOT EXISTS idx_cli_tokens_sub ON cli_tokens(sub);
+             CREATE INDEX IF NOT EXISTS idx_sessions_sub ON sessions(sub);",
+        )
+        .map_err(|e| format!("init sub indexes: {e}"))?;
         crate::builder::init_drafts_table(&conn)?;
         crate::search::init_fts_tables(&conn)?;
 
@@ -774,6 +779,9 @@ impl AuthManager {
     }
 
     pub fn verify_cli_token(&self, bearer: &str) -> Option<AuthIdentity> {
+        if !is_valid_cli_token_syntax(bearer) {
+            return None;
+        }
         let token_hash = hex::encode(Sha256::digest(bearer.as_bytes()));
         let now_ts = Utc::now().timestamp();
         let conn = self.db.lock().ok()?;
@@ -807,21 +815,13 @@ impl AuthManager {
         })
     }
 
-    pub fn list_cli_tokens(&self, for_user: &str) -> Vec<CliTokenView> {
+    pub fn list_cli_tokens(&self, for_sub: Option<&str>, for_user: &str) -> Vec<CliTokenView> {
         let now_ts = Utc::now().timestamp();
         let Ok(conn) = self.db.lock() else {
             return Vec::new();
         };
         let _ = conn.execute("DELETE FROM cli_tokens WHERE expires_at <= ?1", params![now_ts]);
-        let Ok(mut stmt) = conn.prepare(
-            "SELECT id, user, label, created_at, expires_at
-             FROM cli_tokens
-             WHERE user = ?1 AND expires_at > ?2
-             ORDER BY created_at DESC",
-        ) else {
-            return Vec::new();
-        };
-        let rows = stmt.query_map(params![for_user, now_ts], |r| {
+        let map_row = |r: &rusqlite::Row<'_>| -> rusqlite::Result<CliTokenView> {
             let created_ts: i64 = r.get(3)?;
             let expires_ts: i64 = r.get(4)?;
             Ok(CliTokenView {
@@ -839,10 +839,35 @@ impl AuthManager {
                     .unwrap_or_else(Utc::now)
                     .to_rfc3339(),
             })
-        });
-        match rows {
-            Ok(iter) => iter.filter_map(Result::ok).collect(),
-            Err(_) => Vec::new(),
+        };
+        if let Some(sub) = for_sub.filter(|s| !s.is_empty()) {
+            let Ok(mut stmt) = conn.prepare(
+                "SELECT id, user, label, created_at, expires_at
+                 FROM cli_tokens
+                 WHERE (sub = ?1 OR (sub IS NULL AND user = ?2)) AND expires_at > ?3
+                 ORDER BY created_at DESC",
+            ) else {
+                return Vec::new();
+            };
+            let rows = stmt.query_map(params![sub, for_user, now_ts], map_row);
+            match rows {
+                Ok(iter) => iter.filter_map(Result::ok).collect(),
+                Err(_) => Vec::new(),
+            }
+        } else {
+            let Ok(mut stmt) = conn.prepare(
+                "SELECT id, user, label, created_at, expires_at
+                 FROM cli_tokens
+                 WHERE sub IS NULL AND user = ?1 AND expires_at > ?2
+                 ORDER BY created_at DESC",
+            ) else {
+                return Vec::new();
+            };
+            let rows = stmt.query_map(params![for_user, now_ts], map_row);
+            match rows {
+                Ok(iter) => iter.filter_map(Result::ok).collect(),
+                Err(_) => Vec::new(),
+            }
         }
     }
 
@@ -851,16 +876,25 @@ impl AuthManager {
         f(&conn)
     }
 
-    pub fn revoke_cli_token(&self, for_user: &str, id: &str) -> bool {
+    pub fn revoke_cli_token(&self, for_sub: Option<&str>, for_user: &str, id: &str) -> bool {
         let Ok(conn) = self.db.lock() else {
             return false;
         };
-        conn.execute(
-            "DELETE FROM cli_tokens WHERE user = ?1 AND id = ?2",
-            params![for_user, id],
-        )
-        .map(|n| n > 0)
-        .unwrap_or(false)
+        if let Some(sub) = for_sub.filter(|s| !s.is_empty()) {
+            conn.execute(
+                "DELETE FROM cli_tokens WHERE (sub = ?1 OR (sub IS NULL AND user = ?2)) AND id = ?3",
+                params![sub, for_user, id],
+            )
+            .map(|n| n > 0)
+            .unwrap_or(false)
+        } else {
+            conn.execute(
+                "DELETE FROM cli_tokens WHERE sub IS NULL AND user = ?1 AND id = ?2",
+                params![for_user, id],
+            )
+            .map(|n| n > 0)
+            .unwrap_or(false)
+        }
     }
 }
 
@@ -927,4 +961,29 @@ pub fn extract_cookie(cookie_header: &str, name: &str) -> Option<String> {
         }
     }
     None
+}
+
+pub fn is_valid_cli_token_syntax(bearer: &str) -> bool {
+    let Some(rest) = bearer.strip_prefix("pst_") else {
+        return false;
+    };
+    rest.len() == 43
+        && rest
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cli_token_syntax_validation() {
+        let valid = format!("pst_{}", random_b64url(32));
+        assert!(is_valid_cli_token_syntax(&valid));
+        assert!(!is_valid_cli_token_syntax("not-a-token"));
+        assert!(!is_valid_cli_token_syntax("pst_short"));
+        assert!(!is_valid_cli_token_syntax(&format!("pst_{}!", "a".repeat(42))));
+        assert!(!is_valid_cli_token_syntax(&format!("pst_{}", "a".repeat(44))));
+    }
 }

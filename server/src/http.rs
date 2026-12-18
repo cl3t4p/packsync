@@ -64,6 +64,8 @@ struct AppState {
     mc_versions_cache: std::sync::RwLock<Option<Vec<String>>>,
     verify_in_progress: Arc<std::sync::atomic::AtomicBool>,
     upload_semaphore: Arc<tokio::sync::Semaphore>,
+    draft_quota_lock: Arc<std::sync::Mutex<()>>,
+    draft_reserved_bytes: Arc<std::sync::atomic::AtomicU64>,
 }
 
 struct TempFileGuard(PathBuf);
@@ -73,12 +75,45 @@ impl Drop for TempFileGuard {
     }
 }
 
+struct DraftReservedGuard {
+    counter: Arc<std::sync::atomic::AtomicU64>,
+    bytes: u64,
+}
+impl DraftReservedGuard {
+    fn new(counter: Arc<std::sync::atomic::AtomicU64>) -> Self {
+        Self { counter, bytes: 0 }
+    }
+    fn reserve(&mut self, n: u64) -> u64 {
+        let prev = self.counter.fetch_add(n, std::sync::atomic::Ordering::AcqRel);
+        self.bytes = self.bytes.saturating_add(n);
+        prev.saturating_add(n)
+    }
+}
+impl Drop for DraftReservedGuard {
+    fn drop(&mut self) {
+        if self.bytes > 0 {
+            self.counter
+                .fetch_sub(self.bytes, std::sync::atomic::Ordering::AcqRel);
+        }
+    }
+}
+
 async fn stream_body_to_temp(
     st: &AppState,
     prefix: &str,
     max_bytes: u64,
+    draft_quota: Option<(u64, u64)>,
     body: Body,
-) -> Result<(TempFileGuard, tokio::sync::OwnedSemaphorePermit, String, u64), Response> {
+) -> Result<
+    (
+        TempFileGuard,
+        tokio::sync::OwnedSemaphorePermit,
+        Option<DraftReservedGuard>,
+        String,
+        u64,
+    ),
+    Response,
+> {
     let permit = match Arc::clone(&st.upload_semaphore).try_acquire_owned() {
         Ok(p) => p,
         Err(_) => {
@@ -99,6 +134,7 @@ async fn stream_body_to_temp(
     };
     let guard = TempFileGuard(tmp_path);
 
+    let mut draft_guard = draft_quota.map(|_| DraftReservedGuard::new(Arc::clone(&st.draft_reserved_bytes)));
     let mut hasher = Sha256::new();
     let mut size = 0u64;
     let deadline = tokio::time::Instant::now() + UPLOAD_TOTAL_TIMEOUT;
@@ -128,12 +164,22 @@ async fn stream_body_to_temp(
             Ok(b) => b,
             Err(e) => return Err(json_error(StatusCode::BAD_REQUEST, format!("read stream: {e}"))),
         };
-        size = size.saturating_add(bytes.len() as u64);
+        let chunk_len = bytes.len() as u64;
+        size = size.saturating_add(chunk_len);
         if size > max_bytes {
             return Err(json_error(
                 StatusCode::PAYLOAD_TOO_LARGE,
                 format!("Upload exceeds maximum size ({max_bytes} bytes)"),
             ));
+        }
+        if let (Some((base_staged, max_draft)), Some(guard)) = (draft_quota, draft_guard.as_mut()) {
+            let reserved_now = guard.reserve(chunk_len);
+            if base_staged.saturating_add(reserved_now) > max_draft {
+                return Err(json_error(
+                    StatusCode::INSUFFICIENT_STORAGE,
+                    format!("Staging storage quota exceeded ({max_draft} bytes); publish pending drafts or run GC"),
+                ));
+            }
         }
         hasher.update(&bytes);
         if let Err(e) = file.write_all(&bytes).await {
@@ -144,7 +190,7 @@ async fn stream_body_to_temp(
         return Err(json_error(StatusCode::INTERNAL_SERVER_ERROR, format!("fsync tmp: {e}")));
     }
     drop(file);
-    Ok((guard, permit, hex::encode(hasher.finalize()), size))
+    Ok((guard, permit, draft_guard, hex::encode(hasher.finalize()), size))
 }
 
 impl AppState {
@@ -181,7 +227,10 @@ async fn serve_static_file(
     disposition: Option<String>,
     is_head: bool,
 ) -> Response {
-    let Ok(meta) = tokio::fs::metadata(&path).await else {
+    let Ok(file) = tokio::fs::File::open(&path).await else {
+        return text_status(StatusCode::NOT_FOUND, "Not Found\n");
+    };
+    let Ok(meta) = file.metadata().await else {
         return text_status(StatusCode::NOT_FOUND, "Not Found\n");
     };
     if !meta.is_file() {
@@ -204,9 +253,6 @@ async fn serve_static_file(
         return builder.body(Body::empty()).unwrap();
     }
 
-    let Ok(file) = tokio::fs::File::open(&path).await else {
-        return text_status(StatusCode::NOT_FOUND, "Not Found\n");
-    };
     let stream = ReaderStream::with_capacity(file, 64 * 1024);
     builder.body(Body::from_stream(stream)).unwrap()
 }
@@ -504,12 +550,27 @@ async fn auth_login(State(st): State<Arc<AppState>>) -> Response {
     }
 }
 
+fn describe_oauth_error(code: &str) -> (&'static str, &'static str) {
+    match code {
+        "access_denied" => ("access_denied", "Access was denied by the identity provider."),
+        "invalid_request" => ("invalid_request", "The authentication request was invalid."),
+        "unauthorized_client" => ("unauthorized_client", "This client is not authorized for the requested flow."),
+        "unsupported_response_type" => ("unsupported_response_type", "Unsupported authentication response type."),
+        "invalid_scope" => ("invalid_scope", "The requested scope is invalid or unknown."),
+        "server_error" => ("server_error", "The identity provider encountered an internal error."),
+        "temporarily_unavailable" => ("temporarily_unavailable", "The identity provider is temporarily unavailable."),
+        "login_required" => ("login_required", "Interactive sign-in is required."),
+        "interaction_required" => ("interaction_required", "User interaction is required by the identity provider."),
+        "consent_required" => ("consent_required", "User consent is required by the identity provider."),
+        _ => ("authentication_error", "Sign-in was rejected by the identity provider."),
+    }
+}
+
 #[derive(Deserialize)]
 struct CallbackQuery {
     code: Option<String>,
     state: Option<String>,
     error: Option<String>,
-    error_description: Option<String>,
 }
 
 async fn auth_callback(
@@ -521,19 +582,31 @@ async fn auth_callback(
         return text_status(StatusCode::NOT_FOUND, "OIDC not enabled\n");
     };
     if let Some(err) = q.error {
-        let desc = q.error_description.unwrap_or_default();
-        let clear_tx = auth.format_cookie(auth.oidc_tx_cookie_name(), "", 0);
+        let tx_matches = headers
+            .get(header::COOKIE)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|c| extract_cookie(c, auth.oidc_tx_cookie_name()))
+            .and_then(|raw| auth.open_json::<crate::oidc::OidcTxState>(b"packsync-oidc-tx", &raw).ok())
+            .zip(q.state.as_deref())
+            .map(|(tx, st)| {
+                chrono::Utc::now().timestamp() <= tx.exp
+                    && constant_time_eq(tx.state.as_bytes(), st.as_bytes())
+            })
+            .unwrap_or(false);
+        let (safe_code, safe_desc) = describe_oauth_error(&err);
         let mut resp = (
             StatusCode::FORBIDDEN,
             Html(format!(
                 "<!DOCTYPE html><meta charset='utf-8'><h1>Sign-in failed</h1><p>{}: {}</p><p><a href='/auth/login'>Try again</a></p>",
-                escape_html(&err),
-                escape_html(&desc)
+                safe_code, safe_desc
             )),
         )
             .into_response();
-        resp.headers_mut()
-            .append(header::SET_COOKIE, HeaderValue::from_str(&clear_tx).unwrap());
+        if tx_matches {
+            let clear_tx = auth.format_cookie(auth.oidc_tx_cookie_name(), "", 0);
+            resp.headers_mut()
+                .append(header::SET_COOKIE, HeaderValue::from_str(&clear_tx).unwrap());
+        }
         return resp;
     }
     let (Some(code), Some(state)) = (q.code, q.state) else {
@@ -885,13 +958,18 @@ async fn api_blob_put(
         return (StatusCode::OK, Json(json!({ "sha256": sha, "status": "exists" }))).into_response();
     }
 
-    // Reject early if staging directory is already at/over quota
+    // Reject early if staging directory + in-flight uploads are already at/over quota
     let max_draft_bytes = st.max_draft_blob_bytes;
     let draft_dir_check = draft_blobs_dir.clone();
-    let cur_staged = tokio::task::spawn_blocking(move || dir_total_bytes(&draft_dir_check))
-        .await
-        .unwrap_or(0);
-    if cur_staged >= max_draft_bytes {
+    let q_lock_pre = Arc::clone(&st.draft_quota_lock);
+    let cur_staged = tokio::task::spawn_blocking(move || {
+        let _ql = q_lock_pre.lock();
+        dir_total_bytes(&draft_dir_check)
+    })
+    .await
+    .unwrap_or(0);
+    let in_flight = st.draft_reserved_bytes.load(std::sync::atomic::Ordering::Acquire);
+    if cur_staged.saturating_add(in_flight) >= max_draft_bytes {
         return json_error(
             StatusCode::INSUFFICIENT_STORAGE,
             format!("Staging storage quota reached ({max_draft_bytes} bytes); publish pending drafts or run GC"),
@@ -901,13 +979,20 @@ async fn api_blob_put(
     // stream_body_to_temp wraps the temp path in TempFileGuard so client disconnects never leak files.
     // Uploaded blobs are staged privately in data/draft-blobs/ and only promoted to public /files/<sha>
     // once a cryptographically signed manifest referencing them is committed.
-    let remaining_quota = max_draft_bytes.saturating_sub(cur_staged);
+    let remaining_quota = max_draft_bytes.saturating_sub(cur_staged.saturating_add(in_flight));
     let effective_limit = MAX_BLOB_UPLOAD_BYTES.min(remaining_quota);
-    let (tmp_guard, permit, got, size) =
-        match stream_body_to_temp(&st, &format!("upload-{sha}"), effective_limit, req.into_body()).await {
-            Ok(v) => v,
-            Err(r) => return r,
-        };
+    let (tmp_guard, permit, draft_guard, got, size) = match stream_body_to_temp(
+        &st,
+        &format!("upload-{sha}"),
+        effective_limit,
+        Some((cur_staged, max_draft_bytes)),
+        req.into_body(),
+    )
+    .await
+    {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
 
     if got != sha {
         return json_error(
@@ -917,8 +1002,12 @@ async fn api_blob_put(
     }
 
     let tmp_path = tmp_guard.0.clone();
+    let q_lock = Arc::clone(&st.draft_quota_lock);
     let res = tokio::task::spawn_blocking(move || -> Result<(), (StatusCode, String)> {
-        let _keep = (tmp_guard, permit);
+        let _keep = (tmp_guard, permit, draft_guard);
+        let _ql = q_lock
+            .lock()
+            .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "quota lock poisoned".into()))?;
         if !pub_dest.exists() && !dest.exists() {
             if dir_total_bytes(&draft_blobs_dir).saturating_add(size) > max_draft_bytes {
                 return Err((
@@ -959,8 +1048,8 @@ async fn api_bundle_preview(
         Ok(opt) => opt.map(ToString::to_string),
         Err(e) => return json_error(StatusCode::FORBIDDEN, e),
     };
-    let (tmp_guard, permit, _, _) =
-        match stream_body_to_temp(&st, "bundle-prev", MAX_BUNDLE_UPLOAD_BYTES, req.into_body()).await {
+    let (tmp_guard, permit, _, _, _) =
+        match stream_body_to_temp(&st, "bundle-prev", MAX_BUNDLE_UPLOAD_BYTES, None, req.into_body()).await {
             Ok(v) => v,
             Err(r) => return r,
         };
@@ -988,8 +1077,8 @@ async fn api_bundle_apply(
         Ok(opt) => opt.map(ToString::to_string),
         Err(e) => return json_error(StatusCode::FORBIDDEN, e),
     };
-    let (tmp_guard, permit, _, _) =
-        match stream_body_to_temp(&st, "bundle-apply", MAX_BUNDLE_UPLOAD_BYTES, req.into_body()).await {
+    let (tmp_guard, permit, _, _, _) =
+        match stream_body_to_temp(&st, "bundle-apply", MAX_BUNDLE_UPLOAD_BYTES, None, req.into_body()).await {
             Ok(v) => v,
             Err(r) => return r,
         };
@@ -1170,8 +1259,9 @@ struct MintTokenResp {
 async fn api_tokens_list(
     Extension((auth, ident)): Extension<(Arc<AuthManager>, AuthIdentity)>,
 ) -> Response {
+    let sub = ident.sub;
     let user = ident.user;
-    match tokio::task::spawn_blocking(move || auth.list_cli_tokens(&user)).await {
+    match tokio::task::spawn_blocking(move || auth.list_cli_tokens(sub.as_deref(), &user)).await {
         Ok(list) => Json(list).into_response(),
         Err(_) => json_error(StatusCode::INTERNAL_SERVER_ERROR, "token list failed"),
     }
@@ -1199,8 +1289,9 @@ async fn api_tokens_revoke(
     Extension((auth, ident)): Extension<(Arc<AuthManager>, AuthIdentity)>,
     AxumPath(id): AxumPath<String>,
 ) -> Response {
+    let sub = ident.sub;
     let user = ident.user;
-    match tokio::task::spawn_blocking(move || auth.revoke_cli_token(&user, &id)).await {
+    match tokio::task::spawn_blocking(move || auth.revoke_cli_token(sub.as_deref(), &user, &id)).await {
         Ok(true) => Json(json!({ "ok": true })).into_response(),
         Ok(false) => json_error(StatusCode::NOT_FOUND, "Token not found"),
         Err(_) => json_error(StatusCode::INTERNAL_SERVER_ERROR, "token revoke failed"),
@@ -1431,24 +1522,40 @@ async fn api_draft_upload_file(
     let max_draft_bytes = st.max_draft_blob_bytes;
     let draft_blobs_dir = st.data_dir.join(DRAFT_BLOBS_DIR);
     let draft_dir_check = draft_blobs_dir.clone();
-    let cur_staged = tokio::task::spawn_blocking(move || dir_total_bytes(&draft_dir_check))
-        .await
-        .unwrap_or(0);
-    if cur_staged >= max_draft_bytes {
+    let q_lock_pre = Arc::clone(&st.draft_quota_lock);
+    let cur_staged = tokio::task::spawn_blocking(move || {
+        let _ql = q_lock_pre.lock();
+        dir_total_bytes(&draft_dir_check)
+    })
+    .await
+    .unwrap_or(0);
+    let in_flight = st.draft_reserved_bytes.load(std::sync::atomic::Ordering::Acquire);
+    if cur_staged.saturating_add(in_flight) >= max_draft_bytes {
         return json_error(
             StatusCode::INSUFFICIENT_STORAGE,
             format!("Staging storage quota reached ({max_draft_bytes} bytes); publish pending drafts or run GC"),
         );
     }
-    let effective_limit = MAX_DRAFT_UPLOAD_BYTES.min(max_draft_bytes.saturating_sub(cur_staged));
-    let (tmp_guard, permit, sha256, size) =
-        match stream_body_to_temp(&st, "draft", effective_limit, req.into_body()).await {
-            Ok(v) => v,
-            Err(r) => return r,
-        };
+    let effective_limit = MAX_DRAFT_UPLOAD_BYTES.min(max_draft_bytes.saturating_sub(cur_staged.saturating_add(in_flight)));
+    let (tmp_guard, permit, draft_guard, sha256, size) = match stream_body_to_temp(
+        &st,
+        "draft",
+        effective_limit,
+        Some((cur_staged, max_draft_bytes)),
+        req.into_body(),
+    )
+    .await
+    {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
     let data_dir = st.data_dir.clone();
+    let q_lock = Arc::clone(&st.draft_quota_lock);
     let res = tokio::task::spawn_blocking(move || -> Result<builder::DraftFile, (StatusCode, String)> {
-        let _keep = (&tmp_guard, permit);
+        let _keep = (&tmp_guard, permit, draft_guard);
+        let _ql = q_lock
+            .lock()
+            .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "quota lock poisoned".into()))?;
         let pub_exists = data_dir.join("blobs").join(&sha256).is_file();
         let draft_exists = draft_blobs_dir.join(&sha256).is_file();
         if !pub_exists
@@ -1792,6 +1899,8 @@ pub fn run_serve(cfg: ServeConfig) -> Result<(), String> {
             mc_versions_cache: std::sync::RwLock::new(None),
             verify_in_progress: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             upload_semaphore: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_UPLOADS)),
+            draft_quota_lock: Arc::new(std::sync::Mutex::new(())),
+            draft_reserved_bytes: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         });
 
         let admin_enabled = state.auth.is_some();

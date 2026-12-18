@@ -1368,6 +1368,7 @@ pub fn run_sign_proposal(opts: SignProposalOptions<'_>) -> Result<(), String> {
     // compromised server cannot sneak installer/launcher-bundle/other-pack tampering into index_payload.
     let mut sensitive_index_change = false;
     let mut index_diff_warnings: Vec<String> = Vec::new();
+    let mut live_index_404 = false;
     let live_index: Option<IndexPayload> = if let Some(srv) = validated_server_override.as_deref() {
         let idx_url = format!("{}/packs/index.json", srv.trim_end_matches('/'));
         match agent.get(&idx_url).call() {
@@ -1401,7 +1402,10 @@ pub fn run_sign_proposal(opts: SignProposalOptions<'_>) -> Result<(), String> {
                     }
                 }
             }
-            Ok(r) if r.status().as_u16() == 404 => None,
+            Ok(r) if r.status().as_u16() == 404 => {
+                live_index_404 = true;
+                None
+            }
             Ok(r) => {
                 sensitive_index_change = true;
                 index_diff_warnings.push(format!(
@@ -1422,6 +1426,44 @@ pub fn run_sign_proposal(opts: SignProposalOptions<'_>) -> Result<(), String> {
         None
     };
 
+    let url_origin = |raw: &str| -> Option<(String, String, Option<u16>)> {
+        let u = url::Url::parse(raw).ok()?;
+        Some((
+            u.scheme().to_ascii_lowercase(),
+            u.host_str()?.to_ascii_lowercase(),
+            u.port_or_known_default(),
+        ))
+    };
+    let expected_origin = url_origin(validated_server_override.as_deref().unwrap_or(&base_url));
+    let mut check_index_url_origin = |label: &str, raw: &str| {
+        if let (Some(exp), Some(got)) = (&expected_origin, url_origin(raw))
+            && got != *exp
+        {
+            sensitive_index_change = true;
+            index_diff_warnings.push(format!(
+                "INDEX URL ORIGIN MISMATCH ({label}): {} does not match expected server origin",
+                sanitize_terminal_str(raw)
+            ));
+        }
+    };
+    if let Some(ref inst) = prop.index_payload.installer {
+        check_index_url_origin("installer", inst);
+    }
+    for p in &prop.index_payload.packs {
+        for (vn, vi) in &p.variants {
+            check_index_url_origin(&format!("{}/{vn} manifest", p.name), &vi.url);
+            if let Some(ref mr) = vi.mrpack {
+                check_index_url_origin(&format!("{}/{vn} mrpack", p.name), mr);
+            }
+            if let Some(ref pr) = vi.prism {
+                check_index_url_origin(&format!("{}/{vn} prism", p.name), pr);
+            }
+        }
+    }
+
+    let touched_packs: HashSet<&str> = prop.manifests.iter().map(|m| m.pack.as_str()).collect();
+    let removed_packs: HashSet<&str> = prop.removed_packs.iter().map(String::as_str).collect();
+
     if let Some(ref live) = live_index {
         if prop.index_payload.installer != live.installer
             || prop.index_payload.installer_sha256 != live.installer_sha256
@@ -1436,8 +1478,6 @@ pub fn run_sign_proposal(opts: SignProposalOptions<'_>) -> Result<(), String> {
             ));
         }
 
-        let touched_packs: HashSet<&str> = prop.manifests.iter().map(|m| m.pack.as_str()).collect();
-        let removed_packs: HashSet<&str> = prop.removed_packs.iter().map(String::as_str).collect();
         let live_by_name: HashMap<&str, &IndexPackInfo> =
             live.packs.iter().map(|p| (p.name.as_str(), p)).collect();
         let prop_by_name: HashMap<&str, &IndexPackInfo> = prop
@@ -1507,13 +1547,85 @@ pub fn run_sign_proposal(opts: SignProposalOptions<'_>) -> Result<(), String> {
                 }
             }
         }
-        for pname in prop_by_name.keys() {
-            if !live_by_name.contains_key(pname) && !touched_packs.contains(pname) {
+        for (pname, prop_p) in &prop_by_name {
+            if !live_by_name.contains_key(pname) {
+                if !touched_packs.contains(pname) {
+                    sensitive_index_change = true;
+                    index_diff_warnings.push(format!(
+                        "UNLISTED PACK ADDED TO INDEX: '{}' is in index_payload without a manifest in this proposal",
+                        sanitize_terminal_str(pname)
+                    ));
+                } else {
+                    for (vn, prop_vi) in &prop_p.variants {
+                        if prop_vi.mrpack.is_some() || prop_vi.mrpack_sha256.is_some() {
+                            sensitive_index_change = true;
+                            index_diff_warnings.push(format!(
+                                "LAUNCHER BUNDLE CHANGED ({}/{} mrpack): url={} sha256={}",
+                                sanitize_terminal_str(pname),
+                                sanitize_terminal_str(vn),
+                                sanitize_terminal_str(prop_vi.mrpack.as_deref().unwrap_or("(none)")),
+                                sanitize_terminal_str(prop_vi.mrpack_sha256.as_deref().unwrap_or("(none)")),
+                            ));
+                        }
+                        if prop_vi.prism.is_some() || prop_vi.prism_sha256.is_some() {
+                            sensitive_index_change = true;
+                            index_diff_warnings.push(format!(
+                                "LAUNCHER BUNDLE CHANGED ({}/{} prism): url={} sha256={}",
+                                sanitize_terminal_str(pname),
+                                sanitize_terminal_str(vn),
+                                sanitize_terminal_str(prop_vi.prism.as_deref().unwrap_or("(none)")),
+                                sanitize_terminal_str(prop_vi.prism_sha256.as_deref().unwrap_or("(none)")),
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+    } else if live_index_404 {
+        if prop.index_payload.revision > 1 {
+            sensitive_index_change = true;
+            index_diff_warnings.push(format!(
+                "LIVE INDEX MISSING (HTTP 404): server returned 404 for packs/index.json, but proposal claims revision {} (cannot verify untouched index entries)",
+                prop.index_payload.revision
+            ));
+        }
+        if prop.index_payload.installer.is_some() || prop.index_payload.installer_sha256.is_some() {
+            sensitive_index_change = true;
+            index_diff_warnings.push(format!(
+                "INSTALLER SET WITH NO LIVE INDEX: url={} sha256={}",
+                sanitize_terminal_str(prop.index_payload.installer.as_deref().unwrap_or("(none)")),
+                sanitize_terminal_str(prop.index_payload.installer_sha256.as_deref().unwrap_or("(none)")),
+            ));
+        }
+        for p in &prop.index_payload.packs {
+            if !touched_packs.contains(p.name.as_str()) {
                 sensitive_index_change = true;
                 index_diff_warnings.push(format!(
-                    "UNLISTED PACK ADDED TO INDEX: '{}' is in index_payload without a manifest in this proposal",
-                    sanitize_terminal_str(pname)
+                    "UNLISTED PACK IN INDEX WITH NO LIVE INDEX: '{}' has no manifest in this proposal",
+                    sanitize_terminal_str(&p.name)
                 ));
+            }
+            for (vn, vi) in &p.variants {
+                if vi.mrpack.is_some() || vi.mrpack_sha256.is_some() {
+                    sensitive_index_change = true;
+                    index_diff_warnings.push(format!(
+                        "LAUNCHER BUNDLE SET WITH NO LIVE INDEX ({}/{} mrpack): url={} sha256={}",
+                        sanitize_terminal_str(&p.name),
+                        sanitize_terminal_str(vn),
+                        sanitize_terminal_str(vi.mrpack.as_deref().unwrap_or("(none)")),
+                        sanitize_terminal_str(vi.mrpack_sha256.as_deref().unwrap_or("(none)")),
+                    ));
+                }
+                if vi.prism.is_some() || vi.prism_sha256.is_some() {
+                    sensitive_index_change = true;
+                    index_diff_warnings.push(format!(
+                        "LAUNCHER BUNDLE SET WITH NO LIVE INDEX ({}/{} prism): url={} sha256={}",
+                        sanitize_terminal_str(&p.name),
+                        sanitize_terminal_str(vn),
+                        sanitize_terminal_str(vi.prism.as_deref().unwrap_or("(none)")),
+                        sanitize_terminal_str(vi.prism_sha256.as_deref().unwrap_or("(none)")),
+                    ));
+                }
             }
         }
     }
