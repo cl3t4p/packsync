@@ -192,14 +192,19 @@ enum TokensCmd {
         data: PathBuf,
         #[arg(long)]
         user: Option<String>,
+        #[arg(long)]
+        sub: Option<String>,
     },
-    /// Revoke CLI push token(s) by token ID or --user
+    /// Revoke CLI push token(s) by token ID, --user, or --sub
     Revoke {
-        /// Token ID to revoke (omit if using --user)
+        /// Token ID to revoke (omit if using --user or --sub)
         id: Option<String>,
-        /// Revoke all active CLI tokens for this user
+        /// Revoke all active CLI tokens for this username (case-insensitive)
         #[arg(long)]
         user: Option<String>,
+        /// Revoke all active CLI tokens for this immutable OIDC subject (`sub`)
+        #[arg(long)]
+        sub: Option<String>,
         #[arg(long, env = "PACKSYNC_DATA_DIR", default_value = "data")]
         data: PathBuf,
     },
@@ -213,15 +218,20 @@ enum SessionsCmd {
         data: PathBuf,
         #[arg(long)]
         user: Option<String>,
+        #[arg(long)]
+        sub: Option<String>,
     },
-    /// Revoke active web admin session(s) by session ID or --user
+    /// Revoke active web admin session(s) by session ID, --user, or --sub
     Revoke {
-        /// Session ID to revoke (omit if using --user)
+        /// Session ID to revoke (omit if using --user or --sub)
         sid: Option<String>,
-        /// Revoke all active web sessions for this user
+        /// Revoke all active web sessions for this username (case-insensitive)
         #[arg(long)]
         user: Option<String>,
-        /// Also revoke all active CLI push tokens for --user
+        /// Revoke all active web sessions for this immutable OIDC subject (`sub`)
+        #[arg(long)]
+        sub: Option<String>,
+        /// Also revoke all active CLI push tokens for --user / --sub
         #[arg(long)]
         with_tokens: bool,
         #[arg(long, env = "PACKSYNC_DATA_DIR", default_value = "data")]
@@ -1174,26 +1184,39 @@ fn run() -> Result<(), String> {
             }
         },
         Commands::Tokens { sub } => match sub {
-            TokensCmd::List { data, user } => {
+            TokensCmd::List { data, user, sub: sub_filter } => {
                 let conn = open_local_db(&data)?;
                 let now = chrono::Utc::now().timestamp();
                 let mut stmt = conn
-                    .prepare("SELECT id, user, label, expires_at FROM cli_tokens WHERE expires_at > ?1 ORDER BY created_at DESC")
+                    .prepare("SELECT id, sub, user, label, expires_at FROM cli_tokens WHERE expires_at > ?1 ORDER BY created_at DESC")
                     .map_err(|e| format!("query cli_tokens: {e}"))?;
                 let rows = stmt
                     .query_map(params![now], |r| {
                         Ok((
                             r.get::<_, String>(0)?,
-                            r.get::<_, String>(1)?,
+                            r.get::<_, Option<String>>(1)?,
                             r.get::<_, String>(2)?,
-                            r.get::<_, i64>(3)?,
+                            r.get::<_, String>(3)?,
+                            r.get::<_, i64>(4)?,
                         ))
                     })
                     .map_err(|e| e.to_string())?;
                 let mut found = 0;
                 for row in rows.flatten() {
-                    if user.as_deref().map(|u| u == row.1).unwrap_or(true) {
-                        println!("{}  user:{:<14}  label:{:<18}  expires_unix:{}", row.0, row.1, row.2, row.3);
+                    let user_ok = user.as_deref().map(|u| u.eq_ignore_ascii_case(&row.2)).unwrap_or(true);
+                    let sub_ok = sub_filter
+                        .as_deref()
+                        .map(|s| row.1.as_deref() == Some(s))
+                        .unwrap_or(true);
+                    if user_ok && sub_ok {
+                        println!(
+                            "{}  user:{:<14}  sub:{:<16}  label:{:<18}  expires_unix:{}",
+                            row.0,
+                            row.2,
+                            row.1.as_deref().unwrap_or("-"),
+                            row.3,
+                            row.4
+                        );
                         found += 1;
                     }
                 }
@@ -1202,11 +1225,17 @@ fn run() -> Result<(), String> {
                 }
                 Ok(())
             }
-            TokensCmd::Revoke { id, user, data } => {
+            TokensCmd::Revoke { id, user, sub: sub_filter, data } => {
                 let conn = open_local_db(&data)?;
-                if let Some(u) = user {
+                if let Some(s) = sub_filter {
                     let n = conn
-                        .execute("DELETE FROM cli_tokens WHERE user = ?1", params![u])
+                        .execute("DELETE FROM cli_tokens WHERE sub = ?1", params![s])
+                        .map_err(|e| format!("revoke tokens for sub '{s}': {e}"))?;
+                    println!("Revoked {n} active CLI token(s) for sub '{s}'");
+                    Ok(())
+                } else if let Some(u) = user {
+                    let n = conn
+                        .execute("DELETE FROM cli_tokens WHERE user = ?1 COLLATE NOCASE", params![u])
                         .map_err(|e| format!("revoke tokens for user '{u}': {e}"))?;
                     println!("Revoked {n} active CLI token(s) for user '{u}'");
                     Ok(())
@@ -1221,31 +1250,44 @@ fn run() -> Result<(), String> {
                         Err(format!("token '{tid}' not found"))
                     }
                 } else {
-                    Err("specify a token ID or --user <username>".into())
+                    Err("specify a token ID, --user <username>, or --sub <subject>".into())
                 }
             }
         },
         Commands::Sessions { sub } => match sub {
-            SessionsCmd::List { data, user } => {
+            SessionsCmd::List { data, user, sub: sub_filter } => {
                 let conn = open_local_db(&data)?;
                 let now = chrono::Utc::now().timestamp();
                 let mut stmt = conn
-                    .prepare("SELECT sid, user, created_at, expires_at FROM sessions WHERE expires_at > ?1 ORDER BY created_at DESC")
+                    .prepare("SELECT sid, sub, user, created_at, expires_at FROM sessions WHERE expires_at > ?1 ORDER BY created_at DESC")
                     .map_err(|e| format!("query sessions: {e}"))?;
                 let rows = stmt
                     .query_map(params![now], |r| {
                         Ok((
                             r.get::<_, String>(0)?,
-                            r.get::<_, String>(1)?,
-                            r.get::<_, i64>(2)?,
+                            r.get::<_, Option<String>>(1)?,
+                            r.get::<_, String>(2)?,
                             r.get::<_, i64>(3)?,
+                            r.get::<_, i64>(4)?,
                         ))
                     })
                     .map_err(|e| e.to_string())?;
                 let mut found = 0;
                 for row in rows.flatten() {
-                    if user.as_deref().map(|u| u == row.1).unwrap_or(true) {
-                        println!("{}  user:{:<14}  created_unix:{}  expires_unix:{}", row.0, row.1, row.2, row.3);
+                    let user_ok = user.as_deref().map(|u| u.eq_ignore_ascii_case(&row.2)).unwrap_or(true);
+                    let sub_ok = sub_filter
+                        .as_deref()
+                        .map(|s| row.1.as_deref() == Some(s))
+                        .unwrap_or(true);
+                    if user_ok && sub_ok {
+                        println!(
+                            "{}  user:{:<14}  sub:{:<16}  created_unix:{}  expires_unix:{}",
+                            row.0,
+                            row.2,
+                            row.1.as_deref().unwrap_or("-"),
+                            row.3,
+                            row.4
+                        );
                         found += 1;
                     }
                 }
@@ -1254,15 +1296,28 @@ fn run() -> Result<(), String> {
                 }
                 Ok(())
             }
-            SessionsCmd::Revoke { sid, user, with_tokens, data } => {
+            SessionsCmd::Revoke { sid, user, sub: sub_filter, with_tokens, data } => {
                 let conn = open_local_db(&data)?;
-                if let Some(u) = user {
+                if let Some(s) = sub_filter {
                     let n = conn
-                        .execute("DELETE FROM sessions WHERE user = ?1", params![u])
+                        .execute("DELETE FROM sessions WHERE sub = ?1", params![s])
+                        .map_err(|e| format!("revoke sessions for sub '{s}': {e}"))?;
+                    if with_tokens {
+                        let nt = conn
+                            .execute("DELETE FROM cli_tokens WHERE sub = ?1", params![s])
+                            .map_err(|e| format!("revoke CLI tokens for sub '{s}': {e}"))?;
+                        println!("Revoked {n} active web session(s) and {nt} CLI token(s) for sub '{s}'");
+                    } else {
+                        println!("Revoked {n} active web session(s) for sub '{s}'");
+                    }
+                    Ok(())
+                } else if let Some(u) = user {
+                    let n = conn
+                        .execute("DELETE FROM sessions WHERE user = ?1 COLLATE NOCASE", params![u])
                         .map_err(|e| format!("revoke sessions for user '{u}': {e}"))?;
                     if with_tokens {
                         let nt = conn
-                            .execute("DELETE FROM cli_tokens WHERE user = ?1", params![u])
+                            .execute("DELETE FROM cli_tokens WHERE user = ?1 COLLATE NOCASE", params![u])
                             .map_err(|e| format!("revoke CLI tokens for user '{u}': {e}"))?;
                         println!("Revoked {n} active web session(s) and {nt} CLI token(s) for user '{u}'");
                     } else {
@@ -1280,7 +1335,7 @@ fn run() -> Result<(), String> {
                         Err(format!("session '{id}' not found"))
                     }
                 } else {
-                    Err("specify a session ID or --user <username>".into())
+                    Err("specify a session ID, --user <username>, or --sub <subject>".into())
                 }
             }
         },

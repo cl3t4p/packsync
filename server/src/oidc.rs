@@ -140,16 +140,18 @@ impl AuthManager {
              CREATE INDEX IF NOT EXISTS idx_cli_tokens_exp  ON cli_tokens(expires_at);
              CREATE TABLE IF NOT EXISTS sessions (
                  sid        TEXT PRIMARY KEY,
+                 sub        TEXT,
                  user       TEXT NOT NULL,
                  created_at INTEGER NOT NULL,
                  expires_at INTEGER NOT NULL
              );
              CREATE INDEX IF NOT EXISTS idx_sessions_exp ON sessions(expires_at);
-             CREATE TABLE IF NOT EXISTS oidc_states (
+             CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions(user);
+             CREATE TABLE IF NOT EXISTS consumed_oidc_states (
                  state_hash TEXT PRIMARY KEY,
                  expires_at INTEGER NOT NULL
              );
-             CREATE INDEX IF NOT EXISTS idx_oidc_states_exp ON oidc_states(expires_at);",
+             CREATE INDEX IF NOT EXISTS idx_consumed_oidc_states_exp ON consumed_oidc_states(expires_at);",
         )
         .map_err(|e| format!("init token DB schema: {e}"))?;
         for suffix in ["-wal", "-shm"] {
@@ -160,10 +162,10 @@ impl AuthManager {
                 let _ = fs::set_permissions(sp, fs::Permissions::from_mode(0o600));
             }
         }
-        // Idempotent migration for existing DBs created before `sub` was persisted on cli_tokens
-        {
+        // Idempotent migrations for existing DBs created before `sub` was persisted on cli_tokens / sessions
+        for table in ["cli_tokens", "sessions"] {
             let mut has_sub = false;
-            if let Ok(mut stmt) = conn.prepare("PRAGMA table_info(cli_tokens)")
+            if let Ok(mut stmt) = conn.prepare(&format!("PRAGMA table_info({table})"))
                 && let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(1))
             {
                 for col in rows.flatten() {
@@ -174,8 +176,8 @@ impl AuthManager {
                 }
             }
             if !has_sub {
-                conn.execute("ALTER TABLE cli_tokens ADD COLUMN sub TEXT", [])
-                    .map_err(|e| format!("migrate cli_tokens.sub: {e}"))?;
+                conn.execute(&format!("ALTER TABLE {table} ADD COLUMN sub TEXT"), [])
+                    .map_err(|e| format!("migrate {table}.sub: {e}"))?;
             }
         }
         crate::builder::init_drafts_table(&conn)?;
@@ -409,18 +411,28 @@ impl AuthManager {
         )
     }
 
-    pub fn consume_oidc_state(&self, state: &str) -> bool {
+    /// Atomically marks a verified, server-issued OIDC transaction state as consumed (replay blocklist).
+    /// Returns `true` only on the very first consumption; any replay returns `false`.
+    /// Called strictly AFTER AEAD decryption + expiry + state-match of `tx_cookie`, so unauthenticated
+    /// requests can never write to SQLite or evict legitimate login transactions.
+    pub fn consume_oidc_state(&self, state: &str, expires_at: i64) -> bool {
         let state_hash = hex::encode(Sha256::digest(state.as_bytes()));
         let now_ts = Utc::now().timestamp();
+        if expires_at <= now_ts {
+            return false;
+        }
         let Ok(conn) = self.db.lock() else {
             return false;
         };
-        let _ = conn.execute("DELETE FROM oidc_states WHERE expires_at <= ?1", params![now_ts]);
+        let _ = conn.execute(
+            "DELETE FROM consumed_oidc_states WHERE expires_at <= ?1",
+            params![now_ts],
+        );
         conn.execute(
-            "DELETE FROM oidc_states WHERE state_hash = ?1 AND expires_at > ?2",
-            params![state_hash, now_ts],
+            "INSERT OR IGNORE INTO consumed_oidc_states (state_hash, expires_at) VALUES (?1, ?2)",
+            params![state_hash, expires_at],
         )
-        .map(|n| n > 0)
+        .map(|n| n == 1)
         .unwrap_or(false)
     }
 
@@ -441,30 +453,10 @@ impl AuthManager {
         let code_verifier = random_b64url(32);
         let challenge = B64URL.encode(Sha256::digest(code_verifier.as_bytes()));
 
-        let now_ts = Utc::now().timestamp();
+        // Stateless login initiation: state/nonce/PKCE verifier are sealed in an AES-256-GCM
+        // cookie with a 10-minute expiry. Single-use consumption is recorded in SQLite only on
+        // /auth/callback after verifying the AEAD cookie, eliminating unauthenticated DB writes.
         let exp_ts = (Utc::now() + Duration::minutes(10)).timestamp();
-        let state_hash = hex::encode(Sha256::digest(state.as_bytes()));
-        {
-            let conn = self.db.lock().map_err(|_| "DB lock poisoned".to_string())?;
-            let _ = conn.execute("DELETE FROM oidc_states WHERE expires_at <= ?1", params![now_ts]);
-            let pending: i64 = conn
-                .query_row("SELECT COUNT(*) FROM oidc_states", [], |r| r.get(0))
-                .unwrap_or(0);
-            if pending >= 10_000 {
-                // Evict oldest pending states to bound table size under flood
-                let _ = conn.execute(
-                    "DELETE FROM oidc_states WHERE state_hash IN (
-                         SELECT state_hash FROM oidc_states ORDER BY expires_at ASC LIMIT 1000
-                     )",
-                    [],
-                );
-            }
-            conn.execute(
-                "INSERT INTO oidc_states (state_hash, expires_at) VALUES (?1, ?2)",
-                params![state_hash, exp_ts],
-            )
-            .map_err(|e| format!("store OIDC state: {e}"))?;
-        }
         let tx = OidcTxState {
             state: state.clone(),
             nonce: nonce.clone(),
@@ -499,7 +491,7 @@ impl AuthManager {
             return Err("OIDC state mismatch (possible CSRF)".into());
         }
         // Single-use OIDC transaction consumption BEFORE any outbound token exchange
-        if !self.consume_oidc_state(&tx.state) {
+        if !self.consume_oidc_state(&tx.state, tx.exp) {
             return Err("OIDC login transaction already used or expired; please try again".into());
         }
 
@@ -608,8 +600,8 @@ impl AuthManager {
             let conn = self.db.lock().map_err(|_| "DB lock poisoned".to_string())?;
             let _ = conn.execute("DELETE FROM sessions WHERE expires_at <= ?1", params![now_ts]);
             conn.execute(
-                "INSERT INTO sessions (sid, user, created_at, expires_at) VALUES (?1, ?2, ?3, ?4)",
-                params![sid, user, now_ts, exp_ts],
+                "INSERT INTO sessions (sid, sub, user, created_at, expires_at) VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![sid, sub, user, now_ts, exp_ts],
             )
             .map_err(|e| format!("store session: {e}"))?;
         }

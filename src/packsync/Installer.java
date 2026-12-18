@@ -739,6 +739,8 @@ public final class Installer {
             byte[] raw;
             try {
                 raw = get(URI.create(jarUrl + ext), 4096, allowedHosts);
+            } catch (SecurityViolationException ex) {
+                throw ex;
             } catch (IOException ex) {
                 continue;
             }
@@ -766,7 +768,7 @@ public final class Installer {
 
     /** Forge/NeoForge: run their installer, headless if it supports it, otherwise its own window. */
     private static String runForgeInstaller(Path mc, String url, java.util.Set<String> allowedHosts, Listener l) throws Exception {
-        Path tmp = Files.createTempDirectory("packsync-installer");
+        Path tmp = createPrivateTempDirectory("packsync-installer");
         try {
             Path jar = tmp.resolve("installer.jar");
             l.log("Downloading " + url);
@@ -1183,6 +1185,16 @@ public final class Installer {
             }
         }
         throw new IOException("Too many redirects for " + uri);
+    }
+
+    private static Path createPrivateTempDirectory(String prefix) throws IOException {
+        try {
+            var perms = java.nio.file.attribute.PosixFilePermissions.fromString("rwx------");
+            return Files.createTempDirectory(prefix,
+                    java.nio.file.attribute.PosixFilePermissions.asFileAttribute(perms));
+        } catch (UnsupportedOperationException ex) {
+            return Files.createTempDirectory(prefix);
+        }
     }
 
     private static void deleteTree(Path dir) {

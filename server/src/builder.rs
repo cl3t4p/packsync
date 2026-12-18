@@ -1747,6 +1747,12 @@ pub fn run_sign_proposal(opts: SignProposalOptions<'_>) -> Result<(), String> {
     }
     println!("============================================================");
 
+    if opts.yes && validated_server_override.is_none() && !opts.allow_index_changes {
+        return Err(
+            "refusing to auto-sign (--yes) without --server <url> to verify untouched packs/index.json entries; pass --server <url> --pub <keys>, run interactively, or pass --allow-index-changes"
+                .into(),
+        );
+    }
     if sensitive_index_change && opts.yes && !opts.allow_index_changes {
         return Err(
             "refusing to auto-sign (--yes) because sensitive/unlisted packs/index.json changes were detected; review warnings above and re-run interactively or pass --allow-index-changes"

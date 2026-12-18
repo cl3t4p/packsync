@@ -44,4 +44,4 @@
 
 6. **Production security notes:**
    - **Never expose `data/` via a generic static web server.** `data/` contains internal state (`.packsync.db`, `draft-blobs/`, `publish.log`, `.gc-state.json`, `tmp/`). Always serve through `packsync-srv serve` (behind `nginx.conf` or `Caddyfile`), or if syncing to a static host, only copy `blobs/`, `packs/`, `index.html`, and `packsync-installer.jar`.
-   - **Offboarding a maintainer:** Remove them from the Authentik group, revoke their active sessions and CLI tokens in one command (`packsync-srv sessions revoke --user <username> --with-tokens --data ./data`), remove their key from `packsync-keys.json`, and rebuild `packsync.jar`.
+   - **Offboarding a maintainer:** Remove them from the Authentik group, revoke their active sessions and CLI tokens in one command (`packsync-srv sessions revoke --sub <authentik_sub> --with-tokens --data ./data` or `--user <username>`), remove their key from `packsync-keys.json`, and rebuild `packsync.jar`.

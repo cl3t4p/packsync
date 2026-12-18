@@ -598,8 +598,17 @@ def main():
         unsigned_path.write_text(json.dumps(exp["proposal"], indent=2))
 
         signed_out = tmp / "ui-signed.psbundle"
+        # Auto-signing (--yes) without --server must fail closed unless --allow-index-changes is passed
+        rsign_nosrv = run([
+            str(SRV), "sign", str(unsigned_path),
+            "--key", str(key_bob), "-o", str(signed_out),
+            "--yes", "--passphrase-env", "PACKSYNC_TEST_PASS",
+        ], check=False)
+        assert rsign_nosrv.returncode != 0 and "--server" in rsign_nosrv.stderr, rsign_nosrv.stderr
+
         rsign = run([
             str(SRV), "sign", str(unsigned_path),
+            "--server", base, "--pub", str(pub_bundle),
             "--key", str(key_bob), "-o", str(signed_out),
             "--yes", "--passphrase-env", "PACKSYNC_TEST_PASS",
         ])
@@ -663,7 +672,8 @@ def main():
         uu_file = tmp / uu_obj["filename"]
         uu_file.write_text(json.dumps(uu_obj["proposal"], indent=2))
         uu_signed = tmp / "uu_signed.psbundle"
-        run([str(SRV), "sign", str(uu_file), "--key", str(key_bob), "-o", str(uu_signed),
+        run([str(SRV), "sign", str(uu_file), "--server", base, "--pub", str(pub_bundle),
+             "--key", str(key_bob), "-o", str(uu_signed),
              "--yes", "--passphrase-env", "PACKSYNC_TEST_PASS"])
         st, _, uu_app = req_raw(
             op_bob, f"{base}/api/admin/bundle/apply", method="POST",
@@ -839,7 +849,7 @@ def main():
         esc_out = tmp / "esc_signed.psbundle"
         r_esc = run([
             str(SRV), "sign", str(esc_prop_path), "--key", str(key_bob), "--pub", str(pub_bundle),
-            "-o", str(esc_out), "--yes", "--passphrase-env", "PACKSYNC_TEST_PASS",
+            "-o", str(esc_out), "--yes", "--allow-index-changes", "--passphrase-env", "PACKSYNC_TEST_PASS",
         ])
         assert "\x1b" not in r_esc.stdout and "\r" not in r_esc.stdout, repr(r_esc.stdout)
 
@@ -1118,7 +1128,65 @@ def main():
             r_sym2.returncode, r_sym2.stdout, r_sym2.stderr
         )
 
-        print("\nALL 13 OIDC + ADMIN UI + PACK BUILDER + FTS5 + KEY MGMT + SECURITY REGRESSION TESTS PASSED!")
+        # 14a. Stateless /auth/login must not write to SQLite (no unauthenticated DB write amplification)
+        import sqlite3
+        with sqlite3.connect(data / ".packsync.db") as conn:
+            before_consumed = conn.execute("SELECT COUNT(*) FROM consumed_oidc_states").fetchone()[0]
+        for _ in range(10):
+            st_fl, _, _ = req_raw(op_anon, f"{base}/auth/login")
+            assert st_fl in (302, 307), st_fl
+        with sqlite3.connect(data / ".packsync.db") as conn:
+            after_consumed = conn.execute("SELECT COUNT(*) FROM consumed_oidc_states").fetchone()[0]
+        assert after_consumed == before_consumed, (before_consumed, after_consumed)
+
+        # 14b. `sessions revoke --sub <sub_id> --with-tokens` revokes both session and CLI token by immutable sub
+        st_tok_b2, _, tok_b2_raw = req_raw(
+            op_bob2, f"{base}/api/admin/tokens", method="POST",
+            data=json.dumps({"label": "bob-sub-revoke-test", "ttl_mins": 15}).encode(),
+            headers={"Content-Type": "application/json", "X-CSRF-Token": csrf_bob2},
+        )
+        assert st_tok_b2 == 200, (st_tok_b2, tok_b2_raw)
+        bob_tok2 = json.loads(tok_b2_raw)["token"]
+
+        # Push >4 new blobs simultaneously (regression for Rayon thread pool vs server MAX_CONCURRENT_UPLOADS=4)
+        for bi in range(10):
+            (pack1 / "config" / f"extra-{bi}.json").write_text(f'{{"idx": {bi}}}\n')
+        r_push_many = run(
+            [str(SRV), "push", str(pack1), "--server", base, "--key", str(key_bob),
+             "--pub", str(pub_bundle), "--token-env", "BOB_TOK2", "--passphrase-env", "PACKSYNC_TEST_PASS"],
+            env={"BOB_TOK2": bob_tok2},
+        )
+        assert "Uploading 10 missing blob(s)" in r_push_many.stdout and "PUSH OK" in r_push_many.stdout, (
+            r_push_many.stdout, r_push_many.stderr
+        )
+
+        r_sess_sub_list = run([str(SRV), "sessions", "list", "--sub", "bob-sub", "--data", str(data)])
+        assert "bob-sub" in r_sess_sub_list.stdout, r_sess_sub_list.stdout
+        r_sess_sub_rev = run([
+            str(SRV), "sessions", "revoke", "--sub", "bob-sub", "--with-tokens", "--data", str(data)
+        ])
+        assert "Revoked" in r_sess_sub_rev.stdout and "CLI token(s)" in r_sess_sub_rev.stdout, r_sess_sub_rev.stdout
+        st_b2_after, _, _ = req_raw(op_bob2, f"{base}/api/admin/me")
+        assert st_b2_after == 401, f"Expected bob2 session revoked via --sub, got {st_b2_after}"
+        st_bt2_after, _, _ = req_raw(op_anon, f"{base}/api/admin/me", headers={"Authorization": f"Bearer {bob_tok2}"})
+        assert st_bt2_after == 401, f"Expected bob2 CLI token revoked via --sub --with-tokens, got {st_bt2_after}"
+
+        # 14c. Java client rejects symlinked .packsync/state.json
+        g_sym_state = tmp / "game_sym_state"
+        (g_sym_state / ".packsync").mkdir(parents=True)
+        outside_state = tmp / "outside_state.json"
+        outside_state.write_text("keep-me")
+        os.symlink(outside_state, g_sym_state / ".packsync" / "state.json")
+        r_sym_st = run([
+            "java", f"-Dpacksync.keys={pub_bundle}", "-jar", str(JAR),
+            "sync", f"{base}/packs/survival-1.21.1/full/manifest.json", str(g_sym_state),
+        ], check=False)
+        assert r_sym_st.returncode != 0 and "symbolic link" in (r_sym_st.stdout + r_sym_st.stderr), (
+            r_sym_st.returncode, r_sym_st.stdout, r_sym_st.stderr
+        )
+        assert outside_state.read_text() == "keep-me"
+
+        print("\nALL 14 OIDC + ADMIN UI + PACK BUILDER + FTS5 + KEY MGMT + SECURITY REGRESSION TESTS PASSED!")
     finally:
         if srv is not None:
             srv.terminate()

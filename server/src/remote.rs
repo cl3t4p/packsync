@@ -1928,29 +1928,44 @@ pub fn run_push(opts: PushOptions<'_>) -> Result<(), String> {
         .filter_map(|sha| prep.local_blobs.get(&sha).map(|p| (sha, p.clone())))
         .collect();
 
-    // Upload missing blobs in parallel (4 at a time via rayon)
-    let upload_results: Result<Vec<()>, String> = missing_vec
-        .par_iter()
-        .map(|(sha, path)| {
-            let url = format!(
-                "{}/api/admin/blobs/{sha}",
-                server_url.trim_end_matches('/')
-            );
-            let bytes = fs::read(path).map_err(|e| format!("read {}: {e}", path.display()))?;
-            let mut resp = remote_agent()
-                .put(&url)
-                .header("Authorization", &format!("Bearer {}", opts.token))
-                .header("Content-Type", "application/octet-stream")
-                .send(&bytes[..])
-                .map_err(|e| format!("PUT {url}: {e}"))?;
-            let status = resp.status().as_u16();
-            if status != 200 && status != 201 {
-                let body = resp.body_mut().read_to_string().unwrap_or_default();
-                return Err(format!("PUT {url} failed (HTTP {status}): {body}"));
-            }
-            Ok(())
-        })
-        .collect();
+    // Upload missing blobs in parallel, strictly bounded to 4 threads to match server MAX_CONCURRENT_UPLOADS
+    let upload_pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(4)
+        .build()
+        .map_err(|e| format!("create upload thread pool: {e}"))?;
+    let upload_results: Result<Vec<()>, String> = upload_pool.install(|| {
+        missing_vec
+            .par_iter()
+            .map(|(sha, path)| {
+                let url = format!(
+                    "{}/api/admin/blobs/{sha}",
+                    server_url.trim_end_matches('/')
+                );
+                let bytes = fs::read(path).map_err(|e| format!("read {}: {e}", path.display()))?;
+                let mut backoff_ms = 500u64;
+                for attempt in 1..=4 {
+                    let mut resp = remote_agent()
+                        .put(&url)
+                        .header("Authorization", &format!("Bearer {}", opts.token))
+                        .header("Content-Type", "application/octet-stream")
+                        .send(&bytes[..])
+                        .map_err(|e| format!("PUT {url}: {e}"))?;
+                    let status = resp.status().as_u16();
+                    if status == 200 || status == 201 {
+                        return Ok(());
+                    }
+                    let body = resp.body_mut().read_to_string().unwrap_or_default();
+                    if status == 429 && attempt < 4 {
+                        std::thread::sleep(Duration::from_millis(backoff_ms));
+                        backoff_ms *= 2;
+                        continue;
+                    }
+                    return Err(format!("PUT {url} failed (HTTP {status}): {body}"));
+                }
+                Err(format!("PUT {url} failed after retries"))
+            })
+            .collect()
+    });
     upload_results?;
 
     let commit = PublishCommitRequest {

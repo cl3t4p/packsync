@@ -483,8 +483,13 @@ public final class Sync {
         String last = "unknown error";
         for (int attempt = 1; attempt <= ATTEMPTS; attempt++) {
             try {
+                assertNoSymlinkUnderRoot(root, staged);
+                assertNoSymlinkUnderRoot(root, part);
                 Files.createDirectories(staged.getParent());
-                if (Files.isRegularFile(staged) && Files.size(staged) == e.size && sha256(staged).equals(e.sha256)) {
+                assertNoSymlinkUnderRoot(root, staged);
+                assertNoSymlinkUnderRoot(root, part);
+                if (Files.isRegularFile(staged, java.nio.file.LinkOption.NOFOLLOW_LINKS)
+                        && Files.size(staged) == e.size && sha256(staged).equals(e.sha256)) {
                     return null;
                 }
                 MessageDigest md = MessageDigest.getInstance("SHA-256");
@@ -810,8 +815,12 @@ public final class Sync {
         rootObj.put("revisions", new TreeMap<>(revisions));
         rootObj.put("files", new TreeMap<>(files));
         Path f = stateFile();
-        Files.createDirectories(f.getParent());
         Path tmp = f.resolveSibling("state.json.tmp");
+        assertNoSymlinkUnderRoot(root, f);
+        assertNoSymlinkUnderRoot(root, tmp);
+        Files.createDirectories(f.getParent());
+        assertNoSymlinkUnderRoot(root, f);
+        assertNoSymlinkUnderRoot(root, tmp);
         byte[] bytes = Json.write(rootObj).getBytes(StandardCharsets.UTF_8);
         try (FileChannel ch = FileChannel.open(tmp,
                 StandardOpenOption.CREATE, StandardOpenOption.WRITE, StandardOpenOption.TRUNCATE_EXISTING)) {

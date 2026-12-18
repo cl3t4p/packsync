@@ -40,6 +40,8 @@ const MAX_DRAFT_UPLOAD_BYTES: u64 = 256 * 1024 * 1024; // 256 MiB
 const MAX_BLOB_CHECK_HASHES: usize = 10_000;
 const MAX_AUDIT_TAIL_BYTES: u64 = 1024 * 1024; // 1 MiB tail read
 const MAX_CONCURRENT_UPLOADS: usize = 4;
+const UPLOAD_CHUNK_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+const UPLOAD_TOTAL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(600);
 pub const DEFAULT_MAX_DRAFT_BLOB_BYTES: u64 = 4 * 1024 * 1024 * 1024; // 4 GiB staging cap
 
 pub struct ServeConfig {
@@ -99,8 +101,29 @@ async fn stream_body_to_temp(
 
     let mut hasher = Sha256::new();
     let mut size = 0u64;
+    let deadline = tokio::time::Instant::now() + UPLOAD_TOTAL_TIMEOUT;
     let mut stream = body.into_data_stream();
-    while let Some(chunk) = stream.next().await {
+    loop {
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            return Err(json_error(
+                StatusCode::REQUEST_TIMEOUT,
+                "Upload timed out (exceeded total upload deadline)",
+            ));
+        }
+        let wait_for = (deadline - now).min(UPLOAD_CHUNK_IDLE_TIMEOUT);
+        let next_item = match tokio::time::timeout(wait_for, stream.next()).await {
+            Ok(item) => item,
+            Err(_) => {
+                return Err(json_error(
+                    StatusCode::REQUEST_TIMEOUT,
+                    "Upload timed out waiting for request body data",
+                ));
+            }
+        };
+        let Some(chunk) = next_item else {
+            break;
+        };
         let bytes = match chunk {
             Ok(b) => b,
             Err(e) => return Err(json_error(StatusCode::BAD_REQUEST, format!("read stream: {e}"))),
@@ -316,7 +339,7 @@ fn method_not_allowed() -> Response {
 // Auth helpers (OIDC session cookie + CSRF OR Bearer CLI token)
 // =============================================================================
 
-fn authenticate(
+async fn authenticate(
     st: &AppState,
     headers: &HeaderMap,
     require_csrf_for_cookie: bool,
@@ -328,36 +351,44 @@ fn authenticate(
         ));
     };
 
-    // 1. Check Bearer CLI token first
-    if let Some(authz) = headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok())
-        && let Some(tok) = authz.strip_prefix("Bearer ").map(str::trim)
-    {
-        if let Some(ident) = auth.verify_cli_token(tok) {
-            return Ok((Arc::clone(auth), ident));
-        }
-        return Err(json_error(
-            StatusCode::UNAUTHORIZED,
-            "Invalid or expired CLI push token",
-        ));
+    let bearer = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .map(|t| t.trim().to_string());
+    let raw_sess = headers
+        .get(header::COOKIE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|c| extract_cookie(c, auth.session_cookie_name()));
+    let csrf_got = headers
+        .get("x-csrf-token")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_string();
+
+    if bearer.is_none() && raw_sess.is_none() {
+        return Err(json_error(StatusCode::UNAUTHORIZED, "Authentication required"));
     }
 
-    // 2. Check encrypted OIDC session cookie
-    if let Some(cookie_hdr) = headers.get(header::COOKIE).and_then(|v| v.to_str().ok())
-        && let Some(raw_sess) = extract_cookie(cookie_hdr, auth.session_cookie_name())
-        && let Some(sess) = auth.verify_session_cookie(&raw_sess)
-    {
-        if require_csrf_for_cookie {
-            let got = headers
-                .get("x-csrf-token")
-                .and_then(|v| v.to_str().ok())
-                .unwrap_or("");
-            if !constant_time_eq(got.as_bytes(), sess.csrf_token.as_bytes()) {
-                return Err(json_error(StatusCode::FORBIDDEN, "Missing or invalid CSRF token"));
-            }
+    let auth_c = Arc::clone(auth);
+    let res = tokio::task::spawn_blocking(move || -> Result<AuthIdentity, (StatusCode, &'static str)> {
+        // 1. Check Bearer CLI token first
+        if let Some(tok) = bearer {
+            return auth_c
+                .verify_cli_token(&tok)
+                .ok_or((StatusCode::UNAUTHORIZED, "Invalid or expired CLI push token"));
         }
-        return Ok((
-            Arc::clone(auth),
-            AuthIdentity {
+
+        // 2. Check encrypted OIDC session cookie
+        if let Some(raw) = raw_sess
+            && let Some(sess) = auth_c.verify_session_cookie(&raw)
+        {
+            if require_csrf_for_cookie
+                && !constant_time_eq(csrf_got.as_bytes(), sess.csrf_token.as_bytes())
+            {
+                return Err((StatusCode::FORBIDDEN, "Missing or invalid CSRF token"));
+            }
+            return Ok(AuthIdentity {
                 sid: Some(sess.sid),
                 sub: sess.sub,
                 user: sess.user,
@@ -365,11 +396,18 @@ fn authenticate(
                 groups: sess.groups,
                 csrf_token: Some(sess.csrf_token),
                 via_cli_token: false,
-            },
-        ));
-    }
+            });
+        }
 
-    Err(json_error(StatusCode::UNAUTHORIZED, "Authentication required"))
+        Err((StatusCode::UNAUTHORIZED, "Authentication required"))
+    })
+    .await;
+
+    match res {
+        Ok(Ok(ident)) => Ok((Arc::clone(auth), ident)),
+        Ok(Err((status, msg))) => Err(json_error(status, msg)),
+        Err(_) => Err(json_error(StatusCode::INTERNAL_SERVER_ERROR, "Authentication failed")),
+    }
 }
 
 fn cli_token_allowed(method: &Method, path: &str) -> bool {
@@ -394,7 +432,7 @@ async fn admin_auth_middleware(
     let method = req.method().clone();
     let path = req.uri().path().to_string();
     let require_csrf = !matches!(method, Method::GET | Method::HEAD | Method::OPTIONS);
-    let (auth, ident) = match authenticate(&st, req.headers(), require_csrf) {
+    let (auth, ident) = match authenticate(&st, req.headers(), require_csrf).await {
         Ok(v) => v,
         Err(r) => return r,
     };
@@ -587,7 +625,7 @@ async fn admin_ui(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Respon
     if st.auth.is_none() {
         return text_status(StatusCode::NOT_FOUND, "Admin UI is not enabled\n");
     }
-    if authenticate(&st, &headers, false).is_err() {
+    if authenticate(&st, &headers, false).await.is_err() {
         return Redirect::temporary("/auth/login").into_response();
     }
     (
@@ -607,7 +645,7 @@ async fn admin_ui_js(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Res
         return text_status(StatusCode::NOT_FOUND, "Admin UI is not enabled
 ");
     }
-    if authenticate(&st, &headers, false).is_err() {
+    if authenticate(&st, &headers, false).await.is_err() {
         return text_status(StatusCode::UNAUTHORIZED, "Authentication required
 ");
     }
@@ -971,7 +1009,8 @@ async fn api_bundle_apply(
             let dd_fts = st.data_dir.clone();
             let ks_fts = st.snapshot_keys();
             let _ = tokio::task::spawn_blocking(move || {
-                auth_fts.with_db(|c| search::rebuild_packs_fts(c, &dd_fts, &ks_fts))
+                let (rev, rows) = search::collect_fts_snapshot(&dd_fts, &ks_fts);
+                auth_fts.with_db(|c| search::write_fts_snapshot(c, rev.as_deref(), &rows))
             })
             .await;
             Json(prev).into_response()
@@ -1005,7 +1044,8 @@ async fn api_publish_commit(
             let dd_fts = st.data_dir.clone();
             let ks_fts = st.snapshot_keys();
             let _ = tokio::task::spawn_blocking(move || {
-                auth_fts.with_db(|c| search::rebuild_packs_fts(c, &dd_fts, &ks_fts))
+                let (rev, rows) = search::collect_fts_snapshot(&dd_fts, &ks_fts);
+                auth_fts.with_db(|c| search::write_fts_snapshot(c, rev.as_deref(), &rows))
             })
             .await;
             Json(prev).into_response()
@@ -1471,8 +1511,20 @@ async fn api_packs_search(
     let data_dir = st.data_dir.clone();
     let keys = st.snapshot_keys();
     let query_str = q.q.clone();
-    let res = tokio::task::spawn_blocking(move || {
-        auth.with_db(|c| search::search_packs_fts(c, &data_dir, &keys, &query_str))
+    let res = tokio::task::spawn_blocking(move || -> Result<Vec<search::PackSearchHit>, String> {
+        let disk_rev = read_existing_index(&data_dir.join("packs/index.json"))
+            .map(|i| i.revision.to_string())
+            .unwrap_or_default();
+        let stored_rev = auth.with_db(search::stored_fts_revision)?;
+        if disk_rev != stored_rev {
+            let (rev, rows) = search::collect_fts_snapshot(&data_dir, &keys);
+            auth.with_db(|c| search::write_fts_snapshot(c, rev.as_deref(), &rows))?;
+        }
+        let Some((fts_expr, terms)) = search::build_fts5_query(&query_str) else {
+            return Ok(Vec::new());
+        };
+        let matches = auth.with_db(|c| search::query_fts_matches(c, &fts_expr))?;
+        Ok(search::hydrate_search_hits(&data_dir, matches, &terms))
     })
     .await;
     match res {
@@ -1744,7 +1796,8 @@ pub fn run_serve(cfg: ServeConfig) -> Result<(), String> {
 
         let admin_enabled = state.auth.is_some();
         if let Some(ref auth) = state.auth {
-            let _ = auth.with_db(|c| search::rebuild_packs_fts(c, &state.data_dir, &state.snapshot_keys()));
+            let (rev, rows) = search::collect_fts_snapshot(&state.data_dir, &state.snapshot_keys());
+            let _ = auth.with_db(|c| search::write_fts_snapshot(c, rev.as_deref(), &rows));
         }
 
         // Streaming upload routes (authenticated BEFORE reading body via outer admin_auth_middleware)

@@ -1,4 +1,16 @@
-# packsync Caddyfile (automatic HTTPS) fronting packsync-srv on 127.0.0.1:8080
+# Hardened packsync Caddyfile (Caddy v2, automatic HTTPS) fronting packsync-srv on 127.0.0.1:8080
+# Replace packs.nocturn9x.space and upstream IP:port as needed.
+{
+    servers {
+        timeouts {
+            read_header 10s
+            read_body 600s
+            write 300s
+            idle 60s
+        }
+    }
+}
+
 packs.nocturn9x.space {
     header {
         Strict-Transport-Security "max-age=63072000; includeSubDomains"
@@ -7,21 +19,148 @@ packs.nocturn9x.space {
         Referrer-Policy "no-referrer"
         Permissions-Policy "camera=(), microphone=(), geolocation=()"
         -Server
+        -X-Powered-By
     }
 
-    # Enforce request body limits (large streaming uploads scoped to upload paths only)
-    @large_upload path_regexp ^/api/admin/(blobs/[0-9a-f]{64}|bundle/(preview|apply)|drafts/upload)$
-    request_body @large_upload {
-        max_size 2GB
+    # Optional: if built with github.com/mholt/caddy-ratelimit (xcaddy), uncomment to
+    # enforce per-IP rate limits on auth and admin endpoints:
+    # rate_limit {
+    #     zone packsync_auth {
+    #         match {
+    #             path_regexp ^/(auth/|admin(/app\.js)?$)
+    #         }
+    #         key {remote_host}
+    #         events 20
+    #         window 1m
+    #     }
+    #     zone packsync_admin {
+    #         match {
+    #             path /api/admin/*
+    #         }
+    #         key {remote_host}
+    #         events 60
+    #         window 1m
+    #     }
+    # }
+
+    # Named matchers (must be declared at site-block scope in Caddy v2)
+    @public_blobs_bad {
+        path_regexp ^/files/[0-9a-f]{64}$
+        not method GET HEAD
     }
-    @default_body not path_regexp ^/api/admin/(blobs/[0-9a-f]{64}|bundle/(preview|apply)|drafts/upload)$
-    request_body @default_body {
-        max_size 2MB
+    @public_blobs {
+        path_regexp ^/files/[0-9a-f]{64}$
+    }
+    @public_catalog_bad {
+        path_regexp ^(/|/packs/index\.json|/packsync-installer\.jar|/packs/[a-z0-9][a-z0-9._-]*/[a-z0-9][a-z0-9_-]*/(manifest\.json|pack\.mrpack|prism\.zip))$
+        not method GET HEAD
+    }
+    @public_catalog {
+        path_regexp ^(/|/packs/index\.json|/packsync-installer\.jar|/packs/[a-z0-9][a-z0-9._-]*/[a-z0-9][a-z0-9_-]*/(manifest\.json|pack\.mrpack|prism\.zip))$
+    }
+    @auth_and_ui {
+        path_regexp ^/(auth/|admin(/app\.js)?$)
+    }
+    @large_uploads {
+        path_regexp ^/api/admin/(blobs/[0-9a-f]{64}|bundle/(preview|apply))$
+    }
+    @draft_upload {
+        path /api/admin/drafts/upload
+    }
+    @admin_api {
+        path /api/admin/*
     }
 
-    # Note: for internet-facing deployments, add caddy-ratelimit on /auth/* and /api/admin/*
-    # (or use server/deploy/nginx.conf which includes built-in limit_req_zone rules).
-    reverse_proxy 127.0.0.1:8080 {
-        flush_interval -1
+    # 1. Reject non-GET/HEAD on public read-only routes
+    handle @public_blobs_bad {
+        header Allow "GET, HEAD"
+        respond "Method Not Allowed" 405
+    }
+    handle @public_catalog_bad {
+        header Allow "GET, HEAD"
+        respond "Method Not Allowed" 405
+    }
+
+    # 2. Content-addressed immutable blobs (no compression, streaming directly)
+    handle @public_blobs {
+        reverse_proxy 127.0.0.1:8080 {
+            flush_interval -1
+            header_down -X-Content-Type-Options
+            header_down -X-Frame-Options
+            header_down -Referrer-Policy
+        }
+    }
+
+    # 3. Public signed manifests, index, landing page, installer, and launcher bundles
+    handle @public_catalog {
+        encode zstd gzip
+        reverse_proxy 127.0.0.1:8080 {
+            header_down -X-Content-Type-Options
+            header_down -X-Frame-Options
+            header_down -Referrer-Policy
+        }
+    }
+
+    # 4. Authentik OIDC auth endpoints & Admin UI (tight 2MB body cap)
+    handle @auth_and_ui {
+        request_body {
+            max_size 2MB
+        }
+        reverse_proxy 127.0.0.1:8080 {
+            header_down -X-Content-Type-Options
+            header_down -X-Frame-Options
+            header_down -Referrer-Policy
+        }
+    }
+
+    # 5. Large streaming blob & .psbundle upload routes (up to 2GB; packsync-srv enforces 512MB per blob)
+    handle @large_uploads {
+        request_body {
+            max_size 2GB
+        }
+        reverse_proxy 127.0.0.1:8080 {
+            flush_interval -1
+            transport http {
+                read_timeout 300s
+                write_timeout 300s
+            }
+            header_down -X-Content-Type-Options
+            header_down -X-Frame-Options
+            header_down -Referrer-Policy
+        }
+    }
+
+    # 6. Custom Pack Builder draft file uploads (capped at 256MB)
+    handle @draft_upload {
+        request_body {
+            max_size 256MB
+        }
+        reverse_proxy 127.0.0.1:8080 {
+            flush_interval -1
+            transport http {
+                read_timeout 300s
+                write_timeout 300s
+            }
+            header_down -X-Content-Type-Options
+            header_down -X-Frame-Options
+            header_down -Referrer-Policy
+        }
+    }
+
+    # 7. Standard Admin JSON API (tight 2MB body cap)
+    handle @admin_api {
+        request_body {
+            max_size 2MB
+        }
+        reverse_proxy 127.0.0.1:8080 {
+            header_down -X-Content-Type-Options
+            header_down -X-Frame-Options
+            header_down -Referrer-Policy
+        }
+    }
+
+    # 8. Reject everything else (invalid /files/*, traversal, hidden files, internal paths)
+    handle {
+        respond "Not Found" 404
     }
 }
