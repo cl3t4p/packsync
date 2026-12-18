@@ -2,10 +2,10 @@ use crate::builder::{self, DraftPack};
 use crate::search;
 use crate::crypto::{HybridPublicKey, KEYSET_FORMAT, PublicKeyBundle, parse_public_keys_json, save_public_keys, verify_envelope, CTX_INDEX, CTX_MANIFEST};
 use crate::oidc::{
-    AuthIdentity, AuthManager, OIDC_TX_COOKIE, SESSION_COOKIE, constant_time_eq, extract_cookie,
+    AuthIdentity, AuthManager, constant_time_eq, extract_cookie,
 };
 use crate::publish::{ManifestPayload, read_existing_index, read_existing_manifest};
-use crate::packages::escape_html;
+use crate::packages::{INDEX_HTML_SCRIPT_CSP_HASH, escape_html};
 use crate::remote::{
     PublishCommitRequest, apply_commit_request, apply_psbundle_file, preview_psbundle_file,
 };
@@ -32,10 +32,13 @@ use tokio::io::AsyncWriteExt;
 use tokio_util::io::ReaderStream;
 
 const ADMIN_UI_HTML: &str = include_str!("admin_ui.html");
+const ADMIN_UI_JS: &str = include_str!("admin_ui.js");
 
 const MAX_BUNDLE_UPLOAD_BYTES: u64 = 2 * 1024 * 1024 * 1024; // 2 GiB
 const MAX_BLOB_UPLOAD_BYTES: u64 = 512 * 1024 * 1024; // 512 MiB
 const MAX_DRAFT_UPLOAD_BYTES: u64 = 256 * 1024 * 1024; // 256 MiB
+const MAX_BLOB_CHECK_HASHES: usize = 10_000;
+const MAX_AUDIT_TAIL_BYTES: u64 = 1024 * 1024; // 1 MiB tail read
 
 pub struct ServeConfig {
     pub data_dir: PathBuf,
@@ -53,6 +56,7 @@ struct AppState {
     pub_keys_path: Option<PathBuf>,
     allow_key_management: bool,
     mc_versions_cache: std::sync::RwLock<Option<Vec<String>>>,
+    verify_in_progress: Arc<std::sync::atomic::AtomicBool>,
 }
 
 struct TempFileGuard(PathBuf);
@@ -325,7 +329,7 @@ fn authenticate(
 
     // 2. Check encrypted OIDC session cookie
     if let Some(cookie_hdr) = headers.get(header::COOKIE).and_then(|v| v.to_str().ok())
-        && let Some(raw_sess) = extract_cookie(cookie_hdr, SESSION_COOKIE)
+        && let Some(raw_sess) = extract_cookie(cookie_hdr, auth.session_cookie_name())
         && let Some(sess) = auth.verify_session_cookie(&raw_sess)
     {
         if require_csrf_for_cookie {
@@ -400,18 +404,28 @@ async fn security_headers_middleware(req: Request<Body>, next: Next) -> Response
         .or_insert_with(|| HeaderValue::from_static("DENY"));
     hdrs.entry(header::REFERRER_POLICY)
         .or_insert_with(|| HeaderValue::from_static("no-referrer"));
+    if path.starts_with("/auth/") || path.starts_with("/api/admin/") {
+        hdrs.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    }
     if path.starts_with("/auth/") {
         hdrs.entry(header::CONTENT_SECURITY_POLICY).or_insert_with(|| {
             HeaderValue::from_static(
                 "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'",
             )
         });
-    } else if path == "/" || path == "/admin" {
+    } else if path == "/admin" {
         hdrs.entry(header::CONTENT_SECURITY_POLICY).or_insert_with(|| {
             HeaderValue::from_static(
-                "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' https: data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; object-src 'none'; form-action 'self'",
+                "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' https: data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; object-src 'none'; form-action 'self'",
             )
         });
+    } else if path == "/" {
+        let csp = format!(
+            "default-src 'self'; script-src {INDEX_HTML_SCRIPT_CSP_HASH}; style-src 'self' 'unsafe-inline'; img-src 'self' https: data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; object-src 'none'; form-action 'self'"
+        );
+        if let Ok(val) = HeaderValue::from_str(&csp) {
+            hdrs.entry(header::CONTENT_SECURITY_POLICY).or_insert(val);
+        }
     }
     resp
 }
@@ -456,7 +470,7 @@ async fn auth_callback(
     };
     if let Some(err) = q.error {
         let desc = q.error_description.unwrap_or_default();
-        let clear_tx = auth.format_cookie(OIDC_TX_COOKIE, "", 0);
+        let clear_tx = auth.format_cookie(auth.oidc_tx_cookie_name(), "", 0);
         let mut resp = (
             StatusCode::FORBIDDEN,
             Html(format!(
@@ -476,7 +490,7 @@ async fn auth_callback(
     let Some(tx_cookie) = headers
         .get(header::COOKIE)
         .and_then(|v| v.to_str().ok())
-        .and_then(|c| extract_cookie(c, OIDC_TX_COOKIE))
+        .and_then(|c| extract_cookie(c, auth.oidc_tx_cookie_name()))
     else {
         return text_status(StatusCode::BAD_REQUEST, "Missing OIDC transaction cookie\n");
     };
@@ -489,8 +503,8 @@ async fn auth_callback(
             let Ok(sealed) = auth.seal_json(b"packsync-session", &sess) else {
                 return text_status(StatusCode::INTERNAL_SERVER_ERROR, "Session seal failed\n");
             };
-            let sess_cookie = auth.format_cookie(SESSION_COOKIE, &sealed, 8 * 3600);
-            let clear_tx = auth.format_cookie(OIDC_TX_COOKIE, "", 0);
+            let sess_cookie = auth.format_cookie(auth.session_cookie_name(), &sealed, 8 * 3600);
+            let clear_tx = auth.format_cookie(auth.oidc_tx_cookie_name(), "", 0);
             let mut resp = Redirect::temporary("/admin").into_response();
             resp.headers_mut()
                 .append(header::SET_COOKIE, HeaderValue::from_str(&sess_cookie).unwrap());
@@ -499,7 +513,7 @@ async fn auth_callback(
             resp
         }
         Ok(Err(e)) if e.starts_with("FORBIDDEN:") => {
-            let clear_tx = auth.format_cookie(OIDC_TX_COOKIE, "", 0);
+            let clear_tx = auth.format_cookie(auth.oidc_tx_cookie_name(), "", 0);
             let mut resp = (
                 StatusCode::FORBIDDEN,
                 Html(format!(
@@ -513,7 +527,7 @@ async fn auth_callback(
             resp
         }
         Ok(Err(e)) => {
-            let clear_tx = auth.format_cookie(OIDC_TX_COOKIE, "", 0);
+            let clear_tx = auth.format_cookie(auth.oidc_tx_cookie_name(), "", 0);
             let mut resp = (
                 StatusCode::UNAUTHORIZED,
                 Html(format!(
@@ -536,7 +550,7 @@ async fn auth_logout(
     if let Some(ref sid) = ident.sid {
         auth.revoke_session(sid);
     }
-    let clear = auth.format_cookie(SESSION_COOKIE, "", 0);
+    let clear = auth.format_cookie(auth.session_cookie_name(), "", 0);
     let mut resp = Json(json!({ "ok": true })).into_response();
     resp.headers_mut()
         .append(header::SET_COOKIE, HeaderValue::from_str(&clear).unwrap());
@@ -562,6 +576,27 @@ async fn admin_ui(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Respon
             (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
         ],
         ADMIN_UI_HTML,
+    )
+        .into_response()
+}
+
+async fn admin_ui_js(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    if st.auth.is_none() {
+        return text_status(StatusCode::NOT_FOUND, "Admin UI is not enabled
+");
+    }
+    if authenticate(&st, &headers, false).is_err() {
+        return text_status(StatusCode::UNAUTHORIZED, "Authentication required
+");
+    }
+    (
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, "application/javascript; charset=utf-8"),
+            (header::CACHE_CONTROL, "no-store"),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+        ],
+        ADMIN_UI_JS,
     )
         .into_response()
 }
@@ -734,110 +769,97 @@ struct BlobCheckReq {
 
 async fn api_blobs_check(
     State(st): State<Arc<AppState>>,
-    headers: HeaderMap,
     Json(req): Json<BlobCheckReq>,
 ) -> Response {
-    if let Err(r) = authenticate(&st, &headers, true) {
-        return r;
+    if req.hashes.len() > MAX_BLOB_CHECK_HASHES {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            format!("Too many hashes in single check (max {MAX_BLOB_CHECK_HASHES})"),
+        );
     }
-    let blobs_dir = st.data_dir.join("blobs");
-    let mut missing = Vec::new();
-    let mut present = Vec::new();
-    for h in req.hashes {
-        if !SHA256_RE.is_match(&h) {
+    for h in &req.hashes {
+        if !SHA256_RE.is_match(h) {
             return json_error(StatusCode::BAD_REQUEST, format!("Invalid sha256 '{h}'"));
         }
-        if blobs_dir.join(&h).is_file() {
-            present.push(h);
-        } else {
-            missing.push(h);
-        }
     }
-    Json(json!({ "missing": missing, "present": present })).into_response()
+    let blobs_dir = st.data_dir.join("blobs");
+    let hashes = req.hashes;
+    let res = tokio::task::spawn_blocking(move || {
+        let mut missing = Vec::new();
+        let mut present = Vec::new();
+        for h in hashes {
+            if blobs_dir.join(&h).is_file() {
+                present.push(h);
+            } else {
+                missing.push(h);
+            }
+        }
+        (missing, present)
+    })
+    .await;
+    match res {
+        Ok((missing, present)) => Json(json!({ "missing": missing, "present": present })).into_response(),
+        Err(_) => json_error(StatusCode::INTERNAL_SERVER_ERROR, "blob check failed"),
+    }
 }
 
 async fn api_blob_put(
     State(st): State<Arc<AppState>>,
-    headers: HeaderMap,
     AxumPath(sha): AxumPath<String>,
     req: Request<Body>,
 ) -> Response {
-    if let Err(r) = authenticate(&st, &headers, true) {
-        return r;
-    }
     if !SHA256_RE.is_match(&sha) {
         return json_error(StatusCode::BAD_REQUEST, "Invalid sha256");
     }
     let blobs_dir = st.data_dir.join("blobs");
-    let tmp_dir = st.data_dir.join("tmp");
-    if let Err(e) = tokio::fs::create_dir_all(&blobs_dir).await
-        .and(tokio::fs::create_dir_all(&tmp_dir).await)
-    {
+    if let Err(e) = tokio::fs::create_dir_all(&blobs_dir).await {
         return json_error(StatusCode::INTERNAL_SERVER_ERROR, format!("mkdir failed: {e}"));
     }
 
     let dest = blobs_dir.join(&sha);
-    if dest.is_file() {
+    if tokio::fs::metadata(&dest).await.map(|m| m.is_file()).unwrap_or(false) {
         return (StatusCode::OK, Json(json!({ "sha256": sha, "status": "exists" }))).into_response();
     }
 
-    let tmp_name = format!(".upload-{}-{}", sha, crate::oidc::random_b64url(8));
-    let tmp_path = tmp_dir.join(tmp_name);
-    let mut file = match tokio::fs::File::create(&tmp_path).await {
-        Ok(f) => f,
-        Err(e) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, format!("create tmp: {e}")),
-    };
-
-    let mut hasher = Sha256::new();
-    let mut size = 0u64;
-    let mut stream = req.into_body().into_data_stream();
-    while let Some(chunk) = stream.next().await {
-        let bytes = match chunk {
-            Ok(b) => b,
-            Err(e) => {
-                let _ = tokio::fs::remove_file(&tmp_path).await;
-                return json_error(StatusCode::BAD_REQUEST, format!("read stream: {e}"));
-            }
+    // stream_body_to_temp wraps the temp path in TempFileGuard so client disconnects never leak files
+    let (tmp_guard, got, size) =
+        match stream_body_to_temp(&st.data_dir, &format!("upload-{sha}"), MAX_BLOB_UPLOAD_BYTES, req.into_body()).await {
+            Ok(v) => v,
+            Err(r) => return r,
         };
-        size = size.saturating_add(bytes.len() as u64);
-        if size > MAX_BLOB_UPLOAD_BYTES {
-            let _ = tokio::fs::remove_file(&tmp_path).await;
-            return json_error(
-                StatusCode::PAYLOAD_TOO_LARGE,
-                format!("Blob exceeds maximum size ({MAX_BLOB_UPLOAD_BYTES} bytes)"),
-            );
-        }
-        hasher.update(&bytes);
-        if let Err(e) = file.write_all(&bytes).await {
-            let _ = tokio::fs::remove_file(&tmp_path).await;
-            return json_error(StatusCode::INTERNAL_SERVER_ERROR, format!("write tmp: {e}"));
-        }
-    }
-    if let Err(e) = file.sync_all().await {
-        let _ = tokio::fs::remove_file(&tmp_path).await;
-        return json_error(StatusCode::INTERNAL_SERVER_ERROR, format!("fsync tmp: {e}"));
-    }
-    drop(file);
 
-    let got = hex::encode(hasher.finalize());
     if got != sha {
-        let _ = tokio::fs::remove_file(&tmp_path).await;
         return json_error(
             StatusCode::BAD_REQUEST,
             format!("SHA-256 mismatch: URL said {sha}, uploaded bytes hash to {got}"),
         );
     }
 
-    if dest.exists() {
-        let _ = tokio::fs::remove_file(&tmp_path).await;
-    } else if let Err(e) = tokio::fs::rename(&tmp_path, &dest).await {
-        let _ = tokio::fs::remove_file(&tmp_path).await;
-        return json_error(StatusCode::INTERNAL_SERVER_ERROR, format!("rename blob: {e}"));
-    } else {
-        let _ = fsync_dir(&blobs_dir);
+    let tmp_path = tmp_guard.0.clone();
+    let res = tokio::task::spawn_blocking(move || -> Result<(), String> {
+        let _keep = tmp_guard;
+        if !dest.exists() {
+            match fs::hard_link(&tmp_path, &dest) {
+                Ok(()) => {
+                    let _ = fsync_dir(&blobs_dir);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(_) => {
+                    if !dest.exists() {
+                        fs::rename(&tmp_path, &dest).map_err(|e| format!("rename blob: {e}"))?;
+                        let _ = fsync_dir(&blobs_dir);
+                    }
+                }
+            }
+        }
+        Ok(())
+    })
+    .await;
+    match res {
+        Ok(Ok(())) => (StatusCode::CREATED, Json(json!({ "sha256": sha, "size": size }))).into_response(),
+        Ok(Err(e)) => json_error(StatusCode::INTERNAL_SERVER_ERROR, e),
+        Err(_) => json_error(StatusCode::INTERNAL_SERVER_ERROR, "blob finalize failed"),
     }
-
-    (StatusCode::CREATED, Json(json!({ "sha256": sha, "size": size }))).into_response()
 }
 
 async fn api_bundle_preview(
@@ -852,7 +874,10 @@ async fn api_bundle_preview(
         };
     let data_dir = st.data_dir.clone();
     let keys = st.snapshot_keys();
-    let bound = auth.bound_key_for_identity(&ident).map(ToString::to_string);
+    let bound = match auth.required_key_for_identity(&ident) {
+        Ok(opt) => opt.map(ToString::to_string),
+        Err(e) => return json_error(StatusCode::FORBIDDEN, e),
+    };
 
     let res = tokio::task::spawn_blocking(move || {
         let _keep = &tmp_guard;
@@ -878,7 +903,10 @@ async fn api_bundle_apply(
         };
     let data_dir = st.data_dir.clone();
     let keys = st.snapshot_keys();
-    let bound = auth.bound_key_for_identity(&ident).map(ToString::to_string);
+    let bound = match auth.required_key_for_identity(&ident) {
+        Ok(opt) => opt.map(ToString::to_string),
+        Err(e) => return json_error(StatusCode::FORBIDDEN, e),
+    };
     let user = ident.user.clone();
     let via = if ident.via_cli_token { "cli-token" } else { "oidc-ui" }.to_string();
 
@@ -904,7 +932,10 @@ async fn api_publish_commit(
 ) -> Response {
     let data_dir = st.data_dir.clone();
     let keys = st.snapshot_keys();
-    let bound = auth.bound_key_for_identity(&ident).map(ToString::to_string);
+    let bound = match auth.required_key_for_identity(&ident) {
+        Ok(opt) => opt.map(ToString::to_string),
+        Err(e) => return json_error(StatusCode::FORBIDDEN, e),
+    };
     let user = ident.user.clone();
     let via = if ident.via_cli_token { "cli-token" } else { "oidc-ui" }.to_string();
 
@@ -922,10 +953,30 @@ async fn api_publish_commit(
     }
 }
 
+struct VerifyFlagGuard(Arc<std::sync::atomic::AtomicBool>);
+impl Drop for VerifyFlagGuard {
+    fn drop(&mut self) {
+        self.0.store(false, std::sync::atomic::Ordering::Release);
+    }
+}
+
 async fn api_verify(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Response {
     if let Err(r) = authenticate(&st, &headers, true) {
         return r;
     }
+    if st
+        .verify_in_progress
+        .compare_exchange(
+            false,
+            true,
+            std::sync::atomic::Ordering::AcqRel,
+            std::sync::atomic::Ordering::Acquire,
+        )
+        .is_err()
+    {
+        return json_error(StatusCode::CONFLICT, "Verification is already running");
+    }
+    let _flag_guard = VerifyFlagGuard(Arc::clone(&st.verify_in_progress));
     let data_dir = st.data_dir.clone();
     let keys = st.snapshot_keys();
     let res = tokio::task::spawn_blocking(move || verify_data_report(&data_dir, Some(&keys))).await;
@@ -961,20 +1012,47 @@ async fn api_gc(
     }
 }
 
-async fn api_audit(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Response {
-    if let Err(r) = authenticate(&st, &headers, false) {
-        return r;
+fn read_audit_tail(path: &Path, max_bytes: u64, limit: usize) -> Vec<Value> {
+    use std::io::{Read, Seek, SeekFrom};
+    let Ok(mut f) = fs::File::open(path) else {
+        return Vec::new();
+    };
+    let Ok(meta) = f.metadata() else {
+        return Vec::new();
+    };
+    let len = meta.len();
+    let mut skipped_partial = false;
+    if len > max_bytes {
+        if f.seek(SeekFrom::Start(len - max_bytes)).is_err() {
+            return Vec::new();
+        }
+        skipped_partial = true;
     }
-    let path = st.data_dir.join("publish.log");
-    let raw = tokio::fs::read_to_string(&path).await.unwrap_or_default();
-    let mut entries: Vec<Value> = raw
-        .lines()
+    let mut buf = Vec::new();
+    if f.take(max_bytes).read_to_end(&mut buf).is_err() {
+        return Vec::new();
+    }
+    let raw = String::from_utf8_lossy(&buf);
+    let mut lines = raw.lines();
+    if skipped_partial {
+        let _ = lines.next(); // drop potentially truncated first line
+    }
+    let mut entries: Vec<Value> = lines
         .filter(|l| !l.trim().is_empty())
         .filter_map(|l| serde_json::from_str::<Value>(l).ok())
         .collect();
     entries.reverse();
-    entries.truncate(100);
-    Json(entries).into_response()
+    entries.truncate(limit);
+    entries
+}
+
+async fn api_audit(State(st): State<Arc<AppState>>) -> Response {
+    let path = st.data_dir.join("publish.log");
+    let res = tokio::task::spawn_blocking(move || read_audit_tail(&path, MAX_AUDIT_TAIL_BYTES, 100)).await;
+    match res {
+        Ok(entries) => Json(entries).into_response(),
+        Err(_) => json_error(StatusCode::INTERNAL_SERVER_ERROR, "audit read failed"),
+    }
 }
 
 #[derive(Deserialize)]
@@ -1620,6 +1698,7 @@ pub fn run_serve(cfg: ServeConfig) -> Result<(), String> {
             pub_keys_path: cfg.pub_keys_path,
             allow_key_management: cfg.allow_key_management,
             mc_versions_cache: std::sync::RwLock::new(None),
+            verify_in_progress: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         });
 
         let admin_enabled = state.auth.is_some();
@@ -1700,6 +1779,7 @@ pub fn run_serve(cfg: ServeConfig) -> Result<(), String> {
             .route("/auth/login", get(auth_login))
             .route("/auth/callback", get(auth_callback))
             .route("/admin", get(admin_ui))
+            .route("/admin/app.js", get(admin_ui_js))
             .merge(admin_api_routes)
             .fallback(fallback_handler)
             .layer(middleware::from_fn(security_headers_middleware))

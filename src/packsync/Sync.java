@@ -38,6 +38,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -190,6 +191,7 @@ public final class Sync {
         if (!todo.isEmpty()) {
             Log.info(todo.size() + " file(s) to download");
             AtomicInteger done = new AtomicInteger();
+            AtomicReference<SecurityViolationException> fatalSecurity = new AtomicReference<>();
             listener.progress(0, todo.size());
             ExecutorService pool = Executors.newFixedThreadPool(Math.min(THREADS, todo.size()), r -> {
                 Thread t = new Thread(r, "packsync-download");
@@ -198,10 +200,14 @@ public final class Sync {
             });
             for (Entry e : todo) {
                 pool.submit(() -> {
+                    if (fatalSecurity.get() != null) return;
                     listener.status("Downloading " + fileName(e.path));
                     String err;
                     try {
                         err = download(e);
+                    } catch (SecurityViolationException sec) {
+                        fatalSecurity.compareAndSet(null, sec);
+                        return;
                     } catch (RuntimeException ex) {
                         err = ex.toString();
                     }
@@ -215,6 +221,9 @@ public final class Sync {
             if (!pool.awaitTermination(1, TimeUnit.HOURS)) {
                 pool.shutdownNow();
                 throw new IOException("Downloads timed out");
+            }
+            if (fatalSecurity.get() != null) {
+                throw fatalSecurity.get();
             }
         }
 
@@ -234,6 +243,8 @@ public final class Sync {
                     }
                     install(e, newState);
                     result.downloaded++;
+                } catch (SecurityViolationException ex) {
+                    throw ex;
                 } catch (IOException ex) {
                     result.failures.add(e.path + ": could not replace the file: " + ex);
                 }
@@ -259,10 +270,13 @@ public final class Sync {
             if (listedLower.contains(old.toLowerCase(Locale.ROOT))) continue;
             try {
                 Path p = resolveSafe(old);
+                assertNoSymlinkUnderRoot(root, p);
                 if (Files.deleteIfExists(p)) {
                     result.removed++;
                     Log.info("Removed " + old + " (no longer in manifest)");
                 }
+            } catch (SecurityViolationException ex) {
+                throw ex;
             } catch (IOException | IllegalArgumentException ex) {
                 Log.warn("Could not remove " + old + ": " + ex.getMessage());
             }
@@ -435,7 +449,7 @@ public final class Sync {
     }
 
     /** Downloads into staging with strict size enforcement + fsync + SHA-256 verification. */
-    private String download(Entry e) {
+    private String download(Entry e) throws SecurityViolationException {
         Path staged = staged(e);
         Path part = staged.resolveSibling(staged.getFileName() + ".part");
         String last = "unknown error";
@@ -479,6 +493,9 @@ public final class Sync {
                 moveWithRetry(part, staged);
                 Log.info("Downloaded " + e.path);
                 return null;
+            } catch (SecurityViolationException ex) {
+                try { Files.deleteIfExists(part); } catch (IOException ignored) { }
+                throw ex;
             } catch (IOException ex) {
                 last = ex.getMessage() != null ? ex.getMessage() : ex.toString();
                 Log.warn("Attempt " + attempt + "/" + ATTEMPTS + " failed for " + e.path + ": " + last);
@@ -496,7 +513,9 @@ public final class Sync {
 
     /** Replaces the game's file with the verified download. */
     private void install(Entry e, Map<String, Map<String, Object>> newState) throws IOException {
+        assertNoSymlinkUnderRoot(root, e.target);
         Files.createDirectories(e.target.getParent());
+        assertNoSymlinkUnderRoot(root, e.target);
         moveWithRetry(staged(e), e.target);
         newState.put(e.path, stateEntry(e.sha256, Files.size(e.target),
                 Files.getLastModifiedTime(e.target).toMillis()));
@@ -549,7 +568,7 @@ public final class Sync {
         try { Files.deleteIfExists(dir); } catch (IOException ignored) { }
     }
 
-    private int cleanDir(String dir, Set<String> keepPathsLower) {
+    private int cleanDir(String dir, Set<String> keepPathsLower) throws SecurityViolationException {
         int removed = 0;
         Path d;
         try {
@@ -558,11 +577,19 @@ public final class Sync {
             Log.warn("Ignoring clean dir " + dir + ": " + ex.getMessage());
             return 0;
         }
-        if (!Files.isDirectory(d)) return 0;
+        try {
+            assertNoSymlinkUnderRoot(root, d);
+        } catch (SecurityViolationException ex) {
+            throw ex;
+        } catch (IOException ex) {
+            Log.warn("Refusing to clean unsafe dir " + dir + ": " + ex.getMessage());
+            return 0;
+        }
+        if (!Files.isDirectory(d, java.nio.file.LinkOption.NOFOLLOW_LINKS)) return 0;
         try (DirectoryStream<Path> ds = Files.newDirectoryStream(d)) {
             for (Path p : ds) {
                 String name = p.getFileName().toString().toLowerCase(Locale.ROOT);
-                if (!Files.isRegularFile(p) || !name.endsWith(".jar")) continue;
+                if (Files.isSymbolicLink(p) || !Files.isRegularFile(p, java.nio.file.LinkOption.NOFOLLOW_LINKS) || !name.endsWith(".jar")) continue;
                 String normLower = p.toAbsolutePath().normalize().toString().toLowerCase(Locale.ROOT);
                 if (keepPathsLower.contains(normLower)) continue;
                 Files.delete(p);
@@ -577,8 +604,25 @@ public final class Sync {
 
     // ---------------------------------------------------------------- helpers
 
-    /** Resolves a manifest path inside the game dir, enforcing POSIX + Windows safety rules. */
-    private Path resolveSafe(String rel) {
+    /** Verifies no path component strictly under {@code base} (up to and including {@code target}) is a symlink. */
+    static void assertNoSymlinkUnderRoot(Path base, Path target) throws IOException {
+        Path normBase = base.toAbsolutePath().normalize();
+        Path normTarget = target.toAbsolutePath().normalize();
+        if (!normTarget.startsWith(normBase) || normTarget.equals(normBase)) {
+            throw new IOException("Path escapes game directory: " + target);
+        }
+        Path rel = normBase.relativize(normTarget);
+        Path cur = normBase;
+        for (Path part : rel) {
+            cur = cur.resolve(part);
+            if (Files.isSymbolicLink(cur)) {
+                throw new SecurityViolationException("Refusing to traverse or overwrite symbolic link inside game directory: " + cur);
+            }
+        }
+    }
+
+    /** Validates a relative POSIX path against POSIX + Windows safety rules and resolves it inside {@code base}. */
+    static Path resolveSafeUnder(Path base, String rel) {
         if (rel == null || rel.isEmpty() || rel.startsWith("/") || rel.contains("\\") || rel.contains(":"))
             throw new IllegalArgumentException("unsafe path '" + rel + "'");
         String[] segs = rel.split("/", -1);
@@ -591,17 +635,26 @@ public final class Sync {
                 throw new IllegalArgumentException("Windows-invalid trailing dot/space in '" + rel + "'");
             for (int i = 0; i < seg.length(); i++) {
                 char c = seg.charAt(i);
-                if (c < 0x20 || "<>\"|?*".indexOf(c) >= 0)
-                    throw new IllegalArgumentException("Windows-invalid character in '" + rel + "'");
+                boolean bidi = c == '\u061C' || c == '\u200E' || c == '\u200F'
+                        || (c >= '\u202A' && c <= '\u202E')
+                        || (c >= '\u2066' && c <= '\u2069');
+                if (Character.isISOControl(c) || bidi || "<>\"|?*".indexOf(c) >= 0)
+                    throw new IllegalArgumentException("Disallowed control or Windows-invalid character in '" + rel + "'");
             }
             String stem = seg.split("\\.", 2)[0].toLowerCase(Locale.ROOT);
             if (WIN_RESERVED.contains(stem))
                 throw new IllegalArgumentException("Windows reserved name in '" + rel + "'");
         }
-        Path p = root.resolve(rel).normalize();
-        if (!p.startsWith(root) || p.equals(root))
+        Path normBase = base.toAbsolutePath().normalize();
+        Path p = normBase.resolve(rel).normalize();
+        if (!p.startsWith(normBase) || p.equals(normBase))
             throw new IllegalArgumentException("unsafe path '" + rel + "'");
         return p;
+    }
+
+    /** Resolves a manifest path inside the game dir, enforcing POSIX + Windows safety rules. */
+    private Path resolveSafe(String rel) {
+        return resolveSafeUnder(root, rel);
     }
 
     private HttpStream open(URI uri) throws IOException {

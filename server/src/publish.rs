@@ -1,4 +1,4 @@
-use crate::crypto::{CTX_INDEX, CTX_MANIFEST, HybridKeyPair, sign_envelope};
+use crate::crypto::{CTX_INDEX, CTX_MANIFEST, HybridKeyPair, HybridPublicKey, sign_envelope, verify_envelope};
 use crate::external::resolve_external_urls;
 use crate::mods::check_mods;
 use crate::packages::{mrpack_dependencies, write_index_html, write_installer_jar, write_mrpack, write_prism_zip};
@@ -524,19 +524,37 @@ pub fn run_publish(opts: PublishOptions<'_>) -> Result<(), String> {
 pub fn run_resign(
     data_dir: &Path,
     signers: &[&HybridKeyPair],
+    trusted_keys: Option<&[HybridPublicKey]>,
     expires_days: Option<u64>,
 ) -> Result<(), String> {
     if signers.is_empty() {
         return Err("at least one signing key is required".into());
     }
+    let verify_keys: Vec<HybridPublicKey> = match trusted_keys {
+        Some(k) if !k.is_empty() => k.to_vec(),
+        _ => signers.iter().filter_map(|s| s.to_public().ok()).collect(),
+    };
     let _lock = PublishLock::acquire(data_dir)?;
     let key_ids: Vec<String> = signers.iter().map(|s| s.key_id.clone()).collect();
     let (generated, new_expires) = iso_now_plus_days(expires_days);
 
     let manifests = list_manifests(data_dir)?;
     for (pack, variant, mf_path) in &manifests {
-        let mut payload = read_existing_manifest(mf_path)
-            .ok_or_else(|| format!("cannot read manifest {}", mf_path.display()))?;
+        let (existing_env, _) = decode_envelope_payload(mf_path)?;
+        let (verified_bytes, _) = verify_envelope(&existing_env, CTX_MANIFEST, &verify_keys)
+            .map_err(|e| {
+                format!(
+                    "refusing to resign unverified manifest {pack}/{variant} ({e}); pass --pub packsync-keys.json if signed by another trusted key"
+                )
+            })?;
+        let mut payload: ManifestPayload = serde_json::from_slice(&verified_bytes)
+            .map_err(|e| format!("parse verified manifest {pack}/{variant}: {e}"))?;
+        if payload.pack != *pack || payload.variant != *variant {
+            return Err(format!(
+                "refusing to resign manifest {pack}/{variant}: scope mismatch ({}/{})",
+                payload.pack, payload.variant
+            ));
+        }
         payload.revision += 1;
         payload.generated = generated.clone();
         if expires_days.is_some() {
@@ -550,7 +568,16 @@ pub fn run_resign(
     }
 
     let index_path = data_dir.join("packs").join("index.json");
-    if let Some(mut idx) = read_existing_index(&index_path) {
+    if index_path.is_file() {
+        let (existing_idx_env, _) = decode_envelope_payload(&index_path)?;
+        let (verified_idx_bytes, _) = verify_envelope(&existing_idx_env, CTX_INDEX, &verify_keys)
+            .map_err(|e| {
+                format!(
+                    "refusing to resign unverified packs/index.json ({e}); pass --pub packsync-keys.json if signed by another trusted key"
+                )
+            })?;
+        let mut idx: IndexPayload = serde_json::from_slice(&verified_idx_bytes)
+            .map_err(|e| format!("parse verified packs/index.json: {e}"))?;
         idx.revision += 1;
         idx.generated = generated;
         if expires_days.is_some() {

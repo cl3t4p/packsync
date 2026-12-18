@@ -42,6 +42,7 @@ public final class SignedPayload {
     private static final int ED25519_SIG_LEN = 64;
     private static final int MLDSA87_PK_LEN = 2592;
     private static final int MLDSA87_SIG_LEN = 4627;
+    private static final int MAX_SIGNATURES_PER_ENVELOPE = 16;
 
     /** ASN.1 X.509 SubjectPublicKeyInfo prefix for a 32-byte raw Ed25519 public key. */
     private static final byte[] ED25519_SPKI_PREFIX = HexFormat.of().parseHex("302a300506032b6570032100");
@@ -106,7 +107,7 @@ public final class SignedPayload {
     public static List<TrustedKey> parseKeyBundle(String jsonText, String source) throws SecurityViolationException {
         Map<String, Object> root;
         try {
-            root = Json.parseObject(jsonText);
+            root = Json.parseObjectStrict(jsonText);
         } catch (IllegalArgumentException e) {
             throw new SecurityViolationException("Malformed key bundle (" + source + "): " + e.getMessage(), e);
         }
@@ -154,7 +155,7 @@ public final class SignedPayload {
         }
         Map<String, Object> env;
         try {
-            env = Json.parseObject(rawEnvelopeJson);
+            env = Json.parseObjectStrict(rawEnvelopeJson);
         } catch (IllegalArgumentException e) {
             throw new SecurityViolationException("Signed envelope is not valid JSON: " + e.getMessage(), e);
         }
@@ -171,6 +172,11 @@ public final class SignedPayload {
         Object sigsObj = env.get("signatures");
         if (!(sigsObj instanceof List<?> sigList) || sigList.isEmpty()) {
             throw new SecurityViolationException("Signed envelope has no signatures");
+        }
+        if (sigList.size() > MAX_SIGNATURES_PER_ENVELOPE) {
+            throw new SecurityViolationException(
+                    "Signed envelope has too many signatures (" + sigList.size()
+                            + " > " + MAX_SIGNATURES_PER_ENVELOPE + ")");
         }
 
         byte[] ctxBytes = expectedCtx.getBytes(StandardCharsets.UTF_8);
@@ -233,7 +239,7 @@ public final class SignedPayload {
 
         Map<String, Object> inner;
         try {
-            inner = Json.parseObject(new String(rawPayload, StandardCharsets.UTF_8));
+            inner = Json.parseObjectStrict(new String(rawPayload, StandardCharsets.UTF_8));
         } catch (IllegalArgumentException e) {
             throw new SecurityViolationException("Verified payload is not valid JSON: " + e.getMessage(), e);
         }

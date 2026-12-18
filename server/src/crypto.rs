@@ -29,6 +29,7 @@ pub const ED25519_SIG_LEN: usize = 64;
 pub const MLDSA87_PK_LEN: usize = ml_dsa_87::PK_LEN;
 pub const MLDSA87_SK_LEN: usize = ml_dsa_87::SK_LEN;
 pub const MLDSA87_SIG_LEN: usize = ml_dsa_87::SIG_LEN;
+pub const MAX_SIGNATURES_PER_ENVELOPE: usize = 16;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PublicKeyEntry {
@@ -516,6 +517,12 @@ pub fn verify_envelope_for_key(
     if envelope.signatures.is_empty() {
         return Err("signed envelope has no signatures".into());
     }
+    if envelope.signatures.len() > MAX_SIGNATURES_PER_ENVELOPE {
+        return Err(format!(
+            "signed envelope has too many signatures ({} > {MAX_SIGNATURES_PER_ENVELOPE})",
+            envelope.signatures.len()
+        ));
+    }
     let mut last_err = "no signature matched a trusted key".to_string();
     let mut verified_other_key: Option<String> = None;
     for sig in &envelope.signatures {
@@ -585,6 +592,17 @@ mod tests {
         ed_bytes[5] ^= 0x04;
         bad_ed.signatures[0].ed25519 = B64.encode(&ed_bytes);
         assert!(verify_envelope(&bad_ed, CTX_MANIFEST, &[pk]).is_err());
+    }
+
+    #[test]
+    fn rejects_excessive_signatures() {
+        let kp = HybridKeyPair::generate(None).unwrap();
+        let pk = kp.to_public().unwrap();
+        let env = sign_envelope(b"hello", CTX_MANIFEST, &[&kp]).unwrap();
+        let mut bloated = env.clone();
+        bloated.signatures = vec![env.signatures[0].clone(); MAX_SIGNATURES_PER_ENVELOPE + 1];
+        let err = verify_envelope(&bloated, CTX_MANIFEST, &[pk]).unwrap_err();
+        assert!(err.contains("too many signatures"), "got: {err}");
     }
 
     #[test]

@@ -66,6 +66,20 @@ pub struct ResolvedVariant {
     pub clean: Vec<String>,
 }
 
+/// Returns true for ASCII/Unicode control characters (C0, DEL, C1 including 8-bit CSI U+009B)
+/// and Unicode BiDi override/isolate characters that can spoof terminal or UI display.
+pub fn is_disallowed_control(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{061C}'
+                | '\u{200E}'
+                | '\u{200F}'
+                | '\u{202A}'..='\u{202E}'
+                | '\u{2066}'..='\u{2069}'
+        )
+}
+
 /// Validates a manifest relative path against SERVER.md §2 & Windows filesystem rules.
 pub fn check_path(p: &str) -> Result<(), String> {
     if p.is_empty() || p.starts_with('/') || p.contains('\\') || p.contains(':') {
@@ -80,9 +94,9 @@ pub fn check_path(p: &str) -> Result<(), String> {
             return Err("empty, '.' or '..' segment".into());
         }
         if s.chars()
-            .any(|c| matches!(c, '<' | '>' | '"' | '|' | '?' | '*') || (c as u32) < 32)
+            .any(|c| matches!(c, '<' | '>' | '"' | '|' | '?' | '*') || is_disallowed_control(c))
         {
-            return Err("contains character not allowed on Windows".into());
+            return Err("contains disallowed control or Windows-invalid character".into());
         }
         if s.ends_with('.') || s.ends_with(' ') {
             return Err("segment ends with '.' or space".into());
@@ -207,8 +221,23 @@ fn walk_regular_files(
     dir: &Path,
     rel_base: &Path,
     skip_dot_components: bool,
+    visited_dirs: &mut HashSet<PathBuf>,
     out: &mut BTreeMap<String, (String, PathBuf)>,
 ) -> Result<(), String> {
+    let dir_canon = fs::canonicalize(dir)
+        .map_err(|e| format!("canonicalize dir {}: {e}", dir.display()))?;
+    if !dir_canon.starts_with(base_canon) {
+        return Err(format!(
+            "directory '{}' escapes pack source directory",
+            dir.display()
+        ));
+    }
+    if !visited_dirs.insert(dir_canon.clone()) {
+        return Err(format!(
+            "symlink cycle detected at '{}'",
+            dir.display()
+        ));
+    }
     let mut entries: Vec<fs::DirEntry> = fs::read_dir(dir)
         .map_err(|e| format!("read dir {}: {e}", dir.display()))?
         .collect::<Result<Vec<_>, _>>()
@@ -234,16 +263,17 @@ fn walk_regular_files(
                 ));
             }
             if target.is_dir() {
-                walk_regular_files(base_canon, &path, rel_base, skip_dot_components, out)?;
+                walk_regular_files(base_canon, &path, rel_base, skip_dot_components, visited_dirs, out)?;
             } else if target.is_file() {
                 insert_file(rel_base, &path, out)?;
             }
         } else if meta.is_dir() {
-            walk_regular_files(base_canon, &path, rel_base, skip_dot_components, out)?;
+            walk_regular_files(base_canon, &path, rel_base, skip_dot_components, visited_dirs, out)?;
         } else if meta.is_file() {
             insert_file(rel_base, &path, out)?;
         }
     }
+    visited_dirs.remove(&dir_canon);
     Ok(())
 }
 
@@ -293,7 +323,15 @@ pub fn build_variant(
             ));
             continue;
         }
-        walk_regular_files(&base_canon, &top, src_dir, true, &mut files)?;
+        let top_canon = fs::canonicalize(&top)
+            .map_err(|e| format!("canonicalize include {}: {e}", top.display()))?;
+        if !top_canon.starts_with(&base_canon) {
+            return Err(format!(
+                "[{variant_name}] include folder '{inc}' escapes pack source"
+            ));
+        }
+        let mut visited = HashSet::new();
+        walk_regular_files(&base_canon, &top, src_dir, true, &mut visited, &mut files)?;
     }
 
     // Apply excludes
@@ -329,7 +367,8 @@ pub fn build_variant(
             ));
         }
         let mut ov_files = BTreeMap::new();
-        walk_regular_files(&base_canon, &ov_dir, &ov_dir, true, &mut ov_files)?;
+        let mut ov_visited = HashSet::new();
+        walk_regular_files(&base_canon, &ov_dir, &ov_dir, true, &mut ov_visited, &mut ov_files)?;
         for (k, val) in ov_files {
             files.insert(k, val);
         }
@@ -399,6 +438,9 @@ mod tests {
         assert!(check_path("mods/trailing.").is_err());
         assert!(check_path("mods/trailing ").is_err());
         assert!(check_path("mods/c:d.jar").is_err());
+        assert!(check_path("mods/del\x7f.jar").is_err());
+        assert!(check_path("mods/csi\u{009b}2J.jar").is_err());
+        assert!(check_path("mods/bidi\u{202e}jar.exe").is_err());
     }
 
     #[test]
@@ -443,5 +485,34 @@ mod tests {
         };
         let err = resolve_variants(&pack).unwrap_err();
         assert!(err.contains("cycle"), "got: {err}");
+    }
+
+    #[test]
+    fn include_symlink_escape_and_cycle_rejected() {
+        use std::os::unix::fs::symlink;
+        let outer = tempfile::tempdir().unwrap();
+        let secret = outer.path().join("outside");
+        fs::create_dir_all(&secret).unwrap();
+        fs::write(secret.join("leak.txt"), b"secret").unwrap();
+
+        let pack_dir = outer.path().join("pack");
+        fs::create_dir_all(&pack_dir).unwrap();
+        symlink(&secret, pack_dir.join("mods")).unwrap();
+
+        let rv = ResolvedVariant {
+            exclude: vec![],
+            overlays: vec![],
+            include: vec!["mods".into()],
+            clean: vec![],
+        };
+        let err = build_variant(&pack_dir, "full", &rv).unwrap_err();
+        assert!(err.contains("escapes"), "expected symlink escape error, got: {err}");
+
+        // Cycle test inside valid include dir
+        let pack_dir2 = outer.path().join("pack2");
+        fs::create_dir_all(pack_dir2.join("mods/sub")).unwrap();
+        symlink(pack_dir2.join("mods"), pack_dir2.join("mods/sub/loop")).unwrap();
+        let err2 = build_variant(&pack_dir2, "full", &rv).unwrap_err();
+        assert!(err2.contains("cycle"), "expected symlink cycle error, got: {err2}");
     }
 }

@@ -202,6 +202,27 @@ enum TokensCmd {
 }
 
 #[derive(Subcommand)]
+enum SessionsCmd {
+    /// List active web admin sessions in data/.packsync.db
+    List {
+        #[arg(long, env = "PACKSYNC_DATA_DIR", default_value = "data")]
+        data: PathBuf,
+        #[arg(long)]
+        user: Option<String>,
+    },
+    /// Revoke active web admin session(s) by session ID or --user
+    Revoke {
+        /// Session ID to revoke (omit if using --user)
+        sid: Option<String>,
+        /// Revoke all active web sessions for this user
+        #[arg(long)]
+        user: Option<String>,
+        #[arg(long, env = "PACKSYNC_DATA_DIR", default_value = "data")]
+        data: PathBuf,
+    },
+}
+
+#[derive(Subcommand)]
 enum Commands {
     /// Generate a new hybrid Ed25519 + ML-DSA-87 signing keypair
     Keygen {
@@ -399,6 +420,8 @@ enum Commands {
         token: Option<String>,
         #[arg(long)]
         token_env: Option<String>,
+        #[arg(long)]
+        insecure_dev: bool,
     },
 
     /// Search Modrinth, list mod versions, and add mods to drafts from the CLI
@@ -425,6 +448,12 @@ enum Commands {
         sub: TokensCmd,
     },
 
+    /// Inspect or revoke active Admin Web UI sessions in data/.packsync.db
+    Sessions {
+        #[command(subcommand)]
+        sub: SessionsCmd,
+    },
+
     /// Inspect the audit log (data/publish.log)
     Audit {
         #[arg(long, env = "PACKSYNC_DATA_DIR", default_value = "data")]
@@ -449,6 +478,8 @@ enum Commands {
         key: PathBuf,
         #[arg(long = "extra-key")]
         extra_keys: Vec<PathBuf>,
+        #[arg(long = "pub", env = "PACKSYNC_PUB_KEYS")]
+        pub_keys: Option<PathBuf>,
         #[arg(long)]
         expires_days: Option<u64>,
         #[arg(long)]
@@ -578,6 +609,7 @@ fn read_passphrase(
 
 fn resolve_token(token: Option<String>, token_env: Option<String>) -> Result<Option<String>, String> {
     if let Some(t) = token {
+        eprintln!("WARNING: passing --token on the command line may expose it in process listings and shell history; prefer --token-env");
         return Ok(Some(t));
     }
     if let Some(var) = token_env {
@@ -852,14 +884,23 @@ fn run() -> Result<(), String> {
             server,
             token,
             token_env,
+            insecure_dev,
         } => {
             if let Some(srv) = server {
+                let srv = validate::validate_public_base_url(&srv, insecure_dev)?;
                 let tok = resolve_token(token, token_env)?
                     .ok_or_else(|| "remote search requires --token or --token-env".to_string())?;
-                let mut u = url::Url::parse(&format!("{}/api/admin/packs/search", srv.trim_end_matches('/')))
+                let mut u = url::Url::parse(&format!("{srv}/api/admin/packs/search"))
                     .map_err(|e| format!("bad server URL: {e}"))?;
                 u.query_pairs_mut().append_pair("q", &query);
-                let mut resp = ureq::get(u.as_str())
+                let agent = ureq::Agent::new_with_config(
+                    ureq::Agent::config_builder()
+                        .timeout_global(Some(std::time::Duration::from_secs(30)))
+                        .max_redirects(0)
+                        .build(),
+                );
+                let mut resp = agent
+                    .get(u.as_str())
                     .header("Authorization", &format!("Bearer {tok}"))
                     .call()
                     .map_err(|e| format!("search request failed: {e}"))?;
@@ -1132,6 +1173,58 @@ fn run() -> Result<(), String> {
                 }
             }
         },
+        Commands::Sessions { sub } => match sub {
+            SessionsCmd::List { data, user } => {
+                let conn = open_local_db(&data)?;
+                let now = chrono::Utc::now().timestamp();
+                let mut stmt = conn
+                    .prepare("SELECT sid, user, created_at, expires_at FROM sessions WHERE expires_at > ?1 ORDER BY created_at DESC")
+                    .map_err(|e| format!("query sessions: {e}"))?;
+                let rows = stmt
+                    .query_map(params![now], |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, i64>(2)?,
+                            r.get::<_, i64>(3)?,
+                        ))
+                    })
+                    .map_err(|e| e.to_string())?;
+                let mut found = 0;
+                for row in rows.flatten() {
+                    if user.as_deref().map(|u| u == row.1).unwrap_or(true) {
+                        println!("{}  user:{:<14}  created_unix:{}  expires_unix:{}", row.0, row.1, row.2, row.3);
+                        found += 1;
+                    }
+                }
+                if found == 0 {
+                    println!("No active web sessions.");
+                }
+                Ok(())
+            }
+            SessionsCmd::Revoke { sid, user, data } => {
+                let conn = open_local_db(&data)?;
+                if let Some(u) = user {
+                    let n = conn
+                        .execute("DELETE FROM sessions WHERE user = ?1", params![u])
+                        .map_err(|e| format!("revoke sessions for user '{u}': {e}"))?;
+                    println!("Revoked {n} active web session(s) for user '{u}'");
+                    Ok(())
+                } else if let Some(id) = sid {
+                    let n = conn
+                        .execute("DELETE FROM sessions WHERE sid = ?1", params![id])
+                        .map_err(|e| format!("revoke session '{id}': {e}"))?;
+                    if n > 0 {
+                        println!("Revoked web session {id}");
+                        Ok(())
+                    } else {
+                        Err(format!("session '{id}' not found"))
+                    }
+                } else {
+                    Err("specify a session ID or --user <username>".into())
+                }
+            }
+        },
         Commands::Audit { data, limit, json } => {
             let path = data.join("publish.log");
             if !path.is_file() {
@@ -1221,13 +1314,18 @@ fn run() -> Result<(), String> {
             data,
             key,
             extra_keys,
+            pub_keys,
             expires_days,
             passphrase_env,
             passphrase_file,
         } => {
             let loaded = load_keys(&key, &extra_keys, passphrase_env.as_deref(), passphrase_file.as_deref())?;
             let refs: Vec<&HybridKeyPair> = loaded.iter().collect();
-            run_resign(&data, &refs, expires_days)
+            let trusted = match pub_keys {
+                Some(ref p) => Some(load_public_keys(p)?),
+                None => None,
+            };
+            run_resign(&data, &refs, trusted.as_deref(), expires_days)
         }
         Commands::Unpublish {
             pack,
@@ -1263,6 +1361,7 @@ fn run() -> Result<(), String> {
             allow_key_management,
             insecure_dev,
         } => {
+            let explicit_pub = pub_keys.is_some();
             let effective_pub_path = pub_keys.or_else(|| {
                 if oidc_issuer.is_some() {
                     Some(data.join("packsync-keys.json"))
@@ -1272,14 +1371,33 @@ fn run() -> Result<(), String> {
             });
             let trusted_keys = match effective_pub_path {
                 Some(ref p) if p.is_file() => load_public_keys(p)?,
+                Some(ref p) if explicit_pub => {
+                    return Err(format!(
+                        "configured PACKSYNC_PUB_KEYS / --pub file does not exist: {}",
+                        p.display()
+                    ));
+                }
                 _ => Vec::new(),
             };
+            let _ = storage::cleanup_stale_tmp(&data, storage::MIN_GC_GRACE_SECS);
             let auth = if let Some(issuer) = oidc_issuer {
+                let issuer = validate::validate_public_base_url(&issuer, insecure_dev)
+                    .map_err(|e| format!("unsafe OIDC_ISSUER_URL: {e}"))?;
                 let client_id = oidc_client_id
                     .ok_or_else(|| "OIDC_CLIENT_ID / --oidc-client-id is required when OIDC is enabled".to_string())?;
                 let pub_url = public_url
                     .ok_or_else(|| "PUBLIC_BASE_URL / --public-url is required when OIDC is enabled (for /auth/callback)".to_string())?;
                 let pub_url = validate::validate_public_base_url(&pub_url, insecure_dev)?;
+                if oidc_required_group.trim().is_empty() {
+                    return Err("OIDC_REQUIRED_GROUP / --oidc-required-group must not be empty (failing closed)".into());
+                }
+                if !insecure_dev
+                    && let Some(ref sec) = session_secret
+                    && !sec.is_empty()
+                    && sec.len() < 32
+                {
+                    return Err("SESSION_SECRET must be at least 32 characters in production (e.g. `openssl rand -hex 32`)".into());
+                }
                 let bindings = AuthManager::parse_key_bindings(key_bindings.as_deref())?;
                 let session_key = AuthManager::derive_session_key(session_secret.as_deref());
                 Some(AuthManager::new(

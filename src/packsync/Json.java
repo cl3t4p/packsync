@@ -9,13 +9,21 @@ import java.util.Map;
 public final class Json {
     private static final int MAX_DEPTH = 64;
     private final String s;
+    private final boolean rejectDuplicates;
     private int i;
     private int depth;
 
-    private Json(String s) { this.s = s; }
+    private Json(String s, boolean rejectDuplicates) {
+        this.s = s;
+        this.rejectDuplicates = rejectDuplicates;
+    }
 
     public static Object parse(String text) {
-        Json p = new Json(text);
+        return parse(text, false);
+    }
+
+    private static Object parse(String text, boolean rejectDuplicates) {
+        Json p = new Json(text, rejectDuplicates);
         p.ws();
         Object v = p.value();
         p.ws();
@@ -25,7 +33,15 @@ public final class Json {
 
     @SuppressWarnings("unchecked")
     public static Map<String, Object> parseObject(String text) {
-        Object o = parse(text);
+        Object o = parse(text, false);
+        if (!(o instanceof Map)) throw new IllegalArgumentException("JSON root is not an object");
+        return (Map<String, Object>) o;
+    }
+
+    /** Parses a JSON object strictly, rejecting duplicate object keys at any nesting depth. */
+    @SuppressWarnings("unchecked")
+    public static Map<String, Object> parseObjectStrict(String text) {
+        Object o = parse(text, true);
         if (!(o instanceof Map)) throw new IllegalArgumentException("JSON root is not an object");
         return (Map<String, Object>) o;
     }
@@ -72,6 +88,7 @@ public final class Json {
                 if (peek() != ':') throw err("expected ':'");
                 i++;
                 ws();
+                if (rejectDuplicates && m.containsKey(k)) throw err("duplicate key '" + k + "'");
                 m.put(k, value());
                 ws();
                 char c = peek();

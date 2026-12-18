@@ -8,6 +8,7 @@ use zip::ZipArchive;
 const IGNORE_DEPS: &[&str] = &["minecraft", "java", "fabricloader", "quilt_loader"];
 const MAX_MOD_META_BYTES: u64 = 2 * 1024 * 1024; // 2 MiB cap for fabric.mod.json / quilt.mod.json / mods.toml
 const MAX_NESTED_JAR_BYTES: u64 = 32 * 1024 * 1024; // 32 MiB cap per nested Jar-in-Jar
+const MAX_TOTAL_NESTED_JAR_BYTES: u64 = 64 * 1024 * 1024; // 64 MiB cumulative cap across all nested JARs
 const MAX_NESTED_JARS: usize = 64;
 
 fn read_bounded<R: Read>(r: R, limit: u64) -> Option<Vec<u8>> {
@@ -124,8 +125,14 @@ fn parse_quilt_json(bytes: &[u8]) -> Option<(String, HashSet<String>, HashSet<St
     Some((env, ids, deps, jij))
 }
 
-fn inspect_nested_jar(bytes: &[u8], depth: u8, budget: &mut usize, ids: &mut HashSet<String>) {
-    if depth == 0 || *budget == 0 {
+fn inspect_nested_jar(
+    bytes: &[u8],
+    depth: u8,
+    budget: &mut usize,
+    byte_budget: &mut u64,
+    ids: &mut HashSet<String>,
+) {
+    if depth == 0 || *budget == 0 || *byte_budget == 0 {
         return;
     }
     *budget -= 1;
@@ -149,14 +156,16 @@ fn inspect_nested_jar(bytes: &[u8], depth: u8, budget: &mut usize, ids: &mut Has
         }
     }
     for jp in jij_paths {
-        if *budget == 0 {
+        if *budget == 0 || *byte_budget == 0 {
             break;
         }
         let clean = jp.trim_start_matches('/');
+        let cap = MAX_NESTED_JAR_BYTES.min(*byte_budget);
         if let Ok(f) = z.by_name(clean)
-            && let Some(nested) = read_bounded(f, MAX_NESTED_JAR_BYTES)
+            && let Some(nested) = read_bounded(f, cap)
         {
-            inspect_nested_jar(&nested, depth - 1, budget, ids);
+            *byte_budget = byte_budget.saturating_sub(nested.len() as u64);
+            inspect_nested_jar(&nested, depth - 1, budget, byte_budget, ids);
         }
     }
 }
@@ -165,6 +174,7 @@ pub fn read_mod_metadata(jar_path: &Path) -> Option<ModMeta> {
     let f = File::open(jar_path).ok()?;
     let mut z = ZipArchive::new(f).ok()?;
     let mut budget = MAX_NESTED_JARS;
+    let mut byte_budget = MAX_TOTAL_NESTED_JAR_BYTES;
 
     // Check Fabric
     let fabric_buf = z
@@ -175,16 +185,18 @@ pub fn read_mod_metadata(jar_path: &Path) -> Option<ModMeta> {
         && let Some((env, mut ids, deps, jij)) = parse_fabric_json(&buf)
     {
         for jp in jij {
-            if budget == 0 {
+            if budget == 0 || byte_budget == 0 {
                 break;
             }
             let clean = jp.trim_start_matches('/');
+            let cap = MAX_NESTED_JAR_BYTES.min(byte_budget);
             let nested = z
                 .by_name(clean)
                 .ok()
-                .and_then(|nf| read_bounded(nf, MAX_NESTED_JAR_BYTES));
+                .and_then(|nf| read_bounded(nf, cap));
             if let Some(b) = nested {
-                inspect_nested_jar(&b, 2, &mut budget, &mut ids);
+                byte_budget = byte_budget.saturating_sub(b.len() as u64);
+                inspect_nested_jar(&b, 2, &mut budget, &mut byte_budget, &mut ids);
             }
         }
         return Some(ModMeta {
@@ -204,16 +216,18 @@ pub fn read_mod_metadata(jar_path: &Path) -> Option<ModMeta> {
         && let Some((env, mut ids, deps, jij)) = parse_quilt_json(&buf)
     {
         for jp in jij {
-            if budget == 0 {
+            if budget == 0 || byte_budget == 0 {
                 break;
             }
             let clean = jp.trim_start_matches('/');
+            let cap = MAX_NESTED_JAR_BYTES.min(byte_budget);
             let nested = z
                 .by_name(clean)
                 .ok()
-                .and_then(|nf| read_bounded(nf, MAX_NESTED_JAR_BYTES));
+                .and_then(|nf| read_bounded(nf, cap));
             if let Some(b) = nested {
-                inspect_nested_jar(&b, 2, &mut budget, &mut ids);
+                byte_budget = byte_budget.saturating_sub(b.len() as u64);
+                inspect_nested_jar(&b, 2, &mut budget, &mut byte_budget, &mut ids);
             }
         }
         return Some(ModMeta {

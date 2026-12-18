@@ -540,8 +540,10 @@ pub fn modrinth_required_deps(
         let mut picked_ver_id = dep_vid.clone();
         let mut picked_ver_num: Option<String> = None;
 
-        // If only version_id was given, fetch it to discover project_id + version_number
+        // If only version_id was given, validate its characters before fetching
         if let Some(ref vid) = dep_vid
+            && !vid.is_empty()
+            && vid.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
             && let Ok(mut vr) = agent
                 .get(&format!("{MODRINTH_API}/version/{vid}"))
                 .header("User-Agent", USER_AGENT)
@@ -806,8 +808,23 @@ pub fn ingest_custom_draft_file_from_path(
     if dest.exists() {
         let _ = fs::remove_file(tmp_path);
     } else {
-        fs::rename(tmp_path, &dest).map_err(|e| format!("rename blob: {e}"))?;
-        let _ = fsync_dir(&blobs_dir);
+        match fs::hard_link(tmp_path, &dest) {
+            Ok(()) => {
+                let _ = fs::remove_file(tmp_path);
+                let _ = fsync_dir(&blobs_dir);
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                let _ = fs::remove_file(tmp_path);
+            }
+            Err(_) => {
+                if dest.exists() {
+                    let _ = fs::remove_file(tmp_path);
+                } else {
+                    fs::rename(tmp_path, &dest).map_err(|e| format!("rename blob: {e}"))?;
+                    let _ = fsync_dir(&blobs_dir);
+                }
+            }
+        }
     }
 
     let env = if rel_path.to_ascii_lowercase().ends_with(".jar") {
@@ -961,10 +978,19 @@ pub fn export_unsigned_from_draft(
                 Some(u) if !u.is_empty() => u.clone(),
                 _ => {
                     let bpath = blobs_dir.join(&f.sha256);
-                    if !bpath.is_file() {
-                        return Err(format!(
+                    let meta = fs::metadata(&bpath).ok().filter(|m| m.is_file()).ok_or_else(|| {
+                        format!(
                             "[{vn}] local blob {} for '{}' is missing from server storage; re-upload it",
                             f.sha256, f.path
+                        )
+                    })?;
+                    if meta.len() != f.size {
+                        return Err(format!(
+                            "[{vn}] local blob {} for '{}' size mismatch on disk ({} != draft {})",
+                            f.sha256,
+                            f.path,
+                            meta.len(),
+                            f.size
                         ));
                     }
                     format!("{base_url}/files/{}", f.sha256)
@@ -1094,6 +1120,14 @@ pub struct SignProposalOptions<'a> {
 
 use std::path::PathBuf;
 
+/// Strips terminal control/escape characters (C0, DEL, C1 including 8-bit CSI U+009B) and Unicode
+/// BiDi override/isolate characters so untrusted proposal metadata cannot spoof the offline signing prompt.
+pub fn sanitize_terminal_str(s: &str) -> String {
+    s.chars()
+        .map(|c| if crate::validate::is_disallowed_control(c) { '?' } else { c })
+        .collect()
+}
+
 pub fn run_sign_proposal(opts: SignProposalOptions<'_>) -> Result<(), String> {
     let raw = fs::read_to_string(&opts.input)
         .map_err(|e| format!("read {}: {e}", opts.input.display()))?;
@@ -1106,6 +1140,18 @@ pub fn run_sign_proposal(opts: SignProposalOptions<'_>) -> Result<(), String> {
         return Err(format!("unsupported proposal action '{}'", prop.action));
     }
     let base_url = validate_public_base_url(&prop.base_url, opts.insecure_dev)?;
+    let validated_server_override = match opts.server_override.as_deref() {
+        Some(srv) => Some(validate_public_base_url(srv, opts.insecure_dev)?),
+        None => None,
+    };
+    if opts.push && validated_server_override.is_none() {
+        return Err(
+            "--push requires --server <url> explicitly (refusing to send push token to untrusted base_url inside .psunsigned)"
+                .into(),
+        );
+    }
+    chrono::DateTime::parse_from_rfc3339(&prop.created_at)
+        .map_err(|e| format!("invalid created_at timestamp '{}': {e}", sanitize_terminal_str(&prop.created_at)))?;
 
     // Validate EVERY entry in BOTH index_payload and manifests before review & signing (never blind-sign!)
     if prop.index_payload.schema != 2 || prop.index_payload.revision < 1 {
@@ -1217,20 +1263,31 @@ pub fn run_sign_proposal(opts: SignProposalOptions<'_>) -> Result<(), String> {
         }
     }
 
-    // Print transparent human-readable review (so user verifies what they're signing!)
-    let target_server = opts.server_override.as_deref().unwrap_or(&base_url);
+    // Print transparent human-readable review (sanitized against terminal escape & BiDi injection!)
     println!("============================================================");
-    println!("UNSIGNED RELEASE REVIEW ({})", opts.input.display());
-    println!("  Action:      {}", prop.action);
-    println!("  Created by:  {} at {}", prop.created_by, prop.created_at);
-    println!("  Base URL:    {base_url}");
+    println!("UNSIGNED RELEASE REVIEW ({})", sanitize_terminal_str(&opts.input.display().to_string()));
+    println!("  Action:      {}", sanitize_terminal_str(&prop.action));
+    println!(
+        "  Created by:  {} at {}",
+        sanitize_terminal_str(&prop.created_by),
+        sanitize_terminal_str(&prop.created_at)
+    );
+    println!("  Base URL:    {}", sanitize_terminal_str(&base_url));
+    if let Some(ref srv) = validated_server_override {
+        println!("  Push Server: {}", sanitize_terminal_str(srv));
+        if srv.trim_end_matches('/') != base_url.trim_end_matches('/') {
+            eprintln!("  WARNING: --server differs from proposal base_url!");
+        }
+    }
     println!("  Index rev:   {}", prop.index_payload.revision);
     println!(
         "  Installer:   {}",
-        prop.index_payload
-            .installer
-            .as_deref()
-            .unwrap_or("(none)")
+        sanitize_terminal_str(
+            prop.index_payload
+                .installer
+                .as_deref()
+                .unwrap_or("(none)")
+        )
     );
     if let Some(ref isha) = prop.index_payload.installer_sha256 {
         println!("  Inst SHA256: {isha}");
@@ -1252,10 +1309,15 @@ pub fn run_sign_proposal(opts: SignProposalOptions<'_>) -> Result<(), String> {
                                 .ok()
                                 .and_then(|u| u.host_str().map(ToString::to_string))
                                 .unwrap_or_else(|| "?".into());
-                            format!("{vn}({}f@{host})", vi.files)
+                            format!(
+                                "{}({}f@{})",
+                                sanitize_terminal_str(vn),
+                                vi.files,
+                                sanitize_terminal_str(&host)
+                            )
                         })
                         .collect();
-                    format!("{} [{}]", p.name, vs.join(", "))
+                    format!("{} [{}]", sanitize_terminal_str(&p.name), vs.join(", "))
                 })
                 .collect::<Vec<_>>()
                 .join("; ")
@@ -1267,7 +1329,7 @@ pub fn run_sign_proposal(opts: SignProposalOptions<'_>) -> Result<(), String> {
             .iter()
             .map(|s| format!(
                 "{} ({})",
-                s.label.as_deref().unwrap_or("unlabeled"),
+                sanitize_terminal_str(s.label.as_deref().unwrap_or("unlabeled")),
                 &s.key_id[..12]
             ))
             .collect::<Vec<_>>()
@@ -1285,11 +1347,12 @@ pub fn run_sign_proposal(opts: SignProposalOptions<'_>) -> Result<(), String> {
         }
     }
 
-    // Try fetching live remote manifests for a VERIFIED diff (never trust unsigned/unverified live manifests!)
+    // Only contact an explicitly user-provided --server (never auto-beacon to untrusted prop.base_url!)
     let agent = ureq::Agent::new_with_config(
         ureq::Agent::config_builder()
             .timeout_global(Some(Duration::from_secs(10)))
             .http_status_as_error(false)
+            .max_redirects(0)
             .build(),
     );
 
@@ -1303,13 +1366,13 @@ pub fn run_sign_proposal(opts: SignProposalOptions<'_>) -> Result<(), String> {
             } else if f.url.starts_with(&format!("{base_url}/files/")) {
                 local_cnt += 1;
             } else if let Ok(u) = url::Url::parse(&f.url) {
-                other_hosts.insert(u.host_str().unwrap_or("?").to_string());
+                other_hosts.insert(sanitize_terminal_str(u.host_str().unwrap_or("?")));
             }
         }
         println!(
             "  {}/{} -> rev {} ({} files: {} Modrinth CDN, {} server blobs{})",
-            m.pack,
-            m.variant,
+            sanitize_terminal_str(&m.pack),
+            sanitize_terminal_str(&m.variant),
             m.payload.revision,
             m.payload.files.len(),
             modrinth_cnt,
@@ -1321,33 +1384,35 @@ pub fn run_sign_proposal(opts: SignProposalOptions<'_>) -> Result<(), String> {
             }
         );
 
-        // Fetch existing live manifest and VERIFY its Ed25519+ML-DSA-87 signature before diffing
-        let live_url = format!(
-            "{}/packs/{}/{}/manifest.json",
-            target_server.trim_end_matches('/'),
-            m.pack,
-            m.variant
-        );
-        let old_mf: Option<ManifestPayload> = agent.get(&live_url).call().ok().and_then(|mut r| {
-            if r.status().as_u16() != 200 {
-                return None;
-            }
-            let env: crate::crypto::SignedEnvelope = r.body_mut().read_json().ok()?;
-            match verify_envelope(&env, CTX_MANIFEST, &verify_keys) {
-                Ok((bytes, _kid)) => {
-                    let parsed: ManifestPayload = serde_json::from_slice(&bytes).ok()?;
-                    if parsed.pack == m.pack && parsed.variant == m.variant {
-                        Some(parsed)
-                    } else {
-                        eprintln!("    WARNING: live manifest scope mismatch — showing ALL files instead of diff");
+        // Fetch existing live manifest from explicit --server and VERIFY its Ed25519+ML-DSA-87 signature before diffing
+        let old_mf: Option<ManifestPayload> = validated_server_override.as_deref().and_then(|srv| {
+            let live_url = format!(
+                "{}/packs/{}/{}/manifest.json",
+                srv.trim_end_matches('/'),
+                m.pack,
+                m.variant
+            );
+            agent.get(&live_url).call().ok().and_then(|mut r| {
+                if r.status().as_u16() != 200 {
+                    return None;
+                }
+                let env: crate::crypto::SignedEnvelope = r.body_mut().read_json().ok()?;
+                match verify_envelope(&env, CTX_MANIFEST, &verify_keys) {
+                    Ok((bytes, _kid)) => {
+                        let parsed: ManifestPayload = serde_json::from_slice(&bytes).ok()?;
+                        if parsed.pack == m.pack && parsed.variant == m.variant {
+                            Some(parsed)
+                        } else {
+                            eprintln!("    WARNING: live manifest scope mismatch — showing ALL files instead of diff");
+                            None
+                        }
+                    }
+                    Err(e) => {
+                        eprintln!("    WARNING: live manifest signature NOT verified ({e}); pass --pub to verify — showing ALL files instead of diff");
                         None
                     }
                 }
-                Err(e) => {
-                    eprintln!("    WARNING: live manifest signature NOT verified ({e}); pass --pub to verify — showing ALL files instead of diff");
-                    None
-                }
-            }
+            })
         });
         let (added, updated, removed) = diff_files(old_mf.as_ref(), &m.payload.files);
         let by_path: HashMap<&str, &ManifestFileEntry> =
@@ -1358,7 +1423,12 @@ pub fn run_sign_proposal(opts: SignProposalOptions<'_>) -> Result<(), String> {
                 .ok()
                 .and_then(|u| u.host_str().map(ToString::to_string))
                 .unwrap_or_default();
-            println!("      + {p}  [{} | sha256:{}…]", host, &f.sha256[..12]);
+            println!(
+                "      + {}  [{} | sha256:{}…]",
+                sanitize_terminal_str(p),
+                sanitize_terminal_str(&host),
+                &f.sha256[..12]
+            );
         }
         for p in &updated {
             let f = by_path[p.as_str()];
@@ -1366,17 +1436,32 @@ pub fn run_sign_proposal(opts: SignProposalOptions<'_>) -> Result<(), String> {
                 .ok()
                 .and_then(|u| u.host_str().map(ToString::to_string))
                 .unwrap_or_default();
-            println!("      ~ {p}  [{} | sha256:{}…]", host, &f.sha256[..12]);
+            println!(
+                "      ~ {}  [{} | sha256:{}…]",
+                sanitize_terminal_str(p),
+                sanitize_terminal_str(&host),
+                &f.sha256[..12]
+            );
         }
         for p in &removed {
-            println!("      - {p}");
+            println!("      - {}", sanitize_terminal_str(p));
         }
     }
     if !prop.removed_variants.is_empty() {
-        println!("  Removed variants: {:?}", prop.removed_variants);
+        let rv: Vec<String> = prop
+            .removed_variants
+            .iter()
+            .map(|(p, v)| format!("{}/{}", sanitize_terminal_str(p), sanitize_terminal_str(v)))
+            .collect();
+        println!("  Removed variants: {}", rv.join(", "));
     }
     if !prop.removed_packs.is_empty() {
-        println!("  Removed packs: {:?}", prop.removed_packs);
+        let rp: Vec<String> = prop
+            .removed_packs
+            .iter()
+            .map(|p| sanitize_terminal_str(p))
+            .collect();
+        println!("  Removed packs: {}", rp.join(", "));
     }
     println!("============================================================");
 
@@ -1425,6 +1510,9 @@ pub fn run_sign_proposal(opts: SignProposalOptions<'_>) -> Result<(), String> {
             removed_variants: prop.removed_variants,
             removed_packs: prop.removed_packs,
         };
+        let target_server = validated_server_override
+            .as_deref()
+            .ok_or_else(|| "--push requires --server <url> explicitly".to_string())?;
         let commit_url = format!("{}/api/admin/publish", target_server.trim_end_matches('/'));
         let mut resp = agent
             .post(&commit_url)
@@ -1722,5 +1810,15 @@ mod tests {
         assert!(fetch_loader_versions("fabric", Some("../../etc/passwd")).is_err());
         assert!(fetch_loader_versions("quilt", Some("1.21.1?foo=bar")).is_err());
         assert!(fetch_loader_versions("fabric", Some("1.21.1/extra")).is_err());
+    }
+
+    #[test]
+    fn sanitize_terminal_strips_ansi_c1_and_bidi() {
+        let clean = sanitize_terminal_str("alice\x1b[2J\x1b[H\r\u{009b}31m\u{202e}spoofed");
+        assert!(!clean.contains('\x1b'));
+        assert!(!clean.contains('\r'));
+        assert!(!clean.contains('\u{009b}'));
+        assert!(!clean.contains('\u{202e}'));
+        assert!(clean.contains("alice"));
     }
 }

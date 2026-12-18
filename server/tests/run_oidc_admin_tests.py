@@ -411,10 +411,19 @@ def main():
         srv = start_server(data, port, pub_bundle, idp)
         assert (data / ".packsync.db").is_file(), "SQLite token DB missing"
 
-        # Bob updates sodium-options.json and pushes using his own key (with token minted BEFORE restart)!
+        # Bob updates sodium-options.json: pushing WITHOUT --pub MUST fail closed (server signed by Alice)!
         (pack1 / "config/sodium-options.json").write_text('{"quality": "ultra"}\n')
+        rpush_nopub = run(
+            [str(SRV), "push", str(pack1), "--server", base, "--key", str(key_bob),
+             "--token-env", "BOB_TOK", "--passphrase-env", "PACKSYNC_TEST_PASS"],
+            env={"BOB_TOK": bob_token}, check=False,
+        )
+        assert rpush_nopub.returncode != 0 and "--pub" in rpush_nopub.stderr, rpush_nopub.stderr
+
+        # With --pub packsync-keys.json, Bob verifies Alice's remote index and pushes cleanly!
         rpush = run(
             [str(SRV), "push", str(pack1), "--server", base, "--key", str(key_bob),
+             "--pub", str(pub_bundle),
              "--token-env", "BOB_TOK", "--passphrase-env", "PACKSYNC_TEST_PASS"],
             env={"BOB_TOK": bob_token},
         )
@@ -440,6 +449,7 @@ def main():
         assert st == 200
         r_revoked = run(
             [str(SRV), "push", str(pack1), "--server", base, "--key", str(key_bob),
+             "--pub", str(pub_bundle),
              "--token-env", "BOB_TOK", "--passphrase-env", "PACKSYNC_TEST_PASS"],
             env={"BOB_TOK": bob_token}, check=False,
         )
@@ -748,6 +758,149 @@ def main():
         assert st == 200, st
         st, _, _ = req_raw(op_anon, f"{base}/api/admin/me", headers={"Cookie": saved_cookie})
         assert st == 401, f"Stolen cookie after logout MUST be rejected with 401, got {st}"
+
+        # 13g. Strict CSP without 'unsafe-inline' in script-src on /admin & /, plus /admin/app.js auth gate
+        st, hdrs_root, _ = req_raw(op_anon, f"{base}/")
+        assert st == 200 and "'unsafe-inline'" not in hdrs_root.get("content-security-policy", "").split("script-src")[1].split(";")[0], hdrs_root
+        st, _, _ = req_raw(op_anon, f"{base}/admin/app.js")
+        assert st == 401, f"Expected 401 for unauthenticated /admin/app.js, got {st}"
+        st, hdrs_adm, _ = req_raw(op_alice, f"{base}/admin")
+        assert st == 200 and "script-src 'self';" in hdrs_adm.get("content-security-policy", ""), hdrs_adm
+        st, _, js_body = req_raw(op_alice, f"{base}/admin/app.js")
+        assert st == 200 and b"function loadAll" in js_body, st
+
+        # 13h. GC integer overflow / panic guard (grace_secs = u64::MAX must return 400, not wrap/panic!)
+        st, _, gc_ov = req_raw(
+            op_alice, f"{base}/api/admin/gc", method="POST",
+            data=json.dumps({"grace_secs": 18446744073709551615, "dry_run": True}).encode(),
+            headers={"Content-Type": "application/json", "X-CSRF-Token": csrf_alice},
+        )
+        assert st == 400 and b"exceeds maximum" in gc_ov, (st, gc_ov)
+
+        # 13i. Authentik `sub`-based key binding is enforced on CLI push tokens too!
+        srv.terminate()
+        srv.wait(timeout=5)
+        srv = start_server(data, port, pub_bundle, idp, key_bindings=f"alice-sub={alice_kid},bob-sub={bob_kid}")
+        # Mint CLI token as Alice (whose sub is alice-sub)
+        st, _, atok_b = req_raw(
+            op_alice, f"{base}/api/admin/tokens", method="POST",
+            data=json.dumps({"label": "alice-sub-bind", "ttl_mins": 15}).encode(),
+            headers={"Content-Type": "application/json", "X-CSRF-Token": csrf_alice},
+        )
+        assert st == 200, (st, atok_b)
+        alice_cli_tok = json.loads(atok_b)["token"]
+        # Try pushing with Bob's key using Alice's CLI token -> MUST fail because alice-sub is bound to alice_kid!
+        r_sub_bypass = run(
+            [str(SRV), "push", str(pack1), "--server", base, "--key", str(key_bob),
+             "--pub", str(pub_bundle),
+             "--token-env", "ALICE_TOK", "--passphrase-env", "PACKSYNC_TEST_PASS"],
+            env={"ALICE_TOK": alice_cli_tok}, check=False,
+        )
+        assert r_sub_bypass.returncode != 0 and "bound to key" in r_sub_bypass.stderr, r_sub_bypass.stderr
+
+        # 13j. Terminal escape sequences in .psunsigned `created_by` are sanitized in `sign` review
+        esc_prop = json.loads(unsigned_path.read_text())
+        esc_prop["created_by"] = "attacker\x1b[2J\x1b[H\rfake"
+        esc_prop_path = tmp / "esc_prop.psunsigned"
+        esc_prop_path.write_text(json.dumps(esc_prop))
+        esc_out = tmp / "esc_signed.psbundle"
+        r_esc = run([
+            str(SRV), "sign", str(esc_prop_path), "--key", str(key_bob), "--pub", str(pub_bundle),
+            "-o", str(esc_out), "--yes", "--passphrase-env", "PACKSYNC_TEST_PASS",
+        ])
+        assert "\x1b" not in r_esc.stdout and "\r" not in r_esc.stdout, repr(r_esc.stdout)
+
+        # 13k. `sign --push` without explicit --server MUST fail closed (refuse untrusted prop.base_url)
+        r_push_nosrv = run([
+            str(SRV), "sign", str(unsigned_path), "--key", str(key_bob), "--pub", str(pub_bundle),
+            "--push", "--token-env", "ALICE_TOK", "--yes", "--passphrase-env", "PACKSYNC_TEST_PASS",
+        ], env={"ALICE_TOK": alice_cli_tok}, check=False)
+        assert r_push_nosrv.returncode != 0 and "--server" in r_push_nosrv.stderr, r_push_nosrv.stderr
+
+        # 13l. Empty OIDC_REQUIRED_GROUP MUST fail closed at server startup
+        r_empty_grp = run([
+            str(SRV), "serve", "--data", str(data), "--listen", f"127.0.0.1:{free_port()}",
+            "--public-url", base, "--pub", str(pub_bundle),
+            "--oidc-issuer", idp.issuer, "--oidc-client-id", "c",
+            "--oidc-required-group", "", "--insecure-dev",
+        ], check=False)
+        assert r_empty_grp.returncode != 0 and "OIDC_REQUIRED_GROUP" in r_empty_grp.stderr, r_empty_grp.stderr
+
+        # 13m. Cache-Control: no-store on /api/admin/me and /auth/login
+        st, hdrs_me, _ = req_raw(op_alice, f"{base}/api/admin/me")
+        assert st == 200 and hdrs_me.get("cache-control") == "no-store", (st, hdrs_me)
+        st, hdrs_login, _ = req_raw(op_anon, f"{base}/auth/login")
+        assert st in (302, 307) and hdrs_login.get("cache-control") == "no-store", (st, hdrs_login)
+
+        # 13n. `search --server http://example.com` refuses plaintext non-loopback HTTP before sending Bearer token
+        r_http_search = run([
+            str(SRV), "search", "sodium", "--server", "http://example.com",
+            "--token-env", "ALICE_TOK",
+        ], env={"ALICE_TOK": alice_cli_tok}, check=False)
+        assert r_http_search.returncode != 0 and "non-HTTPS" in r_http_search.stderr, r_http_search.stderr
+
+        # 13o. CLI `sessions list` & `sessions revoke --user alice` immediately invalidates Alice's active session
+        r_sess_list = run([str(SRV), "sessions", "list", "--data", str(data)])
+        assert "alice" in r_sess_list.stdout, r_sess_list.stdout
+        r_sess_rev = run([str(SRV), "sessions", "revoke", "--user", "alice", "--data", str(data)])
+        assert "Revoked" in r_sess_rev.stdout, r_sess_rev.stdout
+        st, _, _ = req_raw(op_alice, f"{base}/api/admin/me")
+        assert st == 401, f"Expected 401 after CLI session revocation for alice, got {st}"
+
+        # 13p. POST /api/admin/publish rejects duplicate (pack, variant) manifests with a fresh signed index
+        dup_bundle = tmp / "dup_check.psbundle"
+        run([
+            str(SRV), "bundle", str(pack1),
+            "--base-url", base, "--server", base,
+            "--key", str(key_alice), "--pub", str(pub_bundle),
+            "--out", str(dup_bundle), "--passphrase-env", "PACKSYNC_TEST_PASS",
+        ])
+        with zipfile.ZipFile(dup_bundle, "r") as zf:
+            idx_env = json.loads(zf.read("packs/index.json"))
+            mf_env = json.loads(zf.read("packs/survival-1.21.1/full/manifest.json"))
+        dup_req = json.dumps({
+            "action": "publish",
+            "index_envelope": idx_env,
+            "manifests": [
+                {"pack": "survival-1.21.1", "variant": "full", "envelope": mf_env},
+                {"pack": "survival-1.21.1", "variant": "full", "envelope": mf_env},
+            ],
+        }).encode()
+        st, _, dup_body = req_raw(
+            op_anon, f"{base}/api/admin/publish", method="POST", data=dup_req,
+            headers={"Content-Type": "application/json", "Authorization": f"Bearer {alice_cli_tok}"},
+        )
+        assert st == 400 and b"duplicate manifest" in dup_body, (st, dup_body)
+
+        # Publish survival-1.21.1 cleanly as Alice so Java client tests can sync it
+        run([
+            str(SRV), "push", str(pack1), "--server", base, "--key", str(key_alice),
+            "--pub", str(pub_bundle), "--token-env", "ALICE_TOK",
+            "--passphrase-env", "PACKSYNC_TEST_PASS",
+        ], env={"ALICE_TOK": alice_cli_tok})
+
+        # 13q. Java client fails closed on symlinked target file and duplicate JSON keys in signed envelope
+        g_sym = tmp / "game_symlink_test"
+        (g_sym / "mods").mkdir(parents=True)
+        outside = tmp / "outside_target.jar"
+        outside.write_bytes(b"do-not-overwrite")
+        os.symlink(outside, g_sym / "mods/sodium-0.6.5.jar")
+        r_sym = run(
+            ["java", f"-Dpacksync.keys={pub_bundle}", "-jar", str(JAR),
+             "sync", f"{base}/packs/survival-1.21.1/full/manifest.json", str(g_sym)],
+            check=False,
+        )
+        assert r_sym.returncode != 0 and "SecurityViolationException" in (r_sym.stderr + r_sym.stdout), (r_sym.returncode, r_sym.stdout, r_sym.stderr)
+        assert outside.read_bytes() == b"do-not-overwrite", "symlink target was modified!"
+
+        dup_env_path = tmp / "dup_env.json"
+        raw_mf = (data / "packs/survival-1.21.1/full/manifest.json").read_text()
+        dup_env_path.write_text(raw_mf.replace('"format":', '"format": "bogus", "format":', 1))
+        r_dup_json = run(
+            ["java", f"-Dpacksync.keys={pub_bundle}", "-jar", str(JAR), "verify", str(dup_env_path)],
+            check=False,
+        )
+        assert r_dup_json.returncode != 0 and "duplicate key" in (r_dup_json.stderr + r_dup_json.stdout), (r_dup_json.stdout, r_dup_json.stderr)
 
         print("\nALL 13 OIDC + ADMIN UI + PACK BUILDER + FTS5 + KEY MGMT + SECURITY REGRESSION TESTS PASSED!")
     finally:

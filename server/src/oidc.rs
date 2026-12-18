@@ -4,7 +4,7 @@ use aes_gcm::{
 };
 use base64::{
     Engine as _,
-    engine::general_purpose::{STANDARD as B64, URL_SAFE_NO_PAD as B64URL},
+    engine::general_purpose::URL_SAFE_NO_PAD as B64URL,
 };
 use chrono::{Duration, TimeZone, Utc};
 use jsonwebtoken::{Algorithm, DecodingKey, Validation, decode, decode_header, jwk::JwkSet};
@@ -18,10 +18,13 @@ use std::fs::{self, OpenOptions};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::Duration as StdDuration;
+use std::time::{Duration as StdDuration, Instant};
 
 pub const SESSION_COOKIE: &str = "packsync_session";
 pub const OIDC_TX_COOKIE: &str = "packsync_oidc_tx";
+pub const HOST_SESSION_COOKIE: &str = "__Host-packsync_session";
+pub const HOST_OIDC_TX_COOKIE: &str = "__Host-packsync_oidc_tx";
+const JWKS_CACHE_TTL: StdDuration = StdDuration::from_secs(3600);
 
 #[derive(Debug, Clone)]
 pub struct OidcConfig {
@@ -91,12 +94,15 @@ pub struct CliTokenView {
 pub struct AuthManager {
     pub cfg: OidcConfig,
     discovery: RwLock<Option<DiscoveryDoc>>,
-    jwks: RwLock<Option<JwkSet>>,
+    jwks: RwLock<Option<(JwkSet, Instant)>>,
     db: Mutex<Connection>,
 }
 
 impl AuthManager {
     pub fn new(cfg: OidcConfig, db_path: &Path) -> Result<Arc<Self>, String> {
+        if cfg.required_group.trim().is_empty() {
+            return Err("OIDC_REQUIRED_GROUP must not be empty (failing closed)".into());
+        }
         if let Some(parent) = db_path.parent()
             && !parent.as_os_str().is_empty()
         {
@@ -120,6 +126,7 @@ impl AuthManager {
              CREATE TABLE IF NOT EXISTS cli_tokens (
                  token_hash  TEXT PRIMARY KEY,
                  id          TEXT NOT NULL UNIQUE,
+                 sub         TEXT,
                  user        TEXT NOT NULL,
                  email       TEXT,
                  groups_json TEXT NOT NULL,
@@ -146,6 +153,24 @@ impl AuthManager {
                 let _ = fs::set_permissions(sp, fs::Permissions::from_mode(0o600));
             }
         }
+        // Idempotent migration for existing DBs created before `sub` was persisted on cli_tokens
+        {
+            let mut has_sub = false;
+            if let Ok(mut stmt) = conn.prepare("PRAGMA table_info(cli_tokens)")
+                && let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(1))
+            {
+                for col in rows.flatten() {
+                    if col == "sub" {
+                        has_sub = true;
+                        break;
+                    }
+                }
+            }
+            if !has_sub {
+                conn.execute("ALTER TABLE cli_tokens ADD COLUMN sub TEXT", [])
+                    .map_err(|e| format!("migrate cli_tokens.sub: {e}"))?;
+            }
+        }
         crate::builder::init_drafts_table(&conn)?;
         crate::search::init_fts_tables(&conn)?;
 
@@ -161,6 +186,9 @@ impl AuthManager {
         if let Some(s) = secret
             && !s.is_empty()
         {
+            if s.len() < 32 {
+                eprintln!("WARNING: SESSION_SECRET is shorter than 32 characters; generate at least 32 random bytes (e.g. `openssl rand -hex 32`)");
+            }
             let mut h = Sha256::new();
             h.update(b"packsync-session-key-v1\0");
             h.update(s.as_bytes());
@@ -219,6 +247,37 @@ impl AuthManager {
         self.bound_key_for(&ident.user)
     }
 
+    /// Returns the required signing key_id for `ident`, failing closed when `PACKSYNC_KEY_BINDINGS`
+    /// is configured and the user has no matching entry.
+    pub fn required_key_for_identity(&self, ident: &AuthIdentity) -> Result<Option<&str>, String> {
+        if self.cfg.key_bindings.is_empty() {
+            return Ok(None);
+        }
+        if let Some(k) = self.bound_key_for_identity(ident) {
+            return Ok(Some(k));
+        }
+        Err(format!(
+            "user '{}' is not bound to any signing key in PACKSYNC_KEY_BINDINGS",
+            ident.user
+        ))
+    }
+
+    pub fn session_cookie_name(&self) -> &'static str {
+        if self.cfg.insecure_dev {
+            SESSION_COOKIE
+        } else {
+            HOST_SESSION_COOKIE
+        }
+    }
+
+    pub fn oidc_tx_cookie_name(&self) -> &'static str {
+        if self.cfg.insecure_dev {
+            OIDC_TX_COOKIE
+        } else {
+            HOST_OIDC_TX_COOKIE
+        }
+    }
+
     pub fn redirect_uri(&self) -> String {
         format!("{}/auth/callback", self.cfg.public_base_url.trim_end_matches('/'))
     }
@@ -226,6 +285,7 @@ impl AuthManager {
     fn http_agent() -> ureq::Agent {
         let cfg = ureq::Agent::config_builder()
             .timeout_global(Some(StdDuration::from_secs(15)))
+            .max_redirects(0)
             .build();
         ureq::Agent::new_with_config(cfg)
     }
@@ -276,7 +336,8 @@ impl AuthManager {
     fn fetch_jwks(&self, jwks_uri: &str, force_refresh: bool) -> Result<JwkSet, String> {
         if !force_refresh
             && let Ok(guard) = self.jwks.read()
-            && let Some(ref set) = *guard
+            && let Some((ref set, fetched_at)) = *guard
+            && fetched_at.elapsed() < JWKS_CACHE_TTL
         {
             return Ok(set.clone());
         }
@@ -291,7 +352,7 @@ impl AuthManager {
             .read_json()
             .map_err(|e| format!("parse JWKS ({jwks_uri}): {e}"))?;
         if let Ok(mut guard) = self.jwks.write() {
-            *guard = Some(set.clone());
+            *guard = Some((set.clone(), Instant::now()));
         }
         Ok(set)
     }
@@ -354,7 +415,7 @@ impl AuthManager {
             exp: (Utc::now() + Duration::minutes(10)).timestamp(),
         };
         let sealed = self.seal_json(b"packsync-oidc-tx", &tx)?;
-        let cookie = self.format_cookie(OIDC_TX_COOKIE, &sealed, 600);
+        let cookie = self.format_cookie(self.oidc_tx_cookie_name(), &sealed, 600);
 
         let mut auth_url = url::Url::parse(&doc.authorization_endpoint)
             .map_err(|e| format!("bad authorization_endpoint: {e}"))?;
@@ -392,12 +453,11 @@ impl AuthManager {
             ("code_verifier", &tx.code_verifier),
         ];
         let secret_owned = self.cfg.client_secret.clone();
-        let mut req = agent
+        let req = agent
             .post(&doc.token_endpoint)
             .header("Accept", "application/json");
         if let Some(ref sec) = secret_owned {
-            let basic = B64.encode(format!("{}:{sec}", self.cfg.client_id));
-            req = req.header("Authorization", &format!("Basic {basic}"));
+            // RFC 6749 §2.3.1: use a single client authentication method (client_secret_post)
             form.push(("client_secret", sec));
         }
 
@@ -443,6 +503,13 @@ impl AuthManager {
                 .call()
             && let Ok(ui_json) = ui_resp.body_mut().read_json::<Value>()
         {
+            // OIDC Core §5.3.4: UserInfo sub MUST match ID Token sub
+            if let Some(ref expected_sub) = sub {
+                let ui_sub = ui_json.get("sub").and_then(Value::as_str);
+                if ui_sub != Some(expected_sub.as_str()) {
+                    return Err("OIDC UserInfo sub mismatch with ID Token sub".into());
+                }
+            }
             groups = extract_groups(&ui_json, &self.cfg.groups_claim);
             if user.is_empty()
                 && let Some(u) = ui_json
@@ -464,8 +531,8 @@ impl AuthManager {
         if user.is_empty() {
             return Err("OIDC token missing user identity (preferred_username/email/sub)".into());
         }
-        if !self.cfg.required_group.is_empty()
-            && !groups.iter().any(|g| g == &self.cfg.required_group)
+        if self.cfg.required_group.trim().is_empty()
+            || !groups.iter().any(|g| g == &self.cfg.required_group)
         {
             return Err(format!(
                 "FORBIDDEN: user '{user}' is not a member of required Authentik group '{}'",
@@ -528,6 +595,7 @@ impl AuthManager {
             .map_err(|e| format!("construct decoding key from JWK: {e}"))?;
         let mut validation = Validation::new(alg);
         validation.validate_nbf = true;
+        validation.set_required_spec_claims(&["exp", "sub", "iss", "aud"]);
         validation.set_audience(&[self.cfg.client_id.as_str()]);
         let iss_a = doc.issuer.clone();
         let iss_b = doc.issuer.trim_end_matches('/').to_string();
@@ -553,8 +621,8 @@ impl AuthManager {
         if now_ts > sess.exp || sess.sid.is_empty() {
             return None;
         }
-        if !self.cfg.required_group.is_empty()
-            && !sess.groups.iter().any(|g| g == &self.cfg.required_group)
+        if self.cfg.required_group.trim().is_empty()
+            || !sess.groups.iter().any(|g| g == &self.cfg.required_group)
         {
             return None;
         }
@@ -608,11 +676,12 @@ impl AuthManager {
         let conn = self.db.lock().map_err(|_| "DB lock poisoned".to_string())?;
         let _ = conn.execute("DELETE FROM cli_tokens WHERE expires_at <= ?1", params![now.timestamp()]);
         conn.execute(
-            "INSERT INTO cli_tokens (token_hash, id, user, email, groups_json, label, created_at, expires_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            "INSERT INTO cli_tokens (token_hash, id, sub, user, email, groups_json, label, created_at, expires_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
             params![
                 token_hash,
                 id,
+                ident.sub,
                 ident.user,
                 ident.email,
                 groups_json,
@@ -637,28 +706,28 @@ impl AuthManager {
         let token_hash = hex::encode(Sha256::digest(bearer.as_bytes()));
         let now_ts = Utc::now().timestamp();
         let conn = self.db.lock().ok()?;
-        let row: Option<(String, Option<String>, String, i64)> = conn
+        let row: Option<(Option<String>, String, Option<String>, String, i64)> = conn
             .query_row(
-                "SELECT user, email, groups_json, expires_at FROM cli_tokens WHERE token_hash = ?1",
+                "SELECT sub, user, email, groups_json, expires_at FROM cli_tokens WHERE token_hash = ?1",
                 params![token_hash],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
             )
             .optional()
             .ok()?;
-        let (user, email, groups_json, expires_at) = row?;
+        let (sub, user, email, groups_json, expires_at) = row?;
         if expires_at <= now_ts {
             let _ = conn.execute("DELETE FROM cli_tokens WHERE token_hash = ?1", params![token_hash]);
             return None;
         }
         let groups: Vec<String> = serde_json::from_str(&groups_json).unwrap_or_default();
-        if !self.cfg.required_group.is_empty()
-            && !groups.iter().any(|g| g == &self.cfg.required_group)
+        if self.cfg.required_group.trim().is_empty()
+            || !groups.iter().any(|g| g == &self.cfg.required_group)
         {
             return None;
         }
         Some(AuthIdentity {
             sid: None,
-            sub: None,
+            sub,
             user,
             email,
             groups,
@@ -724,18 +793,26 @@ impl AuthManager {
     }
 }
 
+fn jwk_allows_signature(j: &jsonwebtoken::jwk::Jwk) -> bool {
+    j.common
+        .public_key_use
+        .as_ref()
+        .map(|u| format!("{u:?}") == "Signature")
+        .unwrap_or(true)
+}
+
 fn find_jwk(set: &JwkSet, kid: Option<&str>) -> Option<jsonwebtoken::jwk::Jwk> {
     if let Some(k) = kid {
         set.keys
             .iter()
-            .find(|j| j.common.key_id.as_deref() == Some(k))
+            .find(|j| j.common.key_id.as_deref() == Some(k) && jwk_allows_signature(j))
             .cloned()
     } else if set.keys.len() == 1 {
-        set.keys.first().cloned()
+        set.keys.first().filter(|j| jwk_allows_signature(j)).cloned()
     } else {
         set.keys
             .iter()
-            .find(|j| j.common.public_key_use.as_ref().map(|u| format!("{u:?}") == "Signature").unwrap_or(true))
+            .find(|j| jwk_allows_signature(j))
             .cloned()
     }
 }

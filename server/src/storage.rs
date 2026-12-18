@@ -226,6 +226,55 @@ pub fn list_manifests(data_dir: &Path) -> Result<Vec<(String, String, PathBuf)>,
     Ok(out)
 }
 
+pub const MIN_GC_GRACE_SECS: u64 = 3600;
+pub const MAX_GC_GRACE_SECS: u64 = 10 * 365 * 86_400; // 10 years
+
+fn parse_gc_grace(grace_secs: u64) -> Result<Duration, String> {
+    if grace_secs < MIN_GC_GRACE_SECS {
+        return Err(format!(
+            "GC grace period must be at least {MIN_GC_GRACE_SECS} seconds (1 hour)"
+        ));
+    }
+    if grace_secs > MAX_GC_GRACE_SECS {
+        return Err(format!(
+            "GC grace period exceeds maximum allowed ({MAX_GC_GRACE_SECS} seconds)"
+        ));
+    }
+    let secs = i64::try_from(grace_secs)
+        .map_err(|_| "GC grace period out of range".to_string())?;
+    Duration::try_seconds(secs).ok_or_else(|| "GC grace period out of range".to_string())
+}
+
+/// Removes stale temporary files older than `max_age_secs` from `data/tmp/`.
+pub fn cleanup_stale_tmp(data_dir: &Path, max_age_secs: u64) -> usize {
+    let tmp_dir = data_dir.join("tmp");
+    let Ok(rd) = fs::read_dir(&tmp_dir) else {
+        return 0;
+    };
+    let now = std::time::SystemTime::now();
+    let max_age = std::time::Duration::from_secs(max_age_secs);
+    let mut removed = 0usize;
+    for entry in rd.flatten() {
+        let path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        let stale = meta
+            .modified()
+            .ok()
+            .and_then(|m| now.duration_since(m).ok())
+            .map(|age| age >= max_age)
+            .unwrap_or(false);
+        if stale && fs::remove_file(&path).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
+}
+
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct GcState {
     first_unreferenced_at: BTreeMap<String, String>,
@@ -233,9 +282,7 @@ struct GcState {
 
 /// Garbage-collects blobs unreferenced by any manifest for at least `grace_secs` (minimum 3600s).
 pub fn run_gc(data_dir: &Path, grace_secs: u64, dry_run: bool) -> Result<(), String> {
-    if grace_secs < 3600 {
-        return Err("GC grace period must be at least 3600 seconds (1 hour)".into());
-    }
+    let grace = parse_gc_grace(grace_secs)?;
     let _lock = PublishLock::acquire(data_dir)?;
     let blobs_dir = data_dir.join("blobs");
     if !blobs_dir.is_dir() {
@@ -266,7 +313,6 @@ pub fn run_gc(data_dir: &Path, grace_secs: u64, dry_run: bool) -> Result<(), Str
     };
 
     let now = Utc::now();
-    let grace = Duration::seconds(grace_secs as i64);
     let mut present_blobs: HashSet<String> = HashSet::new();
     let mut to_delete: Vec<(String, PathBuf, u64)> = Vec::new();
     let mut newly_marked = 0usize;
@@ -329,6 +375,7 @@ pub fn run_gc(data_dir: &Path, grace_secs: u64, dry_run: bool) -> Result<(), Str
         fsync_dir(&blobs_dir)?;
     }
     atomic_write_json(&state_path, &state)?;
+    let _ = cleanup_stale_tmp(data_dir, MIN_GC_GRACE_SECS);
     println!(
         "GC complete: deleted {} blob(s) ({} bytes), {} newly unreferenced (grace {}s), {} still within grace period",
         to_delete.len(),
@@ -546,9 +593,7 @@ pub fn verify_data_report(
 }
 
 pub fn gc_data_report(data_dir: &Path, grace_secs: u64, dry_run: bool) -> Result<GcReport, String> {
-    if grace_secs < 3600 {
-        return Err("GC grace period must be at least 3600 seconds (1 hour)".into());
-    }
+    let grace = parse_gc_grace(grace_secs)?;
     let _lock = PublishLock::acquire(data_dir)?;
     let blobs_dir = data_dir.join("blobs");
     if !blobs_dir.is_dir() {
@@ -584,7 +629,6 @@ pub fn gc_data_report(data_dir: &Path, grace_secs: u64, dry_run: bool) -> Result
     };
 
     let now = Utc::now();
-    let grace = Duration::seconds(grace_secs as i64);
     let mut present_blobs: HashSet<String> = HashSet::new();
     let mut to_delete: Vec<(String, PathBuf, u64)> = Vec::new();
     let mut newly_marked = 0usize;
@@ -630,6 +674,7 @@ pub fn gc_data_report(data_dir: &Path, grace_secs: u64, dry_run: bool) -> Result
             fsync_dir(&blobs_dir)?;
         }
         atomic_write_json(&state_path, &state)?;
+        let _ = cleanup_stale_tmp(data_dir, MIN_GC_GRACE_SECS);
     }
 
     Ok(GcReport {
@@ -640,4 +685,20 @@ pub fn gc_data_report(data_dir: &Path, grace_secs: u64, dry_run: bool) -> Result
         newly_marked,
         waiting_in_grace: waiting,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gc_grace_rejects_underflow_and_overflow() {
+        assert!(parse_gc_grace(0).is_err());
+        assert!(parse_gc_grace(3599).is_err());
+        assert!(parse_gc_grace(3600).is_ok());
+        assert!(parse_gc_grace(86400).is_ok());
+        assert!(parse_gc_grace(u64::MAX).is_err());
+        assert!(parse_gc_grace((i64::MAX as u64) + 1).is_err());
+        assert!(parse_gc_grace(10_000_000_000_000_000).is_err());
+    }
 }

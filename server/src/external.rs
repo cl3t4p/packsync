@@ -67,7 +67,7 @@ fn modrinth_lookup(files: &[PathBuf]) -> (HashMap<PathBuf, String>, Vec<String>)
                                     .and_then(|h| h.get("sha512"))
                                     .and_then(Value::as_str)
                                     .unwrap_or("");
-                                if url.starts_with("https://")
+                                if url.starts_with("https://cdn.modrinth.com/")
                                     && let Some(paths) = by_hash.get(sha512)
                                 {
                                     for p in paths {

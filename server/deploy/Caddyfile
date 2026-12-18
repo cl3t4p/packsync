@@ -9,6 +9,18 @@ packs.nocturn9x.space {
         -Server
     }
 
+    # Enforce request body limits (large streaming uploads scoped to upload paths only)
+    @large_upload path_regexp ^/api/admin/(blobs/[0-9a-f]{64}|bundle/(preview|apply)|drafts/upload)$
+    request_body @large_upload {
+        max_size 2GB
+    }
+    @default_body not path_regexp ^/api/admin/(blobs/[0-9a-f]{64}|bundle/(preview|apply)|drafts/upload)$
+    request_body @default_body {
+        max_size 2MB
+    }
+
+    # Note: for internet-facing deployments, add caddy-ratelimit on /auth/* and /api/admin/*
+    # (or use server/deploy/nginx.conf which includes built-in limit_req_zone rules).
     reverse_proxy 127.0.0.1:8080 {
         flush_interval -1
     }

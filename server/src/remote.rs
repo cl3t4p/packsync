@@ -12,7 +12,7 @@ use crate::publish::{
     iso_now_plus_days, read_existing_index, read_existing_manifest,
 };
 use crate::storage::{
-    AuditLogEntry, PublishLock, append_audit_log, atomic_write_bytes, atomic_write_json, fsync_dir,
+    AuditLogEntry, PublishLock, append_audit_log, atomic_write_json, fsync_dir,
     sha256_file,
 };
 use crate::validate::{
@@ -111,8 +111,8 @@ struct VerifiedBundle {
     manifests: Vec<(String, String, SignedEnvelope, ManifestPayload, String)>,
     /// Verified blob zip entry names & sizes: (sha256, zip_entry_name)
     blob_entries: Vec<(String, String)>,
-    /// Verified auxiliary files (mrpack, prism.zip, packsync-installer.jar): (rel_dest_path, zip_entry_name)
-    aux_entries: Vec<(PathBuf, String)>,
+    /// Verified auxiliary files (mrpack, prism.zip, packsync-installer.jar): (rel_dest_path, zip_entry_name, expected_sha256)
+    aux_entries: Vec<(PathBuf, String, String)>,
     preview: ReleasePreview,
 }
 
@@ -494,10 +494,38 @@ fn verify_bundle_reader<R: Read + Seek>(
         );
         validate_manifest_payload(&pack, &variant, &payload, old.as_ref())?;
 
-        // Check every local blob referenced by this manifest exists in bundle OR data/blobs/
+        // Ensure every manifest is listed in signed packs/index.json with matching file count & total bytes
+        let idx_v = index_payload
+            .packs
+            .iter()
+            .find(|p| p.name == pack)
+            .and_then(|p| p.variants.get(&variant))
+            .ok_or_else(|| {
+                format!("{pack}/{variant}: manifest is not listed in signed packs/index.json")
+            })?;
+        let manifest_total_bytes: u64 = payload.files.iter().map(|e| e.size).sum();
+        if idx_v.files != payload.files.len() || idx_v.bytes != manifest_total_bytes {
+            return Err(format!(
+                "{pack}/{variant}: signed packs/index.json counts ({} files / {} bytes) do not match manifest ({} files / {} bytes)",
+                idx_v.files, idx_v.bytes, payload.files.len(), manifest_total_bytes
+            ));
+        }
+
+        // Check every local blob referenced by this manifest exists in bundle OR data/blobs/ with matching size
         for f in &payload.files {
             if f.url.ends_with(&format!("/files/{}", f.sha256)) {
-                if blobs_dir.join(&f.sha256).is_file() {
+                let disk_path = blobs_dir.join(&f.sha256);
+                if let Ok(meta) = fs::metadata(&disk_path)
+                    && meta.is_file()
+                {
+                    if meta.len() != f.size {
+                        return Err(format!(
+                            "{pack}/{variant}: existing blob {} size mismatch on disk ({} != manifest {})",
+                            f.sha256,
+                            meta.len(),
+                            f.size
+                        ));
+                    }
                     reused_set.insert(f.sha256.clone());
                 } else if let Some(&bsz) = blob_sizes.get(&f.sha256) {
                     if bsz != f.size {
@@ -555,7 +583,7 @@ fn verify_bundle_reader<R: Read + Seek>(
                     ));
                 }
                 has_installer_jar = true;
-                aux_entries.push((dest_rel, zip_name));
+                aux_entries.push((dest_rel, zip_name, actual_sha));
             }
             Some((pack, variant, fname)) => {
                 if !signed_variants.contains(&(pack.clone(), variant.clone())) {
@@ -589,7 +617,7 @@ fn verify_bundle_reader<R: Read + Seek>(
                     ));
                 }
                 launcher_bundles += 1;
-                aux_entries.push((dest_rel, zip_name));
+                aux_entries.push((dest_rel, zip_name, actual_sha));
             }
         }
     }
@@ -723,13 +751,48 @@ fn apply_bundle_reader<R: Read + Seek>(
         fsync_dir(&blobs_dir)?;
     }
 
-    // 2. Write cryptographically verified auxiliary files (launcher bundles & installer jar)
-    for (rel, zip_name) in &verified.aux_entries {
-        let entry = z
+    // 2. Stream cryptographically verified auxiliary files (launcher bundles & installer jar) without buffering in RAM
+    for (rel, zip_name, expected_sha) in &verified.aux_entries {
+        let dest = data_dir.join(rel);
+        let parent = dest
+            .parent()
+            .ok_or_else(|| format!("aux destination {} has no parent", dest.display()))?;
+        fs::create_dir_all(parent).map_err(|e| format!("create dir {}: {e}", parent.display()))?;
+        let mut entry = z
             .by_name(zip_name)
             .map_err(|e| format!("re-open '{zip_name}': {e}"))?;
-        let bytes = read_limited_bytes(entry, MAX_BLOB_ENTRY_BYTES, zip_name)?;
-        atomic_write_bytes(&data_dir.join(rel), &bytes)?;
+        let mut tmp = tempfile::Builder::new()
+            .prefix(".aux-")
+            .tempfile_in(parent)
+            .map_err(|e| format!("create temp aux file: {e}"))?;
+        let mut hasher = Sha256::new();
+        let mut buf = [0u8; 64 * 1024];
+        let mut written = 0u64;
+        loop {
+            let n = entry
+                .read(&mut buf)
+                .map_err(|e| format!("read '{zip_name}': {e}"))?;
+            if n == 0 {
+                break;
+            }
+            written += n as u64;
+            if written > MAX_BLOB_ENTRY_BYTES {
+                return Err(format!("aux file '{zip_name}' exceeded size limit during extract"));
+            }
+            hasher.update(&buf[..n]);
+            tmp.write_all(&buf[..n])
+                .map_err(|e| format!("write aux '{zip_name}': {e}"))?;
+        }
+        let actual = hex::encode(hasher.finalize());
+        if !actual.eq_ignore_ascii_case(expected_sha) {
+            return Err(format!("aux file '{zip_name}' hash mismatch on extract ({actual})"));
+        }
+        tmp.as_file()
+            .sync_all()
+            .map_err(|e| format!("fsync aux '{zip_name}': {e}"))?;
+        tmp.persist(&dest)
+            .map_err(|e| format!("atomic rename aux to {}: {}", dest.display(), e.error))?;
+        fsync_dir(parent)?;
     }
 
     // 3. Write signed manifests atomically
@@ -880,10 +943,14 @@ pub fn apply_commit_request(
     let mut key_ids = BTreeSet::new();
     key_ids.insert(index_key_id.clone());
     let mut reused_blobs = HashSet::new();
+    let mut seen_variants: HashSet<(String, String)> = HashSet::new();
 
     for m in req.manifests {
         if !PACK_RE.is_match(&m.pack) || !VARIANT_RE.is_match(&m.variant) {
             return Err(format!("invalid pack/variant '{}/{}'", m.pack, m.variant));
+        }
+        if !seen_variants.insert((m.pack.clone(), m.variant.clone())) {
+            return Err(format!("duplicate manifest entry for '{}/{}'", m.pack, m.variant));
         }
         let (pbytes, kid) =
             verify_envelope_for_key(&m.envelope, CTX_MANIFEST, trusted_keys, required_key_id)
@@ -894,6 +961,21 @@ pub fn apply_commit_request(
             &packs_dir.join(&m.pack).join(&m.variant).join("manifest.json"),
         );
         validate_manifest_payload(&m.pack, &m.variant, &payload, old.as_ref())?;
+        let idx_v = index_payload
+            .packs
+            .iter()
+            .find(|p| p.name == m.pack)
+            .and_then(|p| p.variants.get(&m.variant))
+            .ok_or_else(|| {
+                format!("{}/{}: manifest is not listed in signed packs/index.json", m.pack, m.variant)
+            })?;
+        let manifest_total_bytes: u64 = payload.files.iter().map(|e| e.size).sum();
+        if idx_v.files != payload.files.len() || idx_v.bytes != manifest_total_bytes {
+            return Err(format!(
+                "{}/{}: signed packs/index.json counts ({} files / {} bytes) do not match manifest ({} files / {} bytes)",
+                m.pack, m.variant, idx_v.files, idx_v.bytes, payload.files.len(), manifest_total_bytes
+            ));
+        }
 
         for f in &payload.files {
             if f.url.ends_with(&format!("/files/{}", f.sha256)) {
@@ -1025,6 +1107,7 @@ fn remote_agent() -> ureq::Agent {
     let cfg = ureq::Agent::config_builder()
         .timeout_global(Some(Duration::from_secs(120)))
         .http_status_as_error(false)
+        .max_redirects(0)
         .build();
     ureq::Agent::new_with_config(cfg)
 }
@@ -1041,16 +1124,18 @@ fn verify_remote_envelope(
             .map_err(|e| format!("remote {what} signature INVALID against --pub trusted keys: {e}"))?;
         return Ok(bytes);
     }
-    if !fallback_keys.is_empty()
-        && let Ok((bytes, _kid)) = verify_envelope(env, ctx, fallback_keys)
-    {
-        return Ok(bytes);
+    if !fallback_keys.is_empty() {
+        return verify_envelope(env, ctx, fallback_keys)
+            .map(|(bytes, _kid)| bytes)
+            .map_err(|e| {
+                format!(
+                    "remote {what} signature could not be verified with your local signing key ({e});                      pass --pub packsync-keys.json to verify multi-maintainer releases                      (refusing to merge/sign unverified remote state)"
+                )
+            });
     }
-    eprintln!(
-        "  SECURITY WARNING: remote {what} could not be verified with local key alone; pass --pub packsync-keys.json to enforce signature verification!"
-    );
-    base64::Engine::decode(&base64::engine::general_purpose::STANDARD, &env.payload_b64)
-        .map_err(|e| format!("decode remote {what} payload: {e}"))
+    Err(format!(
+        "cannot verify remote {what}: no trusted public keys available (pass --pub packsync-keys.json)"
+    ))
 }
 
 fn fetch_remote_index(
@@ -1190,12 +1275,16 @@ fn prepare_offline_release(
     index_expires_days: Option<u64>,
 ) -> Result<PreparedOfflineRelease, String> {
     let public_url = validate_public_base_url(public_base_url, insecure_dev)?;
+    let validated_server = match server_url {
+        Some(srv) => Some(validate_public_base_url(srv, insecure_dev)?),
+        None => None,
+    };
     if sources.is_empty() {
         return Err("at least one pack source folder is required".into());
     }
     let agent = remote_agent();
     let fallback_pks = signer_public_keys(signers);
-    let remote_index = if let Some(srv) = server_url {
+    let remote_index = if let Some(ref srv) = validated_server {
         fetch_remote_index(&agent, srv, trusted_keys, &fallback_pks)?
     } else {
         None
@@ -1617,14 +1706,15 @@ pub struct PushOptions<'a> {
 }
 
 pub fn run_push(opts: PushOptions<'_>) -> Result<(), String> {
+    let server_url = validate_public_base_url(&opts.server_url, opts.insecure_dev)?;
     let base = opts
         .public_base_url
         .as_deref()
-        .unwrap_or(&opts.server_url);
+        .unwrap_or(&server_url);
     let prep = prepare_offline_release(
         &opts.sources,
         base,
-        Some(&opts.server_url),
+        Some(&server_url),
         &opts.signers,
         opts.trusted_keys.as_deref(),
         None,
@@ -1634,7 +1724,7 @@ pub fn run_push(opts: PushOptions<'_>) -> Result<(), String> {
 
     let agent = remote_agent();
     let hashes: Vec<String> = prep.local_blobs.keys().cloned().collect();
-    let missing = check_remote_missing_blobs(&agent, &opts.server_url, &opts.token, &hashes)?;
+    let missing = check_remote_missing_blobs(&agent, &server_url, &opts.token, &hashes)?;
     println!(
         "Uploading {} missing blob(s) ({} already on server)...",
         missing.len(),
@@ -1652,7 +1742,7 @@ pub fn run_push(opts: PushOptions<'_>) -> Result<(), String> {
         .map(|(sha, path)| {
             let url = format!(
                 "{}/api/admin/blobs/{sha}",
-                opts.server_url.trim_end_matches('/')
+                server_url.trim_end_matches('/')
             );
             let bytes = fs::read(path).map_err(|e| format!("read {}: {e}", path.display()))?;
             let mut resp = remote_agent()
@@ -1687,7 +1777,7 @@ pub fn run_push(opts: PushOptions<'_>) -> Result<(), String> {
         removed_packs: Vec::new(),
     };
 
-    let commit_url = format!("{}/api/admin/publish", opts.server_url.trim_end_matches('/'));
+    let commit_url = format!("{}/api/admin/publish", server_url.trim_end_matches('/'));
     let mut resp = agent
         .post(&commit_url)
         .header("Authorization", &format!("Bearer {}", opts.token))

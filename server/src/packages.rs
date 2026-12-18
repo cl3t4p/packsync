@@ -210,6 +210,9 @@ pub fn write_installer_jar(dest: &Path, client_jar: &Path, public_url: &str) -> 
     })
 }
 
+pub const INDEX_HTML_SCRIPT: &str = "(function(){try{var t=localStorage.getItem('packsync_theme');if(t==='light'||t==='dark')document.documentElement.setAttribute('data-theme',t);}catch(e){}function syncThemeBtn(){var b=document.getElementById('themeBtn');if(b)b.textContent=document.documentElement.getAttribute('data-theme')==='light'?'Dark mode':'Light mode';}function toggleTheme(){var next=document.documentElement.getAttribute('data-theme')==='light'?'dark':'light';document.documentElement.setAttribute('data-theme',next);try{localStorage.setItem('packsync_theme',next);}catch(e){}syncThemeBtn();}syncThemeBtn();var tb=document.getElementById('themeBtn');if(tb)tb.addEventListener('click',toggleTheme);function toast(msg,kind){var t=document.getElementById('toast');t.textContent=msg;t.className='toast '+(kind||'ok');t.style.display='block';clearTimeout(window._tt);window._tt=setTimeout(function(){t.style.display='none';},kind==='err'?4200:2400);}async function copyText(txt,label,btn){var ok=false,err='';try{if(navigator.clipboard&&window.isSecureContext){await navigator.clipboard.writeText(txt);ok=true;}}catch(e){err=e&&e.message?e.message:String(e);}if(!ok){try{var ta=document.createElement('textarea');ta.value=txt;ta.setAttribute('readonly','');ta.style.position='fixed';ta.style.top='-9999px';document.body.appendChild(ta);ta.focus();ta.select();ok=document.execCommand('copy');document.body.removeChild(ta);if(!ok)err=err||'clipboard write blocked';}catch(e){err=e&&e.message?e.message:String(e);}}if(ok){toast(label||'Copied to clipboard','ok');if(btn){var o=btn.dataset.orig||btn.textContent;btn.dataset.orig=o;btn.textContent='✓ Copied';clearTimeout(btn._ct);btn._ct=setTimeout(function(){btn.textContent=o;},1600);}}else{toast('Failed to copy: '+(err||'unknown error'),'err');}}document.addEventListener('click',function(e){var b=e.target.closest('[data-copy]');if(!b)return;copyText(b.dataset.copy,b.dataset.copyLabel,b);});})();";
+pub const INDEX_HTML_SCRIPT_CSP_HASH: &str = "'sha256-A0oqgUT8OHzEQt2kCEe4TdQeWSeVZK8F/bxuFMB+c8s='";
+
 pub fn escape_html(s: &str) -> String {
     s.replace('&', "&amp;")
         .replace('<', "&lt;")
@@ -356,23 +359,15 @@ pub fn write_index_html(dest: &Path, index_inner: &Value, key_ids: &[String]) ->
          .toast{{position:fixed;bottom:1.2rem;right:1.2rem;background:var(--surface-2);border:1px solid var(--accent);color:var(--text);padding:.7rem 1.05rem;border-radius:9px;font-size:.86rem;font-weight:600;box-shadow:0 10px 28px rgba(0,0,0,.45);display:none;z-index:60}}\
          .toast.ok{{border-color:var(--green);color:var(--green)}}.toast.err{{border-color:var(--red);color:var(--red)}}\
          </style>\
-         <script>(function(){{try{{var t=localStorage.getItem('packsync_theme');if(t==='light'||t==='dark')document.documentElement.setAttribute('data-theme',t);}}catch(e){{}}}})();</script>\
          </head><body>\
          <header><div class='bar'><span class='brand'>packsync</span>\
          <div class='top-actions'><a class='btn sm' href='/packs/index.json'>index.json</a>\
-         <button type='button' id='themeBtn' class='btn sm' onclick='toggleTheme()'>Light mode</button></div></div></header>\
+         <button type='button' id='themeBtn' class='btn sm'>Light mode</button></div></div></header>\
          <main>{installer_banner}\
          <p class='muted' style='margin:0 0 1rem'>Or install manually: add the JVM argument for your pack &amp; variant to your Minecraft launcher, or import a launcher bundle.</p>\
          {cards}{key_footer}</main>\
          <div id='toast' class='toast'></div>\
-         <script>\
-         function syncThemeBtn(){{var b=document.getElementById('themeBtn');if(b)b.textContent=document.documentElement.getAttribute('data-theme')==='light'?'Dark mode':'Light mode';}}\
-         function toggleTheme(){{var next=document.documentElement.getAttribute('data-theme')==='light'?'dark':'light';document.documentElement.setAttribute('data-theme',next);try{{localStorage.setItem('packsync_theme',next);}}catch(e){{}}syncThemeBtn();}}\
-         syncThemeBtn();\
-         function toast(msg,kind){{var t=document.getElementById('toast');t.textContent=msg;t.className='toast '+(kind||'ok');t.style.display='block';clearTimeout(window._tt);window._tt=setTimeout(function(){{t.style.display='none';}},kind==='err'?4200:2400);}}\
-         async function copyText(txt,label,btn){{var ok=false,err='';try{{if(navigator.clipboard&&window.isSecureContext){{await navigator.clipboard.writeText(txt);ok=true;}}}}catch(e){{err=e&&e.message?e.message:String(e);}}if(!ok){{try{{var ta=document.createElement('textarea');ta.value=txt;ta.setAttribute('readonly','');ta.style.position='fixed';ta.style.top='-9999px';document.body.appendChild(ta);ta.focus();ta.select();ok=document.execCommand('copy');document.body.removeChild(ta);if(!ok)err=err||'clipboard write blocked';}}catch(e){{err=e&&e.message?e.message:String(e);}}}}if(ok){{toast(label||'Copied to clipboard','ok');if(btn){{var o=btn.dataset.orig||btn.textContent;btn.dataset.orig=o;btn.textContent='✓ Copied';clearTimeout(btn._ct);btn._ct=setTimeout(function(){{btn.textContent=o;}},1600);}}}}else{{toast('Failed to copy: '+(err||'unknown error'),'err');}}}}\
-         document.addEventListener('click',function(e){{var b=e.target.closest('[data-copy]');if(!b)return;copyText(b.dataset.copy,b.dataset.copyLabel,b);}});\
-         </script></body></html>\n"
+         <script>{INDEX_HTML_SCRIPT}</script></body></html>\n"
     );
     atomic_write_bytes(dest, html.as_bytes())
 }

@@ -154,9 +154,20 @@ public final class Installer {
         return packs;
     }
 
+    private static String canonicalIndexKey(URI uri) {
+        URI n = uri.normalize();
+        String scheme = n.getScheme() == null ? "" : n.getScheme().toLowerCase(Locale.ROOT);
+        String host = n.getHost() == null ? "" : n.getHost().toLowerCase(Locale.ROOT);
+        int port = n.getPort();
+        boolean defaultPort = (scheme.equals("https") && port == 443) || (scheme.equals("http") && port == 80);
+        String portPart = (port > 0 && !defaultPort) ? (":" + port) : "";
+        String path = n.getRawPath() == null ? "" : n.getRawPath();
+        return scheme + "://" + host + portPart + path;
+    }
+
     @SuppressWarnings("unchecked")
     private static void checkIndexRevisionAntiRollback(URI indexUri, long revision) throws SecurityViolationException {
-        String key = indexUri.normalize().toString();
+        String key = canonicalIndexKey(indexUri);
         Path stateFile = Path.of(System.getProperty("user.home"), ".packsync", "index-revisions.json");
         Map<String, Object> revs = new LinkedHashMap<>();
         try {
@@ -269,15 +280,16 @@ public final class Installer {
             for (ZipEntry e : entries) {
                 String name = e.getName().replace('\\', '/');
                 if (!name.contains("/") && name.toLowerCase(Locale.ROOT).endsWith(".jar")) name = "mods/" + name;
-                Path out = root.resolve(name).normalize();
-                if (!out.startsWith(root) || out.equals(root) || name.startsWith("/") || name.contains(":"))
-                    throw new IOException("Unsafe path in " + zip.getFileName() + ": " + e.getName());
-                String relPosix = root.relativize(out).toString().replace('\\', '/');
-                String firstSeg = relPosix.split("/", 2)[0];
-                if (firstSeg.equalsIgnoreCase(".packsync")) {
-                    throw new IOException("Reserved .packsync path in " + zip.getFileName() + ": " + e.getName());
+                Path out;
+                try {
+                    out = Sync.resolveSafeUnder(root, name);
+                } catch (IllegalArgumentException ex) {
+                    throw new IOException("Unsafe path in " + zip.getFileName() + ": " + e.getName() + " (" + ex.getMessage() + ")");
                 }
+                String relPosix = root.relativize(out).toString().replace('\\', '/');
+                Sync.assertNoSymlinkUnderRoot(root, out);
                 Files.createDirectories(out.getParent());
+                Sync.assertNoSymlinkUnderRoot(root, out);
                 Path tmp = out.resolveSibling(out.getFileName() + ".packsync-tmp");
                 long entryBytes = 0L;
                 try (InputStream in = z.getInputStream(e);
@@ -305,8 +317,13 @@ public final class Installer {
             java.util.Set<String> now = new java.util.HashSet<>(written);
             for (String old : Files.readAllLines(list, StandardCharsets.UTF_8)) {
                 if (old.isBlank() || now.contains(old)) continue;
-                Path f = root.resolve(old).normalize();
-                if (f.startsWith(root) && Files.deleteIfExists(f)) l.log("Removed " + old + " (no longer in the pack)");
+                try {
+                    Path f = Sync.resolveSafeUnder(root, old);
+                    Sync.assertNoSymlinkUnderRoot(root, f);
+                    if (Files.deleteIfExists(f)) l.log("Removed " + old + " (no longer in the pack)");
+                } catch (SecurityViolationException ex) {
+                    throw ex;
+                } catch (IllegalArgumentException | IOException ignored) { }
             }
         }
         Files.createDirectories(list.getParent());
