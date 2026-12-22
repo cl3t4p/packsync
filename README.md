@@ -22,7 +22,9 @@ On every launch it:
 2. **Checks the local files** against it.
 3. **Downloads what is missing or different** to `.packsync/downloads/` and verifies each hash there.
 4. **Applies the update** once every download is verified: it replaces the game's files and deletes the ones it
-   installed earlier that are no longer listed. If a download fails, the old files stay.
+   installed earlier that are no longer listed. It is all or nothing: if a download or a replacement fails, the old
+   files stay, and an update that was interrupted halfway is undone on the next launch. A folder that has to become a
+   file is only removed if everything in it belongs to the pack.
 5. **Starts the game.** If something failed, it asks whether to start anyway.
 
 ## Install
@@ -35,7 +37,7 @@ Minecraft Launcher or Prism Launcher, and press **Install**. If the pack is alre
 
 | Optional JVM argument | Effect |
 |---|---|
-| `-Dpacksync.required=true` | Don't start the game if the sync fails |
+| `-Dpacksync.required=true` | Don't start the game if the sync fails or no address is set |
 | `-Dpacksync.ui=false` | No progress window |
 | `-Dpacksync.gameDir=<dir>` | Override the detected game directory |
 
@@ -60,7 +62,7 @@ The log is in `.packsync/packsync.log` inside the game directory.
 |---|---|---|
 | `files[].path` | yes | Where the file goes, inside the game directory |
 | `files[].sha256` | yes | SHA-256 of the file |
-| `files[].url` | no | Where to download it. Default: `path`, relative to the manifest |
+| `files[].url` | no | Where to download it. Default: `path`, relative to the manifest, after redirects |
 | `clean` | no | List of folders where every `.jar` not in `files` is **deleted**, including mods players added |
 
 Files in the pack are restored on every launch, so leave out `options.txt` and configs that players change.
@@ -72,6 +74,10 @@ java -jar packsync.jar generate <folder> --include mods --include config   # wri
 java -jar packsync.jar sync <manifest-url> <folder>                        # sync a folder without the game
 java -jar packsync.jar hash <file>...                                      # print SHA-256
 ```
+
+`generate` stops, and keeps the previous manifest, if an included folder doesn't exist, if clients would reject the
+manifest, or if there are no files. To publish an empty pack on purpose, which makes clients delete everything they
+installed from it, add `--allow-empty`.
 
 ## Build
 

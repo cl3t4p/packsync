@@ -38,16 +38,27 @@ final class Http {
 
     private Http() {}
 
+    /** What was downloaded, and the address it came from after redirects. */
+    record Document(URI uri, byte[] body) {}
+
     static byte[] get(URI uri, long maxBytes, int maxSeconds) throws IOException {
-        try (InputStream in = open(uri, maxBytes, maxSeconds)) {
-            return in.readAllBytes();
+        return fetch(uri, maxBytes, maxSeconds).body();
+    }
+
+    static Document fetch(URI uri, long maxBytes, int maxSeconds) throws IOException {
+        try (Limited in = connect(uri, maxBytes, maxSeconds)) {
+            return new Document(in.source, in.readAllBytes());
         }
     }
 
     /** Reading fails after maxBytes or maxSeconds, or when the server stops sending. */
     static InputStream open(URI uri, long maxBytes, int maxSeconds) throws IOException {
+        return connect(uri, maxBytes, maxSeconds);
+    }
+
+    private static Limited connect(URI uri, long maxBytes, int maxSeconds) throws IOException {
         String scheme = uri.getScheme() == null ? "" : uri.getScheme().toLowerCase(Locale.ROOT);
-        if (scheme.equals("file")) return new Limited(Files.newInputStream(Path.of(uri)), uri, maxBytes, 0);
+        if (scheme.equals("file")) return new Limited(Files.newInputStream(Path.of(uri)), uri, uri, maxBytes, 0);
         if (!scheme.equals("http") && !scheme.equals("https")) throw new IOException("Unsupported URL scheme: " + uri);
         HttpRequest req = HttpRequest.newBuilder(uri)
                 .timeout(Duration.ofSeconds(60)) // only until the headers arrive
@@ -65,12 +76,14 @@ final class Http {
             resp.body().close();
             throw new IOException("HTTP " + resp.statusCode() + " for " + uri);
         }
-        return new Limited(resp.body(), uri, maxBytes, maxSeconds);
+        return new Limited(resp.body(), uri, resp.uri(), maxBytes, maxSeconds);
     }
 
     private static final class Limited extends InputStream {
         private final InputStream in;
         private final URI uri;
+        /** uri after redirects. */
+        final URI source;
         private final long maxBytes;
         private final AtomicLong received = new AtomicLong();
         private final ScheduledFuture<?> stall, deadline;
@@ -78,9 +91,10 @@ final class Http {
         private long lastReceived;
 
         /** maxSeconds 0: a local file, no time limits. */
-        Limited(InputStream in, URI uri, long maxBytes, int maxSeconds) {
+        Limited(InputStream in, URI uri, URI source, long maxBytes, int maxSeconds) {
             this.in = in;
             this.uri = uri;
+            this.source = source;
             this.maxBytes = maxBytes;
             if (maxSeconds == 0) {
                 stall = deadline = null;

@@ -13,7 +13,8 @@ What a server must provide for the packsync client. [`testserver/`](testserver/R
 
 - Use **HTTPS**. Plain `http://` is only for testing on your own PC or LAN.
 - Answer with status `200`. The client treats any other final status as a failure and never sends `Range`.
-- Redirects are followed, except from https to http.
+- Redirects are followed, except from https to http. If the manifest's address redirects, relative file URLs start
+  from the final address, so keep the files next to the manifest it leads to.
 - Files must be readable without a login.
 - Return `404` unless the hash matches `^[0-9a-f]{64}$`, and check it before touching the filesystem.
 
@@ -22,7 +23,7 @@ The client downloads up to 8 files at once and tries each one 3 times. It gives 
 - a manifest or index over 16 MiB, or that takes more than 2 minutes
 - a file larger than its `size`, or that takes more than 30 minutes
 - any download that sends less than 16 KiB in 30 seconds
-- JSON that isn't strictly valid, repeats a key, or is nested more than 64 levels deep
+- JSON that isn't strictly valid or isn't UTF-8, repeats a key, or is nested more than 64 levels deep
 - a manifest over plain `http://`, unless it is sealed or on your own PC or LAN
 
 ## 2. Manifest
@@ -59,7 +60,7 @@ Unknown keys are ignored with a warning. Any other mistake makes the client reje
 
 - Relative, with `/` as separator. No `\`, no `:`, and no empty, `.` or `..` segments.
 - Not inside `.packsync`.
-- Unique, ignoring case.
+- Unique, ignoring case. A path can't also be the folder of another one, such as `mods/a` and `mods/a/b.jar`.
 - Valid on Windows: no `<>"|?*`, no segment ending in a dot or space, no reserved names such as `CON` or `NUL`. The
   client doesn't check this rule, so the server must.
 

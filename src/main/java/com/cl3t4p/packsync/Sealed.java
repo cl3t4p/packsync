@@ -3,6 +3,8 @@ package com.cl3t4p.packsync;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.nio.ByteBuffer;
+import java.nio.charset.CharacterCodingException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.FileAlreadyExistsException;
 import java.nio.file.Files;
@@ -59,7 +61,13 @@ final class Sealed {
 
     /** Parses a downloaded manifest, first decrypting it and checking its signature if this jar has keys. */
     static Map<String, Object> read(byte[] body) throws IOException {
-        String text = new String(body, StandardCharsets.UTF_8);
+        String text;
+        try {
+            // unlike new String(), this fails on malformed input instead of replacing it
+            text = StandardCharsets.UTF_8.newDecoder().decode(ByteBuffer.wrap(body)).toString();
+        } catch (CharacterCodingException e) {
+            throw new IOException("Invalid manifest: it is not valid UTF-8 text", e);
+        }
         try {
             if (required()) return Json.parseObject(open(text, Settings.get("publicKey"), Settings.get("encryptionKey")));
             Map<String, Object> m = Json.parseObject(text);

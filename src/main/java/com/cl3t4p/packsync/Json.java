@@ -2,6 +2,8 @@ package com.cl3t4p.packsync;
 
 import java.io.IOException;
 import java.io.StringReader;
+import java.math.BigDecimal;
+import java.math.BigInteger;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -65,7 +67,10 @@ public final class Json {
                 try {
                     return Long.parseLong(n);
                 } catch (NumberFormatException e) {
-                    return Double.parseDouble(n);
+                    if (n.indexOf('.') < 0 && n.indexOf('e') < 0 && n.indexOf('E') < 0) {
+                        return new BigInteger(n);
+                    }
+                    return new BigDecimal(n);
                 }
             }
             default: throw new IllegalArgumentException("JSON ends unexpectedly");
@@ -84,7 +89,13 @@ public final class Json {
     private static void write(StringBuilder b, Object v, int ind) {
         if (v == null) b.append("null");
         else if (v instanceof String) quote(b, (String) v);
-        else if (v instanceof Number || v instanceof Boolean) b.append(v);
+        else if ((v instanceof Double d && !Double.isFinite(d))
+                || (v instanceof Float f && !Float.isFinite(f))) {
+            throw new IllegalArgumentException("JSON numbers must be finite");
+        } else if (v instanceof BigDecimal decimal && decimal.scale() == 0) {
+            // Keep decimal values distinct from integer-only manifest fields on reparse.
+            b.append(decimal).append(".0");
+        } else if (v instanceof Number || v instanceof Boolean) b.append(v);
         else if (v instanceof Map) {
             Map<?, ?> m = (Map<?, ?>) v;
             if (m.isEmpty()) { b.append("{}"); return; }

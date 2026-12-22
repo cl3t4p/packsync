@@ -65,13 +65,18 @@ public final class ProgressUi implements Sync.Listener, AutoCloseable {
         });
     }
 
+    /** For dialogs: Swing renders a line that starts with this tag as HTML, and errors can quote what a server sent. */
+    static String plain(String message) {
+        return message.replaceAll("(?i)<html>", "< html>");
+    }
+
     /** Asks whether to start the game anyway. Returns true if there is no UI. */
     public boolean askContinue(String message) {
         if (frame == null) return true;
         AtomicBoolean answer = new AtomicBoolean(true);
         try {
             SwingUtilities.invokeAndWait(() -> answer.set(JOptionPane.showConfirmDialog(frame,
-                    message + "\n\nStart the game anyway?", "Mod sync problem",
+                    plain(message) + "\n\nStart the game anyway?", "Mod sync problem",
                     JOptionPane.YES_NO_OPTION, JOptionPane.WARNING_MESSAGE) == JOptionPane.YES_OPTION));
         } catch (Exception ignored) {
         }
@@ -81,7 +86,7 @@ public final class ProgressUi implements Sync.Listener, AutoCloseable {
     public void showError(String message) {
         if (frame == null) return;
         try {
-            SwingUtilities.invokeAndWait(() -> JOptionPane.showMessageDialog(frame, message,
+            SwingUtilities.invokeAndWait(() -> JOptionPane.showMessageDialog(frame, plain(message),
                     "Mod sync failed", JOptionPane.ERROR_MESSAGE));
         } catch (Exception ignored) {
         }

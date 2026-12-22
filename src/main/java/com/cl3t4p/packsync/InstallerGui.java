@@ -202,7 +202,7 @@ public final class InstallerGui {
                 });
             } catch (Exception | Error ex) {
                 SwingUtilities.invokeLater(() -> {
-                    status.setText("Could not load packs: " + ex.getMessage());
+                    status.setText(ProgressUi.plain(s + " failed because " + Agent.reason(ex) + "."));
                     append("Could not load " + s + ": " + ex);
                     setBusy(false);
                 });
@@ -339,7 +339,7 @@ public final class InstallerGui {
             o.minecraftDir = Path.of(mcDir.getText().trim());
             o.gameDir = Path.of(gameDir.getText().trim());
         } catch (Exception e) {
-            JOptionPane.showMessageDialog(frame, "Invalid folder: " + e.getMessage());
+            JOptionPane.showMessageDialog(frame, ProgressUi.plain("Invalid folder: " + e.getMessage()));
             return;
         }
         boolean update = updating();
@@ -376,10 +376,10 @@ public final class InstallerGui {
                 SwingUtilities.invokeLater(() -> {
                     setBusy(false);
                     bar.setIndeterminate(false);
-                    status.setText("Install failed: " + ex.getMessage());
+                    status.setText("Install failed. The details are in the log below.");
                     status.setForeground(Color.RED.darker());
                     append("ERROR: " + ex);
-                    JOptionPane.showMessageDialog(frame, "Install failed:\n" + ex.getMessage(), "packsync", JOptionPane.ERROR_MESSAGE);
+                    JOptionPane.showMessageDialog(frame, "The installation failed.\n\nThe details are in the log at the bottom of the installer window.", "packsync", JOptionPane.ERROR_MESSAGE);
                 });
             }
         }, "packsync-install").start();
@@ -416,7 +416,7 @@ public final class InstallerGui {
             sp.setPreferredSize(new Dimension(760, 460));
             JOptionPane.showMessageDialog(frame, sp, "Manual install", JOptionPane.INFORMATION_MESSAGE);
         } catch (Exception ex) {
-            JOptionPane.showMessageDialog(frame, "Could not extract: " + ex.getMessage(), "packsync", JOptionPane.ERROR_MESSAGE);
+            JOptionPane.showMessageDialog(frame, ProgressUi.plain("Could not extract: " + ex.getMessage()), "packsync", JOptionPane.ERROR_MESSAGE);
         }
     }
 

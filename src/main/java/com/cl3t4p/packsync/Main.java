@@ -1,5 +1,6 @@
 package com.cl3t4p.packsync;
 
+import java.io.File;
 import java.io.IOException;
 import java.net.URI;
 import java.net.URISyntaxException;
@@ -10,9 +11,11 @@ import java.time.Instant;
 import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Properties;
+import java.util.Set;
 import java.util.stream.Stream;
 
 /** Command line: sync a folder by hand, or generate a manifest on the server side. */
@@ -65,6 +68,7 @@ public final class Main {
                 "      --clean <dir>     clients delete *.jar in this folder not in the manifest (repeatable)",
                 "      --base-url <url>  write absolute download URLs (default: relative to the manifest)",
                 "      -o <file>         output file (default: <root>/manifest.json)",
+                "      --allow-empty     publish a pack without files: clients delete everything they installed from it",
                 "      --name <name>  --minecraft <version>  --loader <\"forge 47.4.28\">   needed by the installer when sealed",
                 "  keygen <key-file>                   create the keys for a signed and encrypted pack",
                 "  seal <manifest.json> --key <file>   sign and encrypt a manifest",
@@ -156,53 +160,69 @@ public final class Main {
         List<String> include = new ArrayList<>();
         List<Object> clean = new ArrayList<>();
         String baseUrl = null;
+        boolean allowEmpty = false;
         Path out = root.resolve("manifest.json");
         Map<String, Object> m = new LinkedHashMap<>();
         for (int i = 2; i < args.length; i++) {
             String a = args[i];
+            if (a.equals("--allow-empty")) {
+                allowEmpty = true;
+                continue;
+            }
             if (i + 1 >= args.length) throw new IllegalArgumentException("missing value for " + a);
             String v = args[++i];
             switch (a) {
                 case "--include": include.add(v); break;
                 case "--clean": clean.add(v); break;
                 case "--base-url": baseUrl = v.endsWith("/") ? v : v + "/"; break;
-                case "-o": out = Path.of(v); break;
+                case "-o": out = Path.of(v).toAbsolutePath(); break;
                 case "--name": case "--minecraft": case "--loader": m.put(a.substring(2), v); break;
                 default: throw new IllegalArgumentException("unknown option " + a);
             }
         }
         if (include.isEmpty()) include.add("mods");
 
-        List<Object> files = new ArrayList<>();
+        // check every folder first: a manifest without one would make clients delete its files
+        Set<Path> dirs = new LinkedHashSet<>();
         for (String inc : include) {
             Path dir = root.resolve(inc).normalize();
-            if (!dir.startsWith(root) || !Files.isDirectory(dir)) {
-                System.err.println("skipping missing folder " + dir);
-                continue;
-            }
-            List<Path> list;
+            if (!dir.startsWith(root)) throw new IOException("--include " + inc + " is outside " + root);
+            if (!Files.isDirectory(dir)) throw new IOException("--include " + inc + ": there is no folder " + dir);
+            dirs.add(dir);
+        }
+        Set<Path> found = new LinkedHashSet<>(); // folders can overlap
+        for (Path dir : dirs) {
             try (Stream<Path> s = Files.walk(dir)) {
-                list = s.filter(Files::isRegularFile)
+                s.filter(Files::isRegularFile)
                         .filter(p -> !p.getFileName().toString().startsWith("."))
                         .filter(p -> !p.getFileName().toString().endsWith(".packsync-part"))
-                        .sorted().toList();
+                        .sorted().forEach(found::add);
             }
-            for (Path p : list) {
-                String rel = root.relativize(p).toString().replace('\\', '/');
-                Map<String, Object> e = new LinkedHashMap<>();
-                e.put("path", rel);
-                e.put("sha256", Sync.sha256(p));
-                e.put("size", Files.size(p));
-                if (baseUrl != null) e.put("url", baseUrl + new URI(null, null, rel, null).getRawPath());
-                files.add(e);
-                System.out.println(e.get("sha256") + "  " + rel);
-            }
+        }
+        if (found.isEmpty() && !allowEmpty)
+            throw new IOException("There are no files to publish, and an empty manifest makes clients delete the whole "
+                    + "pack. Add --allow-empty if that is what you want");
+
+        List<Object> files = new ArrayList<>();
+        for (Path p : found) {
+            String rel = root.relativize(p).toString().replace(File.separatorChar, '/');
+            Map<String, Object> e = new LinkedHashMap<>();
+            e.put("path", rel);
+            e.put("sha256", Sync.sha256(p));
+            e.put("size", Files.size(p));
+            if (baseUrl != null) e.put("url", baseUrl + new URI(null, null, rel, null).getRawPath());
+            files.add(e);
+            System.out.println(e.get("sha256") + "  " + rel);
         }
 
         m.put("generated", Instant.now().truncatedTo(ChronoUnit.SECONDS).toString());
         m.put("files", files);
         if (!clean.isEmpty()) m.put("clean", clean);
-        Files.writeString(out, Json.write(m), StandardCharsets.UTF_8);
+        String json = Json.write(m);
+        Sync.validate(Json.parseObject(json), out.toUri());
+        Path tmp = out.resolveSibling(out.getFileName() + ".tmp");
+        Files.writeString(tmp, json, StandardCharsets.UTF_8);
+        Update.move(tmp, out);
         System.out.println("Wrote " + out + " (" + files.size() + " files)");
     }
 }

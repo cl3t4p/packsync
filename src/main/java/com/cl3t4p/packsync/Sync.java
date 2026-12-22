@@ -5,19 +5,24 @@ import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.URI;
 import java.net.URISyntaxException;
+import java.nio.channels.FileChannel;
+import java.nio.channels.OverlappingFileLockException;
 import java.nio.charset.StandardCharsets;
-import java.nio.file.AtomicMoveNotSupportedException;
+import java.nio.file.DirectoryIteratorException;
 import java.nio.file.DirectoryStream;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
-import java.nio.file.StandardCopyOption;
+import java.nio.file.StandardOpenOption;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.HexFormat;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -42,7 +47,7 @@ import java.util.concurrent.atomic.AtomicInteger;
  * }
  * </pre>
  * Downloads go to .packsync/downloads first. The game's files are only replaced or deleted once every download has
- * been verified, so a failed update leaves the previous version of the pack in place.
+ * been verified, and all of them or none ({@link Update}), so a failed update leaves the previous version of the pack.
  * Files previously installed by packsync that disappear from the manifest are deleted.
  */
 public final class Sync {
@@ -82,7 +87,10 @@ public final class Sync {
             "name", "minecraft", "loader", "icon");
     private static final Set<String> FILE_KEYS = Set.of("path", "sha256", "size", "url", "key");
 
+    /** The configured address, which also identifies the pack in the state file. */
     private final URI manifestUri;
+    /** Where the manifest was after redirects: relative file URLs start from here. */
+    private URI baseUri;
     private final Path root;
     private final Listener listener;
     /** When the sealed manifest being installed was sealed; null if manifests aren't sealed. */
@@ -90,17 +98,47 @@ public final class Sync {
 
     public Sync(URI manifestUri, Path gameDir, Listener listener) {
         this.manifestUri = manifestUri;
+        this.baseUri = manifestUri;
         this.root = gameDir.toAbsolutePath().normalize();
         this.listener = listener != null ? listener : new Listener() {};
     }
 
     public Result run() throws IOException, InterruptedException {
+        Files.createDirectories(stateFile().getParent());
+        // two launches at once would undo each other's half-finished update
+        try (FileChannel channel = FileChannel.open(stateFile().resolveSibling("lock"),
+                StandardOpenOption.CREATE, StandardOpenOption.WRITE)) {
+            lock(channel);
+            new Update(root, stateFile()).recover();
+            return sync();
+        }
+    }
+
+    /** Waits for another packsync on this folder. Closing the channel, or dying, releases the lock. */
+    private void lock(FileChannel channel) throws IOException {
+        try {
+            if (channel.tryLock() != null) return;
+            listener.status("Waiting for another sync...");
+            Log.info("Waiting for another packsync to finish with " + root);
+            channel.lock();
+        } catch (OverlappingFileLockException e) {
+            throw new IOException("This folder is already being synced", e);
+        } catch (IOException e) {
+            Log.warn("Could not lock " + root + ": " + e.getMessage()); // a file system without locks
+        }
+    }
+
+    private Result sync() throws IOException, InterruptedException {
         Result result = new Result();
         listener.status("Fetching manifest...");
         Log.info("Fetching manifest " + manifestUri);
         // without a signature only https shows who sent the manifest
         if (!Sealed.required() && !"file".equalsIgnoreCase(manifestUri.getScheme())) Installer.checkSecure(manifestUri);
-        Map<String, Object> manifest = Sealed.read(Http.get(manifestUri, Http.MAX_JSON, MANIFEST_SECONDS));
+        Http.Document doc = Http.fetch(manifestUri, Http.MAX_JSON, MANIFEST_SECONDS);
+        Map<String, Object> manifest = Sealed.read(doc.body());
+        baseUri = doc.uri();
+        // http is allowed on the LAN, but it must not redirect to http on the internet
+        if (!Sealed.required() && !"file".equalsIgnoreCase(baseUri.getScheme())) Installer.checkSecure(baseUri);
         if (Sealed.required()) {
             sealedAt = Sealed.sealedAt(manifest);
             refuseOlder();
@@ -157,54 +195,67 @@ public final class Sync {
             }
         }
 
-        // 3. every download is verified: put the new files in place
-        if (result.failures.isEmpty()) {
-            for (Entry e : todo) {
-                try {
-                    install(e, newState);
-                    result.downloaded++;
-                } catch (IOException ex) {
-                    result.failures.add(e.path + ": could not replace the file: " + ex);
-                }
-            }
-        }
-        if (!result.failures.isEmpty()) {
-            // keep the old files, and keep tracking them so a later sync can still update or remove them
-            for (Map.Entry<String, Map<String, Object>> old : oldState.entrySet())
-                newState.putIfAbsent(old.getKey(), old.getValue());
-            saveState(newState);
-            Log.warn("Update incomplete, no old files were removed: " + result);
-            for (String f : result.failures) Log.warn("FAILED " + f);
-            return result;
-        }
+        if (!result.failures.isEmpty()) return failed(result);
 
-        // 4. remove files we installed earlier that are no longer listed
-        Set<String> listed = new HashSet<>();
+        // 3. every download is verified: work out what has to go
+        Map<String, Entry> listed = new HashMap<>();
         Set<Path> listedPaths = new HashSet<>();
         for (Entry e : entries) {
-            listed.add(e.path);
+            listed.put(e.path.toLowerCase(Locale.ROOT), e);
             listedPaths.add(e.target);
         }
+        Set<Path> remove = new LinkedHashSet<>();
         for (String old : oldState.keySet()) {
-            if (listed.contains(old)) continue;
             try {
                 Path p = resolveSafe(old);
-                if (Files.deleteIfExists(p)) {
-                    result.removed++;
-                    Log.info("Removed " + old + " (no longer in manifest)");
-                }
+                if (listedPaths.contains(p) || !Files.exists(p, LinkOption.NOFOLLOW_LINKS)) continue;
+                if (Files.isDirectory(p, LinkOption.NOFOLLOW_LINKS)) continue; // no longer the file we installed
+                // renamed from a.jar to A.jar, where the file system sees both as the same file
+                Entry e = listed.get(old.toLowerCase(Locale.ROOT));
+                if (e != null && Files.exists(e.target) && Files.isSameFile(p, e.target)) continue;
+                remove.add(p);
             } catch (IOException | IllegalArgumentException ex) {
                 Log.warn("Could not remove " + old + ": " + ex.getMessage());
             }
         }
+        // optional strict folders: drop any jar not in the manifest
+        for (String d : clean) findUnlisted(d, listedPaths, remove);
 
-        // 5. optional strict folders: drop any jar not in the manifest
-        for (String d : clean) result.removed += cleanDir(d, listedPaths);
-
-        saveState(newState);
+        // 4. replace and delete, all or nothing
+        listener.status("Installing files...");
+        if (todo.isEmpty() && remove.isEmpty()) {
+            saveState(newState);
+        } else {
+            List<Update.Install> installs = new ArrayList<>();
+            for (Entry e : todo) installs.add(new Update.Install(e.target, staged(e), e.sha256));
+            Update update = new Update(root, stateFile());
+            try {
+                result.failures.addAll(update.plan(installs, remove));
+                if (!result.failures.isEmpty()) return failed(result);
+                update.apply(() -> {
+                    for (Entry e : todo)
+                        newState.put(e.path, stateEntry(e.sha256, Files.size(e.target),
+                                Files.getLastModifiedTime(e.target).toMillis()));
+                    saveState(newState);
+                });
+            } catch (IOException ex) {
+                result.failures.add("could not apply the update: " + ex);
+                return failed(result);
+            }
+            result.downloaded = todo.size();
+            result.removed = remove.size();
+            for (Path p : remove) Log.info("Removed " + root.relativize(p) + " (not in the manifest)");
+        }
         clearStaging();
         listener.progress(1, 1);
         Log.info("Sync finished: " + result);
+        return result;
+    }
+
+    /** The game's files and the state file still are those of the last successful sync. */
+    private static Result failed(Result result) {
+        Log.warn("Update not applied, the previous files were kept: " + result);
+        for (String f : result.failures) Log.warn("FAILED " + f);
         return result;
     }
 
@@ -259,8 +310,8 @@ public final class Sync {
             try {
                 String url = m.get("url") != null ? requireString(m, "url", where + " (" + e.path + ")") : null;
                 e.url = url != null
-                        ? manifestUri.resolve(new URI(url))
-                        : manifestUri.resolve("./" + new URI(null, null, e.path, null).getRawPath());
+                        ? baseUri.resolve(new URI(url))
+                        : baseUri.resolve("./" + new URI(null, null, e.path, null).getRawPath());
             } catch (URISyntaxException ex) {
                 throw new IOException("Invalid manifest: bad url for " + e.path + ": " + ex.getMessage());
             }
@@ -280,6 +331,13 @@ public final class Sync {
                 }
             }
             out.add(e);
+        }
+        for (Entry e : out) {
+            String p = e.path.toLowerCase(Locale.ROOT);
+            for (int i = p.lastIndexOf('/'); i > 0; i = p.lastIndexOf('/', i - 1)) {
+                if (seen.contains(p.substring(0, i)))
+                    throw new IOException("Invalid manifest: " + e.path.substring(0, i) + " is both a file and a folder");
+            }
         }
         if (!unknown.isEmpty()) Log.warn("Ignoring unknown manifest keys (misspelled?): " + String.join(", ", unknown));
         return out;
@@ -363,7 +421,7 @@ public final class Sync {
                 String got = HexFormat.of().formatHex(md.digest());
                 if (!got.equals(e.sha256))
                     throw new IOException("SHA-256 mismatch (expected " + e.sha256 + ", got " + got + ")");
-                move(part, staged);
+                Update.move(part, staged);
                 Log.info("Downloaded " + e.path);
                 return null;
             } catch (IOException ex) {
@@ -384,22 +442,6 @@ public final class Sync {
     private static InputStream openFile(Entry e) throws IOException {
         InputStream in = Http.open(e.url, e.maxBytes, FILE_SECONDS);
         return e.key == null ? in : Sealed.fileStream(in, e.key);
-    }
-
-    /** Replaces the game's file with the verified download. */
-    private void install(Entry e, Map<String, Map<String, Object>> newState) throws IOException {
-        Files.createDirectories(e.target.getParent());
-        move(staged(e), e.target);
-        newState.put(e.path, stateEntry(e.sha256, Files.size(e.target),
-                Files.getLastModifiedTime(e.target).toMillis()));
-    }
-
-    private static void move(Path from, Path to) throws IOException {
-        try {
-            Files.move(from, to, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
-        } catch (AtomicMoveNotSupportedException ex) {
-            Files.move(from, to, StandardCopyOption.REPLACE_EXISTING);
-        }
     }
 
     private Path stagingDir() {
@@ -423,29 +465,25 @@ public final class Sync {
         try { Files.deleteIfExists(dir); } catch (IOException ignored) { }
     }
 
-    private int cleanDir(String dir, Set<Path> keep) {
-        int removed = 0;
+    /** Adds the jars in a strict folder that are not in the manifest to {@code remove}. */
+    private void findUnlisted(String dir, Set<Path> keep, Set<Path> remove) {
         Path d;
         try {
             d = resolveSafe(dir);
         } catch (IllegalArgumentException ex) {
             Log.warn("Ignoring clean dir " + dir + ": " + ex.getMessage());
-            return 0;
+            return;
         }
-        if (!Files.isDirectory(d)) return 0;
+        if (!Files.isDirectory(d)) return;
         try (DirectoryStream<Path> ds = Files.newDirectoryStream(d)) {
             for (Path p : ds) {
                 String name = p.getFileName().toString().toLowerCase(Locale.ROOT);
                 if (!Files.isRegularFile(p) || !name.endsWith(".jar")) continue;
-                if (keep.contains(p.toAbsolutePath().normalize())) continue;
-                Files.delete(p);
-                removed++;
-                Log.info("Removed unlisted " + root.relativize(p));
+                if (!keep.contains(p.toAbsolutePath().normalize())) remove.add(p);
             }
-        } catch (IOException ex) {
+        } catch (IOException | DirectoryIteratorException ex) {
             Log.warn("Could not clean " + dir + ": " + ex.getMessage());
         }
-        return removed;
     }
 
     // ---------------------------------------------------------------- helpers
@@ -513,6 +551,7 @@ public final class Sync {
         return out;
     }
 
+    /** Only for a completed sync: it records what is installed, not what was attempted. */
     private void saveState(Map<String, Map<String, Object>> state) throws IOException {
         Map<String, Object> root = new LinkedHashMap<>();
         root.put("manifest", manifestUri.toString());
@@ -522,6 +561,6 @@ public final class Sync {
         Files.createDirectories(f.getParent());
         Path tmp = f.resolveSibling("state.json.tmp");
         Files.writeString(tmp, Json.write(root), StandardCharsets.UTF_8);
-        Files.move(tmp, f, StandardCopyOption.REPLACE_EXISTING);
+        Update.move(tmp, f);
     }
 }

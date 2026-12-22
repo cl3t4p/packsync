@@ -1,7 +1,12 @@
 package com.cl3t4p.packsync;
 
 import java.lang.instrument.Instrumentation;
+import java.net.ConnectException;
 import java.net.URI;
+import java.net.UnknownHostException;
+import java.net.http.HttpTimeoutException;
+import java.nio.channels.UnresolvedAddressException;
+import java.nio.file.FileSystemException;
 import java.nio.file.Path;
 
 /**
@@ -12,7 +17,7 @@ import java.nio.file.Path;
  *
  * Optional JVM properties:
  * <ul>
- *   <li>{@code -Dpacksync.required=true} do not start the game if the sync fails</li>
+ *   <li>{@code -Dpacksync.required=true} do not start the game if the sync fails or no manifest URL is set</li>
  *   <li>{@code -Dpacksync.ui=false} no progress window</li>
  * </ul>
  */
@@ -35,24 +40,28 @@ public final class Agent {
         Log.toFile(gameDir.resolve(".packsync").resolve("packsync.log"));
         String url = agentArgs != null && !agentArgs.isBlank() ? agentArgs.trim() : System.getProperty("packsync.url");
         if (url == null || url.isBlank()) {
-            Log.warn("No manifest URL: use -javaagent:packsync.jar=https://your.server/manifest.json");
-            return;
+            String problem = "No manifest URL: use -javaagent:packsync.jar=https://your.server/manifest.json";
+            Log.warn(problem);
+            if (!required) return;
+            try (ProgressUi ui = new ProgressUi("Updating mods")) {
+                ui.showError(problem + "\n\nThis pack requires an up-to-date sync to start.");
+            }
+            Log.warn("Launch cancelled (packsync.required=true)");
+            System.exit(1);
         }
         Log.info("packsync " + Main.VERSION + ", game dir " + gameDir);
 
         try (ProgressUi ui = new ProgressUi("Updating mods")) {
-            String problem;
+            String reason;
             try {
                 Sync.Result r = new Sync(URI.create(url), gameDir, ui).run();
                 if (r.failures.isEmpty()) return;
-                StringBuilder b = new StringBuilder(r.failures.size() + " file(s) could not be downloaded:");
-                r.failures.stream().limit(8).forEach(f -> b.append("\n- ").append(f));
-                if (r.failures.size() > 8) b.append("\n...");
-                problem = b.toString();
+                reason = r.failures.size() + " file(s) could not be downloaded or installed";
             } catch (Exception e) {
                 Log.error("Sync failed", e);
-                problem = "Could not sync mods: " + e.getMessage();
+                reason = reason(e);
             }
+            String problem = url + "\nfailed because " + reason + ".";
             if (required) {
                 ui.showError(problem + "\n\nThis pack requires an up-to-date sync to start.");
                 Log.warn("Launch cancelled (packsync.required=true)");
@@ -63,6 +72,18 @@ public final class Agent {
                 System.exit(1);
             }
         }
+    }
+
+    /** One of a few fixed texts: the exception's own message can quote what the server sent, so it only goes to the log. */
+    static String reason(Throwable e) {
+        String m = String.valueOf(e.getMessage());
+        if (m.matches("(?s)HTTP \\d{3} .*")) return "the server answered with error " + m.substring(5, 8);
+        for (Throwable t = e; t != null; t = t.getCause()) {
+            if (t instanceof ConnectException || t instanceof HttpTimeoutException || t instanceof UnknownHostException
+                    || t instanceof UnresolvedAddressException) return "the server can't be reached";
+            if (t instanceof FileSystemException) return "a file could not be read or written";
+        }
+        return "the pack's file list could not be downloaded or is not valid";
     }
 
     /** --gameDir from the game's command line; the launcher also uses it as the working directory. */

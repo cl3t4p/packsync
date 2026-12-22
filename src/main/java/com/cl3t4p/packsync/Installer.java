@@ -139,7 +139,9 @@ public final class Installer {
         if (Sealed.required()) return List.of(loadSealedPack(server));
         URI uri = indexUri(server);
         checkSecure(uri);
-        Map<String, Object> index = Json.parseObject(new String(Http.get(uri, Http.MAX_JSON, 120), StandardCharsets.UTF_8));
+        Http.Document doc = Http.fetch(uri, Http.MAX_JSON, 120);
+        checkSecure(doc.uri()); // http on the LAN must not redirect to http on the internet
+        Map<String, Object> index = Json.parseObject(new String(doc.body(), StandardCharsets.UTF_8));
         List<Pack> packs = new ArrayList<>();
         for (Object o : (List<Object>) index.getOrDefault("packs", List.of())) {
             Map<String, Object> p = (Map<String, Object>) o;
