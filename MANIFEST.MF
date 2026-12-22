@@ -1,4 +1,0 @@
-Main-Class: packsync.Main
-Premain-Class: packsync.Agent
-Implementation-Title: packsync
-Implementation-Version: 1.0.0

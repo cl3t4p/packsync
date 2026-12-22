@@ -1,13 +1,10 @@
-package packsync;
+package com.cl3t4p.packsync;
 
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.URI;
 import java.net.URISyntaxException;
-import java.net.http.HttpClient;
-import java.net.http.HttpRequest;
-import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.DirectoryStream;
@@ -16,7 +13,7 @@ import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
-import java.time.Duration;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.HexFormat;
@@ -69,23 +66,27 @@ public final class Sync {
     private static final class Entry {
         String path;
         String sha256;
+        /** Decrypts the download; null if it isn't encrypted. */
+        String key;
         URI url;
+        /** The download is cut off after this many bytes. */
+        long maxBytes = Http.MAX_FILE;
         Path target;
     }
 
-    private static final int THREADS = 4;
+    private static final int THREADS = 8;
     private static final int ATTEMPTS = 3;
+    private static final int MANIFEST_SECONDS = 120, FILE_SECONDS = 1800;
     private static final String STATE_DIR = ".packsync";
-    private static final Set<String> MANIFEST_KEYS = Set.of("files", "clean", "generated");
-    private static final Set<String> FILE_KEYS = Set.of("path", "sha256", "size", "url");
+    private static final Set<String> MANIFEST_KEYS = Set.of("files", "clean", "generated",
+            "name", "minecraft", "loader", "icon");
+    private static final Set<String> FILE_KEYS = Set.of("path", "sha256", "size", "url", "key");
 
     private final URI manifestUri;
     private final Path root;
     private final Listener listener;
-    private final HttpClient http = HttpClient.newBuilder()
-            .followRedirects(HttpClient.Redirect.NORMAL)
-            .connectTimeout(Duration.ofSeconds(10))
-            .build();
+    /** When the sealed manifest being installed was sealed; null if manifests aren't sealed. */
+    private Instant sealedAt;
 
     public Sync(URI manifestUri, Path gameDir, Listener listener) {
         this.manifestUri = manifestUri;
@@ -97,11 +98,12 @@ public final class Sync {
         Result result = new Result();
         listener.status("Fetching manifest...");
         Log.info("Fetching manifest " + manifestUri);
-        Map<String, Object> manifest;
-        try (InputStream in = open(manifestUri)) {
-            manifest = Json.parseObject(new String(in.readAllBytes(), StandardCharsets.UTF_8));
-        } catch (IllegalArgumentException e) {
-            throw new IOException("Invalid manifest: " + e.getMessage(), e);
+        // without a signature only https shows who sent the manifest
+        if (!Sealed.required() && !"file".equalsIgnoreCase(manifestUri.getScheme())) Installer.checkSecure(manifestUri);
+        Map<String, Object> manifest = Sealed.read(Http.get(manifestUri, Http.MAX_JSON, MANIFEST_SECONDS));
+        if (Sealed.required()) {
+            sealedAt = Sealed.sealedAt(manifest);
+            refuseOlder();
         }
 
         // validate everything before touching any file
@@ -139,7 +141,7 @@ public final class Sync {
                     String err;
                     try {
                         err = download(e);
-                    } catch (RuntimeException ex) {
+                    } catch (RuntimeException | Error ex) {
                         err = ex.toString(); // otherwise the pool would swallow it and the sync would look fine
                     }
                     synchronized (result) {
@@ -208,6 +210,27 @@ public final class Sync {
 
     // ------------------------------------------------------------------ steps
 
+    /** A sealed manifest stays valid forever, so the server could hand out an old one to bring back old mods. */
+    private void refuseOlder() throws IOException {
+        Instant last;
+        try {
+            Map<String, Object> state = Json.parseObject(Files.readString(stateFile(), StandardCharsets.UTF_8));
+            if (!manifestUri.toString().equals(state.get("manifest")) || state.get("sealedAt") == null) return;
+            last = Instant.parse(String.valueOf(state.get("sealedAt")));
+        } catch (IOException | IllegalArgumentException | java.time.DateTimeException e) {
+            return; // first sync, or an unreadable state file
+        }
+        if (sealedAt.isBefore(last))
+            throw new IOException("The server sent an older manifest (" + sealedAt + ") than the installed one (" + last + ")");
+    }
+
+    /** Throws if the client would reject this manifest. */
+    static void validate(Map<String, Object> manifest, URI manifestUri) throws IOException {
+        Sync s = new Sync(manifestUri, Path.of(""), null);
+        if (s.parseEntries(manifest).isEmpty() && !parseClean(manifest).isEmpty())
+            throw new IOException("Invalid manifest: \"files\" is empty but \"clean\" is set");
+    }
+
     private List<Entry> parseEntries(Map<String, Object> manifest) throws IOException {
         Object files = manifest.get("files");
         if (!(files instanceof List)) throw new IOException("Invalid manifest: missing \"files\" array");
@@ -243,6 +266,19 @@ public final class Sync {
             }
             if (!isDownloadable(e.url))
                 throw new IOException("Invalid manifest: bad url for " + e.path + ": " + e.url);
+            if (m.get("size") != null) {
+                if (!(m.get("size") instanceof Long size) || size < 0)
+                    throw new IOException("Invalid manifest: bad size for " + e.path);
+                e.maxBytes = size;
+            }
+            if (m.get("key") != null) {
+                e.key = requireString(m, "key", where + " (" + e.path + ")");
+                try {
+                    Sealed.fileKey(e.key);
+                } catch (IllegalArgumentException ex) {
+                    throw new IOException("Invalid manifest: bad key for " + e.path);
+                }
+            }
             out.add(e);
         }
         if (!unknown.isEmpty()) Log.warn("Ignoring unknown manifest keys (misspelled?): " + String.join(", ", unknown));
@@ -315,7 +351,8 @@ public final class Sync {
                 // already downloaded by an earlier sync that could not finish
                 if (Files.isRegularFile(staged) && sha256(staged).equals(e.sha256)) return null;
                 MessageDigest md = MessageDigest.getInstance("SHA-256");
-                try (InputStream in = open(e.url); OutputStream out = Files.newOutputStream(part)) {
+                try (InputStream in = openFile(e);
+                     OutputStream out = Files.newOutputStream(part)) {
                     byte[] buf = new byte[64 * 1024];
                     int n;
                     while ((n = in.read(buf)) > 0) {
@@ -342,6 +379,11 @@ public final class Sync {
             }
         }
         return last;
+    }
+
+    private static InputStream openFile(Entry e) throws IOException {
+        InputStream in = Http.open(e.url, e.maxBytes, FILE_SECONDS);
+        return e.key == null ? in : Sealed.fileStream(in, e.key);
     }
 
     /** Replaces the game's file with the verified download. */
@@ -424,29 +466,6 @@ public final class Sync {
         return p;
     }
 
-    private InputStream open(URI uri) throws IOException {
-        String scheme = uri.getScheme() == null ? "" : uri.getScheme().toLowerCase(Locale.ROOT);
-        if (scheme.equals("file")) return Files.newInputStream(Path.of(uri));
-        if (!scheme.equals("http") && !scheme.equals("https"))
-            throw new IOException("Unsupported URL scheme: " + uri);
-        HttpRequest req = HttpRequest.newBuilder(uri)
-                .timeout(Duration.ofSeconds(60))
-                .header("User-Agent", "packsync/" + Main.VERSION)
-                .header("Cache-Control", "no-cache")
-                .GET().build();
-        try {
-            HttpResponse<InputStream> resp = http.send(req, HttpResponse.BodyHandlers.ofInputStream());
-            if (resp.statusCode() != 200) {
-                resp.body().close();
-                throw new IOException("HTTP " + resp.statusCode() + " for " + uri);
-            }
-            return resp.body();
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-            throw new IOException("interrupted", e);
-        }
-    }
-
     public static String sha256(Path file) throws IOException {
         try (InputStream in = Files.newInputStream(file)) {
             MessageDigest md = MessageDigest.getInstance("SHA-256");
@@ -497,6 +516,7 @@ public final class Sync {
     private void saveState(Map<String, Map<String, Object>> state) throws IOException {
         Map<String, Object> root = new LinkedHashMap<>();
         root.put("manifest", manifestUri.toString());
+        if (sealedAt != null) root.put("sealedAt", sealedAt.toString());
         root.put("files", new java.util.TreeMap<>(state));
         Path f = stateFile();
         Files.createDirectories(f.getParent());

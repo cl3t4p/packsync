@@ -1,4 +1,4 @@
-package packsync;
+package com.cl3t4p.packsync;
 
 import java.io.IOException;
 import java.io.PrintWriter;

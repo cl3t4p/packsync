@@ -1,4 +1,4 @@
-package packsync;
+package com.cl3t4p.packsync;
 
 import java.awt.BorderLayout;
 import java.awt.Color;
@@ -200,10 +200,10 @@ public final class InstallerGui {
                             : Installer.locked() ? "Ready. " + press
                             : packs.size() + " pack(s) found. " + press);
                 });
-            } catch (Exception ex) {
+            } catch (Exception | Error ex) {
                 SwingUtilities.invokeLater(() -> {
                     status.setText("Could not load packs: " + ex.getMessage());
-                    append("Could not load " + Installer.indexUri(s) + ": " + ex);
+                    append("Could not load " + s + ": " + ex);
                     setBusy(false);
                 });
             }
@@ -371,7 +371,7 @@ public final class InstallerGui {
                             "packsync", JOptionPane.INFORMATION_MESSAGE);
                     updateGameDir(); // what was just installed can be updated from now on
                 });
-            } catch (Exception ex) {
+            } catch (Exception | Error ex) {
                 Log.error("Install failed", ex);
                 SwingUtilities.invokeLater(() -> {
                     setBusy(false);

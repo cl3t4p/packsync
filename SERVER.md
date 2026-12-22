@@ -1,7 +1,7 @@
 # packsync server
 
 What a server must provide for the packsync client. [`testserver/`](testserver/README.md) implements all of it.
-`src/packsync/Sync.java` is the reference for what the client accepts.
+`src/main/java/com/cl3t4p/packsync/Sync.java` is the reference for what the client accepts.
 
 ## 1. HTTP
 
@@ -17,7 +17,13 @@ What a server must provide for the packsync client. [`testserver/`](testserver/R
 - Files must be readable without a login.
 - Return `404` unless the hash matches `^[0-9a-f]{64}$`, and check it before touching the filesystem.
 
-The client downloads up to 4 files at once and tries each one 3 times.
+The client downloads up to 8 files at once and tries each one 3 times. It gives up on:
+
+- a manifest or index over 16 MiB, or that takes more than 2 minutes
+- a file larger than its `size`, or that takes more than 30 minutes
+- any download that sends less than 16 KiB in 30 seconds
+- JSON that isn't strictly valid, repeats a key, or is nested more than 64 levels deep
+- a manifest over plain `http://`, unless it is sealed or on your own PC or LAN
 
 ## 2. Manifest
 
@@ -42,7 +48,8 @@ The client downloads up to 4 files at once and tries each one 3 times.
 | `files[].path` | yes | Where the file goes in the game directory, including its filename |
 | `files[].sha256` | yes | SHA-256 of the file |
 | `files[].url` | no | `http(s)` link, absolute or relative to the manifest, on any host. Default: `path`, relative to the manifest |
-| `files[].size` | no | Size in bytes, informational |
+| `files[].size` | no | Size in bytes. The client stops a download that is larger. Default limit: 1 GiB |
+| `files[].key` | no | 32 bytes in base64: the file at `url` is encrypted with AES-256-CTR, with this key and a zero IV. `sha256` is of the decrypted file. Never use a key for two different files |
 | `clean` | no | List of folders where every `.jar` not in `files` is deleted |
 | `generated` | no | Timestamp, informational |
 
@@ -55,6 +62,29 @@ Unknown keys are ignored with a warning. Any other mistake makes the client reje
 - Unique, ignoring case.
 - Valid on Windows: no `<>"|?*`, no segment ending in a dot or space, no reserved names such as `CON` or `NUL`. The
   client doesn't check this rule, so the server must.
+
+**Sealed manifests**
+
+A signed and encrypted pack (see the README) has a single address, for example `/modpacks/<pack>`, that returns the
+file written by `packsync.jar seal`, with `Cache-Control: no-cache`. The server doesn't need any key.
+
+```json
+{ "packsync": "sealed-1", "nonce": "<base64, 12 bytes>", "data": "<base64, ciphertext and 16-byte tag>" }
+```
+
+- `data` is AES-256-GCM with the additional data `packsync-sealed-1\n`. It decrypts to
+  `{ "signature": "<base64>", "manifest": "<the manifest as a string>" }`.
+- `signature` is Ed25519 over `packsync-sealed-1\n` followed by the manifest string, in UTF-8.
+- The manifest must have `generated`; the client refuses one older than the last it installed from the same address.
+  The installer also needs `name`, `minecraft` and, for modded packs, `loader`.
+- A sealed pack has no index and no variants. Publish each variant as its own pack.
+
+With nginx:
+
+```nginx
+location = /modpacks/friends { alias /srv/modpacks/friends/manifest.sealed; default_type application/json; add_header Cache-Control no-cache; }
+location /modpacks/friends/files/ { alias /srv/modpacks/friends/files/; }
+```
 
 ## 3. Storage
 

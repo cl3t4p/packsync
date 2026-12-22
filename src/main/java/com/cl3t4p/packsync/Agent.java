@@ -1,4 +1,4 @@
-package packsync;
+package com.cl3t4p.packsync;
 
 import java.lang.instrument.Instrumentation;
 import java.net.URI;

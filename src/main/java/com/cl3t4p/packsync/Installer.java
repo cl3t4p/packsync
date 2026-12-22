@@ -1,17 +1,13 @@
-package packsync;
+package com.cl3t4p.packsync;
 
 import java.io.IOException;
 import java.io.InputStream;
 import java.net.InetAddress;
 import java.net.URI;
-import java.net.http.HttpClient;
-import java.net.http.HttpRequest;
-import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
-import java.time.Duration;
 import java.time.Instant;
 import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
@@ -89,11 +85,6 @@ public final class Installer {
         public Path zip;
     }
 
-    private static final HttpClient HTTP = HttpClient.newBuilder()
-            .followRedirects(HttpClient.Redirect.NORMAL)
-            .connectTimeout(Duration.ofSeconds(10))
-            .build();
-
     private Installer() {}
 
     // ------------------------------------------------------------------ server index
@@ -118,11 +109,37 @@ public final class Installer {
         return URI.create(s);
     }
 
+    /** A jar with keys installs one pack: its address is the sealed manifest itself, not a server with an index. */
+    private static Pack loadSealedPack(String address) throws IOException, InterruptedException {
+        String s = address.trim().replaceAll("/+$", "");
+        URI uri = URI.create(s.contains("://") ? s : "https://" + s);
+        checkSecure(uri);
+        Map<String, Object> m = Sealed.read(Http.get(uri, Http.MAX_JSON, 120));
+        Pack pack = new Pack();
+        pack.name = m.get("name") instanceof String n ? n : null;
+        pack.minecraft = m.get("minecraft") instanceof String n ? n : null;
+        pack.loader = m.get("loader") instanceof String n ? n : null;
+        checkName("pack name", pack.name);
+        checkVersions(pack);
+        if (pack.minecraft == null || pack.minecraft.isBlank())
+            throw new IOException("The pack's manifest doesn't say which Minecraft version it needs");
+        Variant v = new Variant();
+        v.name = Settings.get("variant") != null ? Settings.get("variant") : "default";
+        v.url = uri.toString();
+        if (m.get("files") instanceof List<?> files) {
+            v.files = files.size();
+            for (Object f : files) if (f instanceof Map<?, ?> e && e.get("size") instanceof Number n) v.bytes += n.longValue();
+        }
+        pack.variants.add(v);
+        return pack;
+    }
+
     @SuppressWarnings("unchecked")
     public static List<Pack> loadIndex(String server) throws IOException, InterruptedException {
+        if (Sealed.required()) return List.of(loadSealedPack(server));
         URI uri = indexUri(server);
         checkSecure(uri);
-        Map<String, Object> index = Json.parseObject(new String(get(uri), StandardCharsets.UTF_8));
+        Map<String, Object> index = Json.parseObject(new String(Http.get(uri, Http.MAX_JSON, 120), StandardCharsets.UTF_8));
         List<Pack> packs = new ArrayList<>();
         for (Object o : (List<Object>) index.getOrDefault("packs", List.of())) {
             Map<String, Object> p = (Map<String, Object>) o;
@@ -626,7 +643,7 @@ public final class Installer {
     /** Fabric/Quilt: the launcher profile JSON is all that's needed; the launcher downloads the libraries. */
     private static String installProfileJson(Path mc, String url, Listener l) throws Exception {
         l.log("Downloading " + url);
-        String body = new String(get(URI.create(url)), StandardCharsets.UTF_8);
+        String body = new String(Http.get(URI.create(url), Http.MAX_JSON, 120), StandardCharsets.UTF_8);
         Object id = Json.parseObject(body).get("id");
         if (!(id instanceof String s) || s.isBlank() || s.contains("/") || s.contains("\\") || s.contains(".."))
             throw new IOException("Unexpected profile from " + url);
@@ -644,7 +661,9 @@ public final class Installer {
         try {
             Path jar = tmp.resolve("installer.jar");
             l.log("Downloading " + url);
-            Files.write(jar, get(URI.create(url)));
+            try (InputStream in = Http.open(URI.create(url), Http.MAX_FILE, 1800)) {
+                Files.copy(in, jar);
+            }
             String id = versionIdOf(jar);
             if (Files.exists(mc.resolve("versions").resolve(id).resolve(id + ".json"))) {
                 l.log(id + " is already installed");
@@ -987,17 +1006,6 @@ public final class Installer {
         } catch (Exception e) {
             return null;
         }
-    }
-
-    static byte[] get(URI uri) throws IOException, InterruptedException {
-        HttpRequest req = HttpRequest.newBuilder(uri)
-                .header("User-Agent", "packsync/" + Main.VERSION)
-                .header("Cache-Control", "no-cache")
-                .timeout(Duration.ofSeconds(120))
-                .GET().build();
-        HttpResponse<byte[]> r = HTTP.send(req, HttpResponse.BodyHandlers.ofByteArray());
-        if (r.statusCode() != 200) throw new IOException("HTTP " + r.statusCode() + " for " + uri);
-        return r.body();
     }
 
     private static void deleteTree(Path dir) {
