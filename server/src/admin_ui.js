@@ -791,6 +791,48 @@ async function importLivePack() {
   }
 }
 
+async function importMrpackFile(input) {
+  const file = input.files && input.files[0];
+  if (!file) return;
+  input.value = '';
+  const btn = document.getElementById('mrpackImportBtn');
+  const box = document.getElementById('builderExportBox');
+  if (btn) { btn.disabled = true; btn.textContent = 'Importing .mrpack…'; }
+  box.innerHTML = `<div class="alert info">Importing <b>${esc(file.name)}</b> (${fmtBytes(file.size)}) — verifying Modrinth CDN SHA-512 &rarr; SHA-256 hashes &amp; staging overrides…</div>`;
+  try {
+    const curName = (document.getElementById('bName')?.value || '').trim();
+    const qs = (curName && curName !== 'my-pack' && curName !== 'new-pack')
+      ? ('?name=' + encodeURIComponent(curName))
+      : '';
+    const res = await api('/api/admin/drafts/import-mrpack' + qs, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/octet-stream' },
+      body: file,
+    });
+    DRAFT = res.draft;
+    if (!DRAFT.variants || !Object.keys(DRAFT.variants).length) {
+      DRAFT.variants = { full: { extends: null, exclude: [], overlays: [], clean: null } };
+    }
+    await initBuilder();
+    renderDraft();
+    const st = res.stats || {};
+    const warns = res.warnings || [];
+    box.innerHTML = `
+      <div class="alert ok">
+        <b>Imported <code>${esc(file.name)}</code> into draft <code>${esc(DRAFT.name)}</code></b> —
+        ${esc(st.modrinth_files || 0)} Modrinth CDN file(s), ${esc(st.override_files || 0)} staged override(s)${st.skipped_files ? `, ${esc(st.skipped_files)} skipped` : ''}.
+      </div>
+      ${warns.length ? `<div class="alert info"><b>Import notes (${warns.length}):</b><ul>${warns.slice(0, 30).map(w => `<li>${esc(w)}</li>`).join('')}${warns.length > 30 ? `<li>…and ${warns.length - 30} more</li>` : ''}</ul></div>` : ''}
+    `;
+    toast(`Imported ${file.name} (${(st.modrinth_files || 0) + (st.override_files || 0)} files)`, 'ok');
+  } catch (err) {
+    box.innerHTML = `<div class="alert err"><b>.mrpack import failed:</b> ${esc(err.message)}</div>`;
+    toast('Import .mrpack failed: ' + err.message, 'err');
+  } finally {
+    if (btn) { btn.disabled = false; btn.textContent = 'Import .mrpack'; }
+  }
+}
+
 let MC_VERSIONS = null;
 const LOADER_VER_CACHE = new Map();
 
@@ -1741,6 +1783,7 @@ document.addEventListener('change', (e) => {
   if (el.id === 'draftSelect') { if (el.value) loadDraft(el.value); return; }
   if (el.id === 'bMc' || el.id === 'bLoaderKind') { onMcOrLoaderChanged(); return; }
   if (el.id === 'newKeyFile') { loadKeyFileIntoTextarea(el); return; }
+  if (el.id === 'mrpackImportInput') { importMrpackFile(el); return; }
   const act = el.dataset && el.dataset.change;
   if (act === 'set-variant-extends') setVariantExtends(el.dataset.variant, el.value);
   else if (act === 'upload-variant-overlay') uploadVariantOverlay(el.dataset.variant, el);

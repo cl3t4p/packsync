@@ -16,6 +16,7 @@ use crate::validate::{
     is_valid_variant_name, validate_https_only_url, validate_public_base_url,
 };
 use chrono::{SecondsFormat, Utc};
+use rayon::prelude::*;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -411,6 +412,438 @@ pub fn import_live_pack_to_draft(data_dir: &Path, pack_name: &str) -> Result<Dra
         expires_days: None,
         files: base_files_map.into_values().collect(),
         variants,
+    })
+}
+
+
+// =============================================================================
+// Modrinth .mrpack Import into Pack Builder Draft
+// =============================================================================
+
+const MAX_MRPACK_ENTRIES: usize = 10_000;
+const MAX_MRPACK_INDEX_BYTES: u64 = 16 * 1024 * 1024; // 16 MiB
+const MAX_MRPACK_OVERRIDE_ENTRY_BYTES: u64 = 256 * 1024 * 1024; // 256 MiB per override file
+const MAX_MRPACK_MODRINTH_FILE_BYTES: u64 = 512 * 1024 * 1024; // 512 MiB per CDN download
+const MAX_MRPACK_FILES: usize = 2_000;
+
+#[derive(Debug, Serialize)]
+pub struct MrpackImportStats {
+    pub modrinth_files: usize,
+    pub override_files: usize,
+    pub skipped_files: usize,
+}
+
+#[derive(Debug, Serialize)]
+pub struct MrpackImportResult {
+    pub draft: DraftPack,
+    pub stats: MrpackImportStats,
+    pub warnings: Vec<String>,
+}
+
+fn sanitize_pack_name(raw: &str) -> String {
+    let mut out = String::new();
+    let mut prev_dash = false;
+    for c in raw.trim().chars() {
+        let lc = c.to_ascii_lowercase();
+        if lc.is_ascii_alphanumeric() || matches!(lc, '.' | '_' | '-') {
+            out.push(lc);
+            prev_dash = false;
+        } else if !prev_dash && !out.is_empty() {
+            out.push('-');
+            prev_dash = true;
+        }
+    }
+    let trimmed = out.trim_matches(|c| matches!(c, '.' | '-' | '_'));
+    let mut candidate: String = trimmed.chars().take(64).collect();
+    while candidate.ends_with('.') {
+        candidate.pop();
+    }
+    if is_valid_pack_name(&candidate) {
+        candidate
+    } else {
+        "imported-pack".to_string()
+    }
+}
+
+fn parse_modrinth_cdn_ids(cdn_url: &str) -> (Option<String>, Option<String>) {
+    let Ok(u) = url::Url::parse(cdn_url) else {
+        return (None, None);
+    };
+    let segs: Vec<&str> = u.path().split('/').filter(|s| !s.is_empty()).collect();
+    // Standard Modrinth CDN path: /data/<project_id>/versions/<version_id>/<filename>
+    if segs.len() >= 4 && segs[0] == "data" && segs[2] == "versions" {
+        let pid = is_valid_modrinth_id(segs[1]).then(|| segs[1].to_string());
+        let vid = is_valid_modrinth_id(segs[3]).then(|| segs[3].to_string());
+        return (pid, vid);
+    }
+    (None, None)
+}
+
+fn resolve_mrpack_cdn_file(
+    path: String,
+    cdn_url: String,
+    expected_sha512: String,
+    expected_size: Option<u64>,
+    env_tag: Option<String>,
+) -> Result<DraftFile, String> {
+    if !is_modrinth_cdn_url(&cdn_url) {
+        return Err(format!("non-Modrinth CDN URL '{cdn_url}'"));
+    }
+    let agent = modrinth_agent();
+    let (mut dl, _) = get_with_validated_redirects(&agent, &cdn_url, 3, |u| {
+        if is_modrinth_cdn_url(u) {
+            Ok(())
+        } else {
+            Err(format!("refusing non-Modrinth CDN redirect URL: {u}"))
+        }
+    })
+    .map_err(|e| format!("download {path}: {e}"))?;
+
+    let mut reader = dl.body_mut().as_reader();
+    let mut h256 = Sha256::new();
+    let mut h512 = Sha512::new();
+    let mut buf = [0u8; 64 * 1024];
+    let mut size = 0u64;
+    loop {
+        let n = reader
+            .read(&mut buf)
+            .map_err(|e| format!("read {path}: {e}"))?;
+        if n == 0 {
+            break;
+        }
+        size = size.saturating_add(n as u64);
+        if size > MAX_MRPACK_MODRINTH_FILE_BYTES {
+            return Err(format!(
+                "{path} exceeds maximum size ({MAX_MRPACK_MODRINTH_FILE_BYTES} bytes)"
+            ));
+        }
+        h256.update(&buf[..n]);
+        h512.update(&buf[..n]);
+    }
+    if let Some(exp_sz) = expected_size
+        && size != exp_sz
+    {
+        return Err(format!("{path} size mismatch (expected {exp_sz}, got {size})"));
+    }
+    let got_sha512 = hex::encode(h512.finalize());
+    if !got_sha512.eq_ignore_ascii_case(&expected_sha512) {
+        return Err(format!(
+            "{path} SHA-512 mismatch (expected {expected_sha512}, got {got_sha512})"
+        ));
+    }
+    let sha256 = hex::encode(h256.finalize());
+    let (project_id, version_id) = parse_modrinth_cdn_ids(&cdn_url);
+    Ok(DraftFile {
+        path,
+        sha256,
+        size,
+        url: Some(cdn_url),
+        source: "modrinth".to_string(),
+        title: None,
+        modrinth_project_id: project_id,
+        modrinth_version_id: version_id,
+        environment: env_tag,
+    })
+}
+
+/// Imports a Modrinth `.mrpack` archive into a `DraftPack`:
+/// - Parses `modrinth.index.json` for Minecraft/loader versions and Modrinth CDN mod entries.
+/// - Streams CDN mods concurrently (up to 8 threads), verifying SHA-512 and computing SHA-256 (zero server disk usage).
+/// - Stages `overrides/` and `client-overrides/` privately into `data/draft-blobs/` under `max_draft_blob_bytes`.
+pub fn import_mrpack_file_to_draft(
+    mrpack_path: &Path,
+    data_dir: &Path,
+    name_override: Option<&str>,
+    max_draft_blob_bytes: u64,
+    draft_quota_lock: &std::sync::Mutex<()>,
+) -> Result<MrpackImportResult, String> {
+    let f = File::open(mrpack_path).map_err(|e| format!("open .mrpack: {e}"))?;
+    let mut z = zip::ZipArchive::new(f).map_err(|e| format!("invalid .mrpack zip: {e}"))?;
+    if z.len() > MAX_MRPACK_ENTRIES {
+        return Err(format!(
+            ".mrpack has too many zip entries ({} > {MAX_MRPACK_ENTRIES})",
+            z.len()
+        ));
+    }
+
+    // 1. Read and parse modrinth.index.json (bounded)
+    let index_val: Value = {
+        let entry = z
+            .by_name("modrinth.index.json")
+            .map_err(|_| "archive is missing modrinth.index.json (not a valid .mrpack)".to_string())?;
+        let mut raw = Vec::new();
+        entry
+            .take(MAX_MRPACK_INDEX_BYTES + 1)
+            .read_to_end(&mut raw)
+            .map_err(|e| format!("read modrinth.index.json: {e}"))?;
+        if raw.len() as u64 > MAX_MRPACK_INDEX_BYTES {
+            return Err(format!(
+                "modrinth.index.json exceeds limit ({MAX_MRPACK_INDEX_BYTES} bytes)"
+            ));
+        }
+        serde_json::from_slice(&raw)
+            .map_err(|e| format!("parse modrinth.index.json: {e}"))?
+    };
+
+    if index_val.get("formatVersion").and_then(Value::as_u64) != Some(1) {
+        return Err("unsupported .mrpack formatVersion (expected 1)".into());
+    }
+    if let Some(game) = index_val.get("game").and_then(Value::as_str)
+        && game != "minecraft"
+    {
+        return Err(format!("unsupported .mrpack game '{game}' (expected 'minecraft')"));
+    }
+
+    let raw_name = name_override
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| index_val.get("name").and_then(Value::as_str))
+        .unwrap_or("imported-pack");
+    let pack_name = sanitize_pack_name(raw_name);
+    let description = index_val
+        .get("summary")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+
+    let deps = index_val.get("dependencies").and_then(Value::as_object);
+    let minecraft = deps
+        .and_then(|d| d.get("minecraft"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+
+    let loader = deps.and_then(|d| {
+        for (mr_key, ps_key) in [
+            ("fabric-loader", "fabric"),
+            ("quilt-loader", "quilt"),
+            ("neoforge", "neoforge"),
+            ("forge", "forge"),
+        ] {
+            if let Some(ver) = d.get(mr_key).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+                return Some(format!("{ps_key} {ver}"));
+            }
+        }
+        None
+    });
+
+    let mut warnings: Vec<String> = Vec::new();
+    let mut skipped_files = 0usize;
+
+    // 2. Collect Modrinth CDN file jobs from modrinth.index.json
+    let mut cdn_jobs: Vec<(String, String, String, Option<u64>, Option<String>)> = Vec::new();
+    if let Some(files_arr) = index_val.get("files").and_then(Value::as_array) {
+        if files_arr.len() > MAX_MRPACK_FILES {
+            return Err(format!(
+                ".mrpack declares too many files ({} > {MAX_MRPACK_FILES})",
+                files_arr.len()
+            ));
+        }
+        for item in files_arr {
+            let Some(rel_raw) = item.get("path").and_then(Value::as_str) else {
+                skipped_files += 1;
+                continue;
+            };
+            let rel_path = rel_raw.replace('\\', "/");
+            if let Err(e) = check_path(&rel_path) {
+                warnings.push(format!("Skipped unsafe/reserved path '{rel_path}': {e}"));
+                skipped_files += 1;
+                continue;
+            }
+            let client_env = item.get("env").and_then(|e| e.get("client")).and_then(Value::as_str);
+            let server_env = item.get("env").and_then(|e| e.get("server")).and_then(Value::as_str);
+            if client_env == Some("unsupported") {
+                warnings.push(format!("Skipped server-only mod '{rel_path}'"));
+                skipped_files += 1;
+                continue;
+            }
+            let env_tag = match (client_env, server_env) {
+                (Some("required" | "optional"), Some("unsupported")) => Some("client".to_string()),
+                (Some(_), Some(_)) => Some("*".to_string()),
+                _ => None,
+            };
+            let sha512 = item
+                .get("hashes")
+                .and_then(|h| h.get("sha512"))
+                .and_then(Value::as_str)
+                .map(ToString::to_string);
+            let Some(expected_sha512) = sha512 else {
+                warnings.push(format!("Skipped '{rel_path}': missing sha512 in modrinth.index.json"));
+                skipped_files += 1;
+                continue;
+            };
+            let cdn_url = item
+                .get("downloads")
+                .and_then(Value::as_array)
+                .and_then(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .find(|u| is_modrinth_cdn_url(u))
+                })
+                .map(ToString::to_string);
+            let Some(url) = cdn_url else {
+                warnings.push(format!(
+                    "Skipped '{rel_path}': no https://cdn.modrinth.com/ download URL (upload manually if needed)"
+                ));
+                skipped_files += 1;
+                continue;
+            };
+            let expected_size = item.get("fileSize").and_then(Value::as_u64);
+            cdn_jobs.push((rel_path, url, expected_sha512, expected_size, env_tag));
+        }
+    }
+
+    // Stream & verify all Modrinth CDN files concurrently (bounded 8-thread pool)
+    let mut files_map: BTreeMap<String, DraftFile> = BTreeMap::new();
+    let mut modrinth_files = 0usize;
+    if !cdn_jobs.is_empty() {
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(8)
+            .build()
+            .map_err(|e| format!("create mrpack resolver pool: {e}"))?;
+        let results: Vec<(String, Result<DraftFile, String>)> = pool.install(|| {
+            cdn_jobs
+                .into_par_iter()
+                .map(|(path, url, sha512, sz, env)| {
+                    let p_clone = path.clone();
+                    (p_clone, resolve_mrpack_cdn_file(path, url, sha512, sz, env))
+                })
+                .collect()
+        });
+        for (path, res) in results {
+            match res {
+                Ok(df) => {
+                    files_map.insert(df.path.to_ascii_lowercase(), df);
+                    modrinth_files += 1;
+                }
+                Err(e) => {
+                    warnings.push(format!("Failed to resolve '{path}': {e}"));
+                    skipped_files += 1;
+                }
+            }
+        }
+    }
+
+    // 3. Stage overrides/ then client-overrides/ privately into data/draft-blobs/
+    let blobs_dir = data_dir.join("blobs");
+    let draft_blobs_dir = data_dir.join(DRAFT_BLOBS_DIR);
+    let tmp_dir = data_dir.join("tmp");
+    ensure_private_dir(&draft_blobs_dir).map_err(|e| format!("mkdir draft-blobs: {e}"))?;
+    fs::create_dir_all(&tmp_dir).map_err(|e| format!("mkdir tmp: {e}"))?;
+
+    let mut override_entries: Vec<(u8, String, usize)> = Vec::new();
+    for i in 0..z.len() {
+        let entry = z.by_index(i).map_err(|e| format!("read zip entry {i}: {e}"))?;
+        if entry.is_dir() {
+            continue;
+        }
+        let name = entry.name().replace('\\', "/");
+        if let Some(rel) = name.strip_prefix("overrides/") {
+            if !rel.is_empty() {
+                override_entries.push((0, rel.to_string(), i));
+            }
+        } else if let Some(rel) = name.strip_prefix("client-overrides/") {
+            if !rel.is_empty() {
+                override_entries.push((1, rel.to_string(), i));
+            }
+        }
+    }
+    // Apply overrides/ (priority 0) before client-overrides/ (priority 1)
+    override_entries.sort_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
+
+    let mut override_files = 0usize;
+    for (_, rel_path, zip_idx) in override_entries {
+        if rel_path.eq_ignore_ascii_case("packsync.jar")
+            || rel_path.eq_ignore_ascii_case("PACKSYNC-README.txt")
+            || rel_path.to_ascii_lowercase().starts_with(".packsync/")
+        {
+            warnings.push(format!("Skipped packsync launcher file '{rel_path}'"));
+            skipped_files += 1;
+            continue;
+        }
+        if let Err(e) = check_path(&rel_path) {
+            warnings.push(format!("Skipped unsafe override path '{rel_path}': {e}"));
+            skipped_files += 1;
+            continue;
+        }
+        let mut entry = z
+            .by_index(zip_idx)
+            .map_err(|e| format!("open override '{rel_path}': {e}"))?;
+        let mut tmp = tempfile::Builder::new()
+            .prefix(".mrpack-ov-")
+            .tempfile_in(&tmp_dir)
+            .map_err(|e| format!("create temp override: {e}"))?;
+        let mut h = Sha256::new();
+        let mut buf = [0u8; 64 * 1024];
+        let mut size = 0u64;
+        loop {
+            let n = entry
+                .read(&mut buf)
+                .map_err(|e| format!("read override '{rel_path}': {e}"))?;
+            if n == 0 {
+                break;
+            }
+            size = size.saturating_add(n as u64);
+            if size > MAX_MRPACK_OVERRIDE_ENTRY_BYTES {
+                return Err(format!(
+                    "override '{rel_path}' exceeds maximum file size ({MAX_MRPACK_OVERRIDE_ENTRY_BYTES} bytes)"
+                ));
+            }
+            h.update(&buf[..n]);
+            tmp.write_all(&buf[..n])
+                .map_err(|e| format!("write temp override '{rel_path}': {e}"))?;
+        }
+        tmp.as_file()
+            .sync_all()
+            .map_err(|e| format!("fsync temp override '{rel_path}': {e}"))?;
+        let sha256 = hex::encode(h.finalize());
+
+        {
+            let _ql = draft_quota_lock
+                .lock()
+                .map_err(|_| "quota lock poisoned".to_string())?;
+            let pub_exists = blobs_dir.join(&sha256).is_file();
+            let draft_exists = draft_blobs_dir.join(&sha256).is_file();
+            if !pub_exists
+                && !draft_exists
+                && crate::storage::dir_total_bytes(&draft_blobs_dir).saturating_add(size)
+                    > max_draft_blob_bytes
+            {
+                return Err(format!(
+                    "Staging storage quota exceeded ({max_draft_blob_bytes} bytes) while importing overrides; run GC to free space"
+                ));
+            }
+            let tmp_path = tmp.path().to_path_buf();
+            let df = ingest_custom_draft_file_from_path(data_dir, &rel_path, &tmp_path, sha256, size)?;
+            files_map.insert(df.path.to_ascii_lowercase(), df);
+            override_files += 1;
+        }
+    }
+
+    let mut variants = BTreeMap::new();
+    variants.insert("full".to_string(), DraftVariant::default());
+
+    let draft = DraftPack {
+        name: pack_name,
+        minecraft,
+        loader,
+        description,
+        clean: vec!["mods".to_string()],
+        expires_days: None,
+        files: files_map.into_values().collect(),
+        variants,
+    };
+
+    Ok(MrpackImportResult {
+        draft,
+        stats: MrpackImportStats {
+            modrinth_files,
+            override_files,
+            skipped_files,
+        },
+        warnings,
     })
 }
 
@@ -2612,5 +3045,54 @@ mod tests {
 
         let xml = "<metadata><versioning><versions><version>1.21.1-52.1.1</version><version>1.21.1-52.1.22</version></versions></versioning></metadata>";
         assert_eq!(extract_maven_xml_versions(xml), vec!["1.21.1-52.1.1", "1.21.1-52.1.22"]);
+    }
+
+    #[test]
+    fn mrpack_import_extracts_metadata_and_stages_overrides() {
+        let dir = tempfile::tempdir().unwrap();
+        let mr_path = dir.path().join("sample.mrpack");
+        let data_dir = dir.path().join("data");
+        let idx = serde_json::json!({
+            "formatVersion": 1,
+            "game": "minecraft",
+            "versionId": "1.0.0",
+            "name": "Val di Foggia!",
+            "summary": "Test pack",
+            "dependencies": {
+                "minecraft": "1.20.1",
+                "forge": "47.4.28"
+            },
+            "files": [
+                {
+                    "path": "mods/server-only.jar",
+                    "hashes": {"sha512": "00"},
+                    "env": {"client": "unsupported", "server": "required"},
+                    "downloads": ["https://cdn.modrinth.com/data/abc/versions/1/s.jar"],
+                    "fileSize": 10
+                }
+            ]
+        });
+        {
+            let f = File::create(&mr_path).unwrap();
+            let mut zw = ZipWriter::new(f);
+            let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+            zw.start_file("modrinth.index.json", opts).unwrap();
+            zw.write_all(serde_json::to_string(&idx).unwrap().as_bytes()).unwrap();
+            zw.start_file("overrides/config/test.json", opts).unwrap();
+            zw.write_all(br#"{"a":1}"#).unwrap();
+            zw.start_file("overrides/packsync.jar", opts).unwrap();
+            zw.write_all(b"skip-me").unwrap();
+            zw.finish().unwrap();
+        }
+        let ql = std::sync::Mutex::new(());
+        let res = import_mrpack_file_to_draft(&mr_path, &data_dir, None, 10 * 1024 * 1024, &ql).unwrap();
+        assert_eq!(res.draft.name, "val-di-foggia");
+        assert_eq!(res.draft.minecraft.as_deref(), Some("1.20.1"));
+        assert_eq!(res.draft.loader.as_deref(), Some("forge 47.4.28"));
+        assert_eq!(res.stats.override_files, 1);
+        assert_eq!(res.stats.skipped_files, 2);
+        assert_eq!(res.draft.files.len(), 1);
+        assert_eq!(res.draft.files[0].path, "config/test.json");
+        assert!(data_dir.join(DRAFT_BLOBS_DIR).join(&res.draft.files[0].sha256).is_file());
     }
 }

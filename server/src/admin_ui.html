@@ -261,6 +261,8 @@
             <option value="">Import live pack…</option>
           </select>
           <button class="btn" data-action="import-live-pack">Import</button>
+          <input id="mrpackImportInput" type="file" accept=".mrpack,.zip" style="display:none">
+          <button id="mrpackImportBtn" class="btn" data-action="trigger-click" data-target="mrpackImportInput">Import .mrpack</button>
         </div>
         <div class="row-inline">
           <button class="btn" data-action="save-draft">Save Draft</button>

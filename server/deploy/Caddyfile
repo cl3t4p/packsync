@@ -69,7 +69,7 @@ packs.nocturn9x.space {
         path_regexp ^/api/admin/(blobs/[0-9a-f]{64}|bundle/(preview|apply))$
     }
     @draft_upload {
-        path /api/admin/drafts/upload
+        path /api/admin/drafts/upload /api/admin/drafts/import-mrpack
     }
     @admin_api {
         path /api/admin/*

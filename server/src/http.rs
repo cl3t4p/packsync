@@ -2236,6 +2236,84 @@ async fn api_draft_upload_file(
     }
 }
 
+#[derive(Deserialize)]
+struct DraftImportMrpackQuery {
+    #[serde(default)]
+    name: Option<String>,
+}
+
+async fn api_draft_import_mrpack(
+    State(st): State<Arc<AppState>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    Extension((auth, ident)): Extension<(Arc<AuthManager>, AuthIdentity)>,
+    Query(q): Query<DraftImportMrpackQuery>,
+    req: Request<Body>,
+) -> Response {
+    let client_ip = st.client_ip(req.headers(), Some(peer.ip())).to_string();
+    let Ok(bundle_permit) = Arc::clone(&st.bundle_semaphore).try_acquire_owned() else {
+        return json_error(
+            StatusCode::TOO_MANY_REQUESTS,
+            "Too many concurrent archive imports; please retry shortly",
+        );
+    };
+    let max_mrpack = MAX_DRAFT_UPLOAD_BYTES.min(st.max_tmp_bytes);
+    let streamed =
+        match stream_body_to_temp(&st, "mrpack", max_mrpack, None, req.into_body()).await {
+            Ok(v) => v,
+            Err(r) => return r,
+        };
+    let data_dir = st.data_dir.clone();
+    let max_draft_bytes = st.max_draft_blob_bytes;
+    let q_lock = Arc::clone(&st.draft_quota_lock);
+    let user = ident.user.clone();
+    let insecure_dev = st.insecure_dev;
+    let name_opt = q.name;
+
+    let res = tokio::task::spawn_blocking(move || -> Result<builder::MrpackImportResult, (StatusCode, String)> {
+        let _keep = (&streamed, bundle_permit);
+        let imported = builder::import_mrpack_file_to_draft(
+            &streamed.file.0,
+            &data_dir,
+            name_opt.as_deref(),
+            max_draft_bytes,
+            &q_lock,
+        )
+        .map_err(|e| {
+            let status = if e.contains("quota exceeded") {
+                StatusCode::INSUFFICIENT_STORAGE
+            } else {
+                StatusCode::BAD_REQUEST
+            };
+            (status, e)
+        })?;
+        auth.with_db(|c| builder::save_draft_with_mode(c, &imported.draft, &user, insecure_dev))
+            .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+        Ok(imported)
+    })
+    .await;
+
+    match res {
+        Ok(Ok(imported)) => {
+            log_security_audit(
+                st.data_dir.clone(),
+                ident.user,
+                "draft-import-mrpack",
+                Vec::new(),
+                json!({
+                    "ip": client_ip,
+                    "pack": imported.draft.name,
+                    "modrinth_files": imported.stats.modrinth_files,
+                    "override_files": imported.stats.override_files,
+                    "skipped_files": imported.stats.skipped_files,
+                }),
+            );
+            Json(imported).into_response()
+        }
+        Ok(Err((code, e))) => json_error(code, e),
+        Err(_) => json_error(StatusCode::INTERNAL_SERVER_ERROR, "mrpack import panicked"),
+    }
+}
+
 async fn api_draft_export_unsigned(
     State(st): State<Arc<AppState>>,
     Extension((auth, ident)): Extension<(Arc<AuthManager>, AuthIdentity)>,
@@ -2639,6 +2717,7 @@ pub fn run_serve(cfg: ServeConfig) -> Result<(), String> {
             .route("/api/admin/bundle/preview", post(api_bundle_preview))
             .route("/api/admin/bundle/apply", post(api_bundle_apply))
             .route("/api/admin/drafts/upload", post(api_draft_upload_file))
+            .route("/api/admin/drafts/import-mrpack", post(api_draft_import_mrpack))
             .layer(DefaultBodyLimit::max(MAX_BUNDLE_UPLOAD_BYTES as usize));
 
         // All authenticated admin API & logout routes share pre-body auth + CSRF + CLI token scope middleware
