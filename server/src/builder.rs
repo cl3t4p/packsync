@@ -2271,18 +2271,88 @@ pub fn export_unsigned_unpublish(
 pub const ALLOWED_LOADERS: &[&str] = &["fabric", "neoforge", "forge", "quilt", "vanilla"];
 
 const FALLBACK_MC_VERSIONS: &[&str] = &[
-    "1.21.5", "1.21.4", "1.21.3", "1.21.1", "1.21",
+    "26.4.1", "26.4", "26.3", "26.2", "26.1.2", "26.1.1", "26.1",
+    "1.21.11", "1.21.10", "1.21.9", "1.21.8", "1.21.7", "1.21.6", "1.21.5", "1.21.4", "1.21.3", "1.21.1", "1.21",
     "1.20.6", "1.20.4", "1.20.2", "1.20.1", "1.20",
     "1.19.4", "1.19.3", "1.19.2", "1.19",
     "1.18.2", "1.18.1", "1.18",
+    "1.16.5", "1.12.2",
 ];
 
 fn meta_agent() -> ureq::Agent {
     let cfg = ureq::Agent::config_builder()
-        .timeout_global(Some(Duration::from_secs(12)))
+        .timeout_global(Some(Duration::from_secs(20)))
         .max_redirects(0)
         .build();
     ureq::Agent::new_with_config(cfg)
+}
+
+/// Parses a version string into `(is_stable, numeric_parts, prerelease_parts)` for accurate sorting.
+/// Stable versions sort ahead of prereleases (`-beta`, `-alpha`, `-rc`, etc.), and higher numeric tuples sort first.
+fn version_sort_key(v: &str) -> (bool, Vec<u64>, Vec<u64>, String) {
+    let (core, pre_opt) = match v.split_once('-') {
+        Some((c, pre)) => (c, Some(pre)),
+        None => (v, None),
+    };
+    let is_stable = pre_opt.is_none();
+    let nums: Vec<u64> = core
+        .split('.')
+        .map(|part| part.parse::<u64>().unwrap_or(0))
+        .collect();
+    let pre_nums: Vec<u64> = pre_opt
+        .map(|pre| {
+            pre.split(|c: char| !c.is_ascii_digit())
+                .filter(|s| !s.is_empty())
+                .filter_map(|s| s.parse::<u64>().ok())
+                .collect()
+        })
+        .unwrap_or_default();
+    (is_stable, nums, pre_nums, v.to_string())
+}
+
+fn sort_versions_newest_first(list: &mut Vec<String>) {
+    let mut seen = HashSet::new();
+    list.retain(|v| seen.insert(v.clone()));
+    list.sort_by(|a, b| version_sort_key(b).cmp(&version_sort_key(a)));
+}
+
+/// Computes the NeoForge `net/neoforged/neoforge` version prefix for a Minecraft version:
+/// - MC `1.21.1` -> `21.1.`, MC `1.21` -> `21.0.`, MC `1.20.4` -> `20.4.`
+/// - MC `26.4.1` -> `26.4.1.`, MC `26.4` -> `26.4.0.`
+fn neoforge_prefix_for_mc(mc: &str) -> Option<String> {
+    let parts: Vec<&str> = mc.split('.').collect();
+    if parts.len() < 2 {
+        return None;
+    }
+    if parts[0] == "1" {
+        let minor = parts[1];
+        let patch = parts.get(2).copied().unwrap_or("0");
+        Some(format!("{minor}.{patch}."))
+    } else if parts[0].chars().all(|c| c.is_ascii_digit()) {
+        let major = parts[0];
+        let minor = parts[1];
+        let patch = parts.get(2).copied().unwrap_or("0");
+        Some(format!("{major}.{minor}.{patch}."))
+    } else {
+        None
+    }
+}
+
+fn extract_maven_xml_versions(xml: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut rest = xml;
+    while let Some(start) = rest.find("<version>") {
+        let after = &rest[start + "<version>".len()..];
+        let Some(end) = after.find("</version>") else {
+            break;
+        };
+        let ver = after[..end].trim();
+        if !ver.is_empty() {
+            out.push(ver.to_string());
+        }
+        rest = &after[end + "</version>".len()..];
+    }
+    out
 }
 
 /// Fetches all official Minecraft release versions (newest first) from Mojang, with offline fallback.
@@ -2357,6 +2427,7 @@ pub fn fetch_loader_versions(loader: &str, minecraft: Option<&str>) -> Result<Ve
                     out.push(s.to_string());
                 }
             }
+            sort_versions_newest_first(&mut out);
             Ok(out)
         }
         "quilt" => {
@@ -2384,9 +2455,36 @@ pub fn fetch_loader_versions(loader: &str, minecraft: Option<&str>) -> Result<Ve
                     out.push(s.to_string());
                 }
             }
+            sort_versions_newest_first(&mut out);
             Ok(out)
         }
         "neoforge" => {
+            // NeoForge for MC 1.20.1 lives under the legacy net/neoforged/forge artifact
+            if mc == Some("1.20.1") {
+                let url = "https://maven.neoforged.net/api/maven/versions/releases/net/neoforged/forge";
+                let mut resp = agent
+                    .get(url)
+                    .header("User-Agent", USER_AGENT)
+                    .call()
+                    .map_err(|e| format!("NeoForge 1.20.1 versions lookup failed: {e}"))?;
+                let val: Value = resp
+                    .body_mut()
+                    .read_json()
+                    .map_err(|e| format!("parse NeoForge 1.20.1 versions: {e}"))?;
+                let mut out: Vec<String> = val
+                    .get("versions")
+                    .and_then(Value::as_array)
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(Value::as_str)
+                            .filter_map(|s| s.strip_prefix("1.20.1-"))
+                            .map(ToString::to_string)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                sort_versions_newest_first(&mut out);
+                return Ok(out);
+            }
             let url = "https://maven.neoforged.net/api/maven/versions/releases/net/neoforged/neoforge";
             let mut resp = agent
                 .get(url)
@@ -2402,55 +2500,71 @@ pub fn fetch_loader_versions(loader: &str, minecraft: Option<&str>) -> Result<Ve
                 .and_then(Value::as_array)
                 .map(|a| a.iter().filter_map(Value::as_str).map(ToString::to_string).collect())
                 .unwrap_or_default();
-            all.reverse(); // newest first
             if let Some(v) = mc {
-                // NeoForge maps MC 1.21.1 -> 21.1.*, 1.21 -> 21.0.*, 1.20.4 -> 20.4.*
-                let parts: Vec<&str> = v.split('.').collect();
-                if parts.len() >= 2 && parts[0] == "1" {
-                    let minor = parts[1];
-                    let patch = parts.get(2).copied().unwrap_or("0");
-                    let prefix = format!("{minor}.{patch}.");
-                    let filtered: Vec<String> = all
-                        .iter()
-                        .filter(|ver| ver.starts_with(&prefix))
-                        .cloned()
-                        .collect();
-                    if !filtered.is_empty() {
-                        return Ok(filtered);
-                    }
-                }
+                let Some(prefix) = neoforge_prefix_for_mc(v) else {
+                    return Ok(Vec::new());
+                };
+                let mut filtered: Vec<String> = all
+                    .into_iter()
+                    .filter(|ver| ver.starts_with(&prefix))
+                    .collect();
+                sort_versions_newest_first(&mut filtered);
+                return Ok(filtered);
             }
-            all.truncate(60);
+            sort_versions_newest_first(&mut all);
+            all.truncate(100);
             Ok(all)
         }
         "forge" => {
-            // Query Forge Maven metadata & promotions_slim.json
+            // Query full Forge Maven catalog (maven-metadata.xml) + promotions_slim.json for recommended default
             let mut out = Vec::new();
+            let mut recommended: Option<String> = None;
+
             let promo_url = "https://files.minecraftforge.net/net/minecraftforge/forge/promotions_slim.json";
             if let Ok(mut resp) = agent.get(promo_url).header("User-Agent", USER_AGENT).call()
                 && let Ok(val) = resp.body_mut().read_json::<Value>()
                 && let Some(promos) = val.get("promos").and_then(Value::as_object)
+                && let Some(v) = mc
             {
+                if let Some(rec) = promos.get(&format!("{v}-recommended")).and_then(Value::as_str) {
+                    recommended = Some(rec.to_string());
+                }
+                for suffix in ["recommended", "latest"] {
+                    if let Some(fv) = promos.get(&format!("{v}-{suffix}")).and_then(Value::as_str) {
+                        out.push(fv.to_string());
+                    }
+                }
+            }
+
+            let meta_url = "https://maven.minecraftforge.net/net/minecraftforge/forge/maven-metadata.xml";
+            if let Ok(mut resp) = agent.get(meta_url).header("User-Agent", USER_AGENT).call()
+                && let Ok(xml) = resp.body_mut().read_to_string()
+            {
+                let all_maven = extract_maven_xml_versions(&xml);
                 if let Some(v) = mc {
-                    for suffix in ["recommended", "latest"] {
-                        let key = format!("{v}-{suffix}");
-                        if let Some(fv) = promos.get(&key).and_then(Value::as_str)
-                            && !out.contains(&fv.to_string())
+                    let prefix = format!("{v}-");
+                    for full in all_maven {
+                        if let Some(fv) = full.strip_prefix(&prefix)
+                            && !fv.is_empty()
                         {
                             out.push(fv.to_string());
                         }
                     }
                 } else {
-                    for (_, fv) in promos {
-                        if let Some(s) = fv.as_str()
-                            && !out.contains(&s.to_string())
-                        {
-                            out.push(s.to_string());
-                        }
-                    }
-                    out.reverse();
-                    out.truncate(60);
+                    out.extend(all_maven);
                 }
+            }
+
+            sort_versions_newest_first(&mut out);
+            // If Forge publishes an official recommended build for this MC version, pin it first
+            if let Some(rec) = recommended
+                && let Some(pos) = out.iter().position(|x| x == &rec)
+            {
+                let item = out.remove(pos);
+                out.insert(0, item);
+            }
+            if mc.is_none() {
+                out.truncate(100);
             }
             Ok(out)
         }
@@ -2477,5 +2591,26 @@ mod tests {
         assert!(!clean.contains('\u{009b}'));
         assert!(!clean.contains('\u{202e}'));
         assert!(clean.contains("alice"));
+    }
+
+    #[test]
+    fn loader_version_sorting_and_prefixes() {
+        assert_eq!(neoforge_prefix_for_mc("1.21.1").as_deref(), Some("21.1."));
+        assert_eq!(neoforge_prefix_for_mc("1.21").as_deref(), Some("21.0."));
+        assert_eq!(neoforge_prefix_for_mc("26.4").as_deref(), Some("26.4.0."));
+        assert_eq!(neoforge_prefix_for_mc("26.4.1").as_deref(), Some("26.4.1."));
+
+        let mut vers = vec![
+            "52.0.1".into(),
+            "52.1.22".into(),
+            "52.1.3".into(),
+            "52.2.0-beta.1".into(),
+            "52.1.22".into(),
+        ];
+        sort_versions_newest_first(&mut vers);
+        assert_eq!(vers, vec!["52.1.22", "52.1.3", "52.0.1", "52.2.0-beta.1"]);
+
+        let xml = "<metadata><versioning><versions><version>1.21.1-52.1.1</version><version>1.21.1-52.1.22</version></versions></versioning></metadata>";
+        assert_eq!(extract_maven_xml_versions(xml), vec!["1.21.1-52.1.1", "1.21.1-52.1.22"]);
     }
 }
