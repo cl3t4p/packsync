@@ -451,12 +451,17 @@ def main():
         assert "1 downloaded" in rs2.stdout and "0 failed" in rs2.stdout, rs2.stdout
         assert (g / "config/sodium-options.json").read_text().strip() == '{"quality": "ultra"}'
 
-        # Verify audit log recorded both Alice and Bob + their distinct key IDs
+        # Verify audit log recorded both Alice and Bob + their distinct key IDs AND security events
         st, _, aud_b = req_raw(op_bob, f"{base}/api/admin/audit")
         assert st == 200
         audit = json.loads(aud_b)
-        assert audit[0]["user"] == "bob" and bob_kid in audit[0]["key_ids"]
-        assert audit[1]["user"] == "alice" and alice_kid in audit[1]["key_ids"]
+        pub_events = [e for e in audit if e["action"] in ("push-publish", "remote-publish")]
+        assert len(pub_events) >= 2, pub_events
+        assert pub_events[0]["user"] == "bob" and bob_kid in pub_events[0]["key_ids"]
+        assert pub_events[1]["user"] == "alice" and alice_kid in pub_events[1]["key_ids"]
+        actions_seen = {e["action"] for e in audit}
+        for expected_act in ("auth-login", "auth-denied", "token-mint", "bundle-preview-rejected"):
+            assert expected_act in actions_seen, f"missing audit action {expected_act} in {actions_seen}"
 
         # Revoke Bob's CLI token -> subsequent push must fail 401
         st, _, _ = req_raw(op_bob, f"{base}/api/admin/tokens/{bob_tok_id}", method="DELETE",
@@ -1553,6 +1558,46 @@ def main():
         assert st_a3 == 429, st_a3
         st_b1, _, _ = req_raw(op_no_redir, f"{base_rl2}/auth/login", headers={"X-Real-IP": "198.51.100.2"})
         assert st_b1 in (302, 307), st_b1
+
+        # 14f. /healthz, healthcheck CLI, --trusted-proxies CIDR allowlist, --max-tmp-bytes quota, and SIGTERM cleanup
+        st_hz, _, hz_body = req_raw(op_no_redir, f"{base_rl2}/healthz")
+        assert st_hz == 200 and json.loads(hz_body) == {"status": "ok"}, (st_hz, hz_body)
+        r_hc = run([str(SRV), "healthcheck", "--url", f"{base_rl2}/healthz"])
+        assert r_hc.returncode == 0
+
+        # Restart with strict --trusted-proxies (excluding 127.0.0.1) and tiny --max-tmp-bytes=512
+        srv.terminate()
+        srv.wait(timeout=5)
+        port_p = free_port()
+        base_p = f"http://127.0.0.1:{port_p}"
+        srv = start_server(
+            data, port_p, pub_bundle, idp,
+            key_bindings=f"sub:alice-sub={alice_kid},sub:bob-sub={bob_kid}",
+            extra_args=["--trust-proxy", "--trusted-proxies", "10.0.0.4/32,10.0.0.5/32", "--max-tmp-bytes", "512"],
+        )
+        # Login via OIDC and attempt uploading a 2 KiB bundle -> MUST hit 413/507 due to 512B tmp quota
+        idp.next_user = {"sub": "alice-sub", "preferred_username": "alice", "email": "alice@example.com", "groups": ["packsync-maintainers"]}
+        _, op_p = make_opener()
+        oidc_login(op_p, base_p)
+        st_me, _, me_p = req_raw(op_p, f"{base_p}/api/admin/me")
+        assert st_me == 200
+        csrf_p = json.loads(me_p)["csrf_token"]
+        st_tmp, _, tmp_err = req_raw(
+            op_p, f"{base_p}/api/admin/bundle/preview", method="POST",
+            data=b"Z" * 2048,
+            headers={"Content-Type": "application/octet-stream", "X-CSRF-Token": csrf_p},
+        )
+        assert st_tmp in (413, 507), (st_tmp, tmp_err)
+
+        # Graceful SIGTERM cleans leftover files in data/tmp/
+        stale_tmp = data / "tmp" / ".sigterm-leftover"
+        stale_tmp.parent.mkdir(parents=True, exist_ok=True)
+        stale_tmp.write_bytes(b"cleanup-me")
+        srv.terminate()
+        rc_term = srv.wait(timeout=5)
+        assert rc_term == 0, f"expected clean exit 0 on SIGTERM, got {rc_term}"
+        assert not stale_tmp.exists(), "graceful SIGTERM must remove leftover data/tmp files"
+        srv = None
 
         print("\nALL 14 OIDC + ADMIN UI + PACK BUILDER + FTS5 + KEY MGMT + SECURITY REGRESSION TESTS PASSED!")
     finally:

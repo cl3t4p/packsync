@@ -1,13 +1,23 @@
 services:
   # packsync-srv: public read-only pack endpoints + Authentik OIDC Admin UI (/admin) & zero-key upload API.
-  # Never mount private signing keys into this container — only mount the public packsync-keys.json read-only (:ro)!
+  # Never mount private signing keys into this container — only mount public packsync-keys.json read-only (:ro,Z)!
+  #
+  # Pomni host prep (Rocky Linux 10.2, SELinux enforcing, firewalld):
+  #   1. Own the bind-mounted data directory as distroless nonroot (UID/GID 65532):
+  #        sudo mkdir -p ./data && sudo chown -R 65532:65532 ./data
+  #   2. Keep .env (or secret files) mode 0600 outside git & outside ./data.
+  #   3. Restrict the published port in firewalld strictly to Heimdall (10.0.0.4) and Pyra (10.0.0.5):
+  #        sudo firewall-cmd --permanent --add-rich-rule='rule family="ipv4" source address="10.0.0.4/32" port protocol="tcp" port="8089" accept'
+  #        sudo firewall-cmd --permanent --add-rich-rule='rule family="ipv4" source address="10.0.0.5/32" port protocol="tcp" port="8089" accept'
+  #        sudo firewall-cmd --reload
   packsync:
     build:
       context: ..
       dockerfile: deploy/Dockerfile
     restart: unless-stopped
     ports:
-      - "127.0.0.1:8080:8080"
+      # Dedicated free port on Pomni (10.0.0.14:8080 is used by Meme Mash, 8088 by Fairshare)
+      - "${PACKSYNC_BIND_ADDR:-10.0.0.14:8089}:8080"
     environment:
       PACKSYNC_DATA_DIR: /data
       PACKSYNC_LISTEN: 0.0.0.0:8080
@@ -16,16 +26,23 @@ services:
       OIDC_ISSUER_URL: https://auth.nocturn9x.space/application/o/packsync/
       OIDC_CLIENT_ID: ${OIDC_CLIENT_ID}
       OIDC_CLIENT_SECRET: ${OIDC_CLIENT_SECRET}
+      # Alternative to raw env vars (mount secret files :ro,Z and unset raw vars above):
+      # OIDC_CLIENT_SECRET_FILE: /run/secrets/oidc_client_secret
+      # SESSION_SECRET_FILE: /run/secrets/session_secret
       OIDC_REQUIRED_GROUP: packsync-maintainers
       OIDC_GROUPS_CLAIM: groups
       SESSION_SECRET: ${SESSION_SECRET}
-      # Trust X-Real-IP / rightmost X-Forwarded-For from host reverse proxy (container port is bound strictly to 127.0.0.1)
+      # Bounded staging & temporary upload disk quotas (2 GiB each)
+      PACKSYNC_MAX_DRAFT_BLOB_BYTES: "2147483648"
+      PACKSYNC_MAX_TMP_BYTES: "2147483648"
+      # Honor X-Real-IP / rightmost X-Forwarded-For ONLY from Heimdall, Pyra, loopback, or Docker bridge
       PACKSYNC_TRUST_PROXY: "true"
+      PACKSYNC_TRUSTED_PROXIES: "127.0.0.1/32,::1/128,10.0.0.4/32,10.0.0.5/32,172.16.0.0/12"
       # Optional: enforce per-user signing key binding (always prefix with immutable Authentik `sub:` over mutable username)
       # PACKSYNC_KEY_BINDINGS: sub:<authentik_sub>=<key_id>
     volumes:
-      - ../../data:/data
-      - ../../packsync-keys.json:/config/packsync-keys.json:ro
+      - ../../data:/data:Z
+      - ../../packsync-keys.json:/config/packsync-keys.json:ro,Z
     read_only: true
     tmpfs:
       - /tmp:noexec,nosuid,size=64m
@@ -33,5 +50,18 @@ services:
       - no-new-privileges:true
     cap_drop:
       - ALL
+    cpus: "1.0"
     mem_limit: 1g
     pids_limit: 128
+    stop_grace_period: 30s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/packsync-srv", "healthcheck"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s

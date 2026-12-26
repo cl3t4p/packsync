@@ -48,7 +48,8 @@ const VERSIONS_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(9
 const MAX_LOADER_CACHE_ENTRIES: usize = 64;
 const UPLOAD_CHUNK_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 const UPLOAD_TOTAL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(600);
-pub const DEFAULT_MAX_DRAFT_BLOB_BYTES: u64 = 4 * 1024 * 1024 * 1024; // 4 GiB staging cap
+pub const DEFAULT_MAX_DRAFT_BLOB_BYTES: u64 = 2 * 1024 * 1024 * 1024; // 2 GiB staging cap
+pub const DEFAULT_MAX_TMP_BYTES: u64 = 2 * 1024 * 1024 * 1024; // 2 GiB temp upload cap
 pub const DEFAULT_AUTH_RATE_LIMIT_PER_MIN: u32 = 30;
 pub const DEFAULT_ADMIN_RATE_LIMIT_PER_MIN: u32 = 180;
 const MAX_RATE_LIMIT_BUCKETS: usize = 8_192;
@@ -121,8 +122,92 @@ impl IpRateLimiter {
     }
 }
 
-fn is_trusted_proxy_peer(ip: IpAddr) -> bool {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IpCidr {
+    V4 { net: u32, mask: u32 },
+    V6 { net: u128, mask: u128 },
+}
+
+fn normalize_ip(ip: IpAddr) -> IpAddr {
     match ip {
+        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => IpAddr::V4(v4),
+            None => IpAddr::V6(v6),
+        },
+        other => other,
+    }
+}
+
+impl IpCidr {
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        let s = raw.trim();
+        let (addr_str, prefix_opt) = match s.split_once('/') {
+            Some((a, p)) => (a.trim(), Some(p.trim())),
+            None => (s, None),
+        };
+        let ip = normalize_ip(
+            addr_str
+                .parse::<IpAddr>()
+                .map_err(|_| format!("invalid IP/CIDR '{s}'"))?,
+        );
+        match ip {
+            IpAddr::V4(v4) => {
+                let prefix: u32 = match prefix_opt {
+                    Some(p) => p.parse::<u32>().map_err(|_| format!("invalid IPv4 prefix in '{s}'"))?,
+                    None => 32,
+                };
+                if prefix > 32 {
+                    return Err(format!("IPv4 prefix out of range in '{s}'"));
+                }
+                let mask = if prefix == 0 { 0 } else { !0u32 << (32 - prefix) };
+                Ok(Self::V4 {
+                    net: u32::from(v4) & mask,
+                    mask,
+                })
+            }
+            IpAddr::V6(v6) => {
+                let prefix: u32 = match prefix_opt {
+                    Some(p) => p.parse::<u32>().map_err(|_| format!("invalid IPv6 prefix in '{s}'"))?,
+                    None => 128,
+                };
+                if prefix > 128 {
+                    return Err(format!("IPv6 prefix out of range in '{s}'"));
+                }
+                let mask = if prefix == 0 { 0 } else { !0u128 << (128 - prefix) };
+                Ok(Self::V6 {
+                    net: u128::from(v6) & mask,
+                    mask,
+                })
+            }
+        }
+    }
+
+    pub fn contains(&self, ip: IpAddr) -> bool {
+        match (*self, normalize_ip(ip)) {
+            (Self::V4 { net, mask }, IpAddr::V4(v4)) => (u32::from(v4) & mask) == net,
+            (Self::V6 { net, mask }, IpAddr::V6(v6)) => (u128::from(v6) & mask) == net,
+            _ => false,
+        }
+    }
+}
+
+pub fn parse_trusted_proxies(raw: Option<&str>) -> Result<Vec<IpCidr>, String> {
+    let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(Vec::new());
+    };
+    s.split(',')
+        .map(str::trim)
+        .filter(|part| !part.is_empty())
+        .map(IpCidr::parse)
+        .collect()
+}
+
+fn is_trusted_proxy_peer(ip: IpAddr, allowlist: &[IpCidr]) -> bool {
+    let norm = normalize_ip(ip);
+    if !allowlist.is_empty() {
+        return allowlist.iter().any(|cidr| cidr.contains(norm));
+    }
+    match norm {
         IpAddr::V4(v4) => v4.is_loopback() || v4.is_private() || v4.is_link_local(),
         IpAddr::V6(v6) => {
             v6.is_loopback()
@@ -132,17 +217,23 @@ fn is_trusted_proxy_peer(ip: IpAddr) -> bool {
     }
 }
 
-/// Extracts the client IP for rate limiting. Proxy headers (`X-Real-IP`, rightmost `X-Forwarded-For`)
-/// are ONLY honored when `trust_proxy` is enabled AND the direct TCP peer is loopback/private.
-fn extract_client_ip(headers: &HeaderMap, peer: Option<IpAddr>, trust_proxy: bool) -> IpAddr {
-    let direct = peer.unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST));
-    if trust_proxy && peer.map(is_trusted_proxy_peer).unwrap_or(false) {
+/// Extracts the client IP for rate limiting & audit logging. Proxy headers (`X-Real-IP`, rightmost
+/// `X-Forwarded-For`) are ONLY honored when `trust_proxy` is enabled AND the direct TCP peer matches
+/// `trusted_proxies` (or loopback/private when no explicit allowlist is configured).
+fn extract_client_ip(
+    headers: &HeaderMap,
+    peer: Option<IpAddr>,
+    trust_proxy: bool,
+    trusted_proxies: &[IpCidr],
+) -> IpAddr {
+    let direct = peer.map(normalize_ip).unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST));
+    if trust_proxy && peer.map(|p| is_trusted_proxy_peer(p, trusted_proxies)).unwrap_or(false) {
         if let Some(real_ip) = headers
             .get("x-real-ip")
             .and_then(|v| v.to_str().ok())
             .and_then(|s| s.trim().parse::<IpAddr>().ok())
         {
-            return real_ip;
+            return normalize_ip(real_ip);
         }
         if let Some(xff) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok())
             && let Some(rightmost) = xff
@@ -151,7 +242,7 @@ fn extract_client_ip(headers: &HeaderMap, peer: Option<IpAddr>, trust_proxy: boo
                 .find(|part| !part.is_empty())
                 .and_then(|s| s.parse::<IpAddr>().ok())
         {
-            return rightmost;
+            return normalize_ip(rightmost);
         }
     }
     direct
@@ -165,9 +256,12 @@ pub struct ServeConfig {
     pub pub_keys_path: Option<PathBuf>,
     pub allow_key_management: bool,
     pub max_draft_blob_bytes: u64,
+    pub max_tmp_bytes: u64,
     pub trust_proxy: bool,
+    pub trusted_proxies: Vec<IpCidr>,
     pub auth_rate_limit_per_min: u32,
     pub admin_rate_limit_per_min: u32,
+    pub insecure_dev: bool,
 }
 
 struct AppState {
@@ -177,7 +271,10 @@ struct AppState {
     pub_keys_path: Option<PathBuf>,
     allow_key_management: bool,
     max_draft_blob_bytes: u64,
+    max_tmp_bytes: u64,
     trust_proxy: bool,
+    trusted_proxies: Vec<IpCidr>,
+    insecure_dev: bool,
     mc_versions_cache: std::sync::RwLock<HashMap<bool, (Vec<String>, std::time::Instant)>>,
     loader_versions_cache: std::sync::RwLock<HashMap<(String, String), (Vec<String>, std::time::Instant)>>,
     verify_in_progress: Arc<std::sync::atomic::AtomicBool>,
@@ -189,6 +286,8 @@ struct AppState {
     admin_rate_limiter: Arc<IpRateLimiter>,
     draft_quota_lock: Arc<std::sync::Mutex<()>>,
     draft_reserved_bytes: Arc<std::sync::atomic::AtomicU64>,
+    tmp_quota_lock: Arc<std::sync::Mutex<()>>,
+    tmp_reserved_bytes: Arc<std::sync::atomic::AtomicU64>,
 }
 
 struct TempFileGuard(PathBuf);
@@ -198,11 +297,11 @@ impl Drop for TempFileGuard {
     }
 }
 
-struct DraftReservedGuard {
+struct ReservedBytesGuard {
     counter: Arc<std::sync::atomic::AtomicU64>,
     bytes: u64,
 }
-impl DraftReservedGuard {
+impl ReservedBytesGuard {
     fn new(counter: Arc<std::sync::atomic::AtomicU64>) -> Self {
         Self { counter, bytes: 0 }
     }
@@ -212,7 +311,7 @@ impl DraftReservedGuard {
         prev.saturating_add(n)
     }
 }
-impl Drop for DraftReservedGuard {
+impl Drop for ReservedBytesGuard {
     fn drop(&mut self) {
         if self.bytes > 0 {
             self.counter
@@ -221,22 +320,22 @@ impl Drop for DraftReservedGuard {
     }
 }
 
+struct StreamedTemp {
+    file: TempFileGuard,
+    _permit: tokio::sync::OwnedSemaphorePermit,
+    _tmp_reserved: ReservedBytesGuard,
+    _draft_reserved: Option<ReservedBytesGuard>,
+    sha256: String,
+    size: u64,
+}
+
 async fn stream_body_to_temp(
     st: &AppState,
     prefix: &str,
     max_bytes: u64,
     draft_quota: Option<(u64, u64)>,
     body: Body,
-) -> Result<
-    (
-        TempFileGuard,
-        tokio::sync::OwnedSemaphorePermit,
-        Option<DraftReservedGuard>,
-        String,
-        u64,
-    ),
-    Response,
-> {
+) -> Result<StreamedTemp, Response> {
     let permit = match Arc::clone(&st.upload_semaphore).try_acquire_owned() {
         Ok(p) => p,
         Err(_) => {
@@ -250,6 +349,26 @@ async fn stream_body_to_temp(
     if let Err(e) = tokio::fs::create_dir_all(&tmp_dir).await {
         return Err(json_error(StatusCode::INTERNAL_SERVER_ERROR, format!("mkdir tmp: {e}")));
     }
+    // Check temp directory quota before opening a new file
+    let tmp_dir_check = tmp_dir.clone();
+    let tmp_lock_pre = Arc::clone(&st.tmp_quota_lock);
+    let base_tmp = tokio::task::spawn_blocking(move || {
+        let _tl = tmp_lock_pre.lock();
+        dir_total_bytes(&tmp_dir_check)
+    })
+    .await
+    .unwrap_or(0);
+    let max_tmp = st.max_tmp_bytes;
+    let tmp_in_flight = st.tmp_reserved_bytes.load(std::sync::atomic::Ordering::Acquire);
+    // Avoid double-counting bytes already written to disk by concurrent in-flight uploads:
+    // use max(base_tmp, tmp_in_flight) as baseline, and check base_tmp + reserved_now <= max_tmp below.
+    if base_tmp >= max_tmp || tmp_in_flight >= max_tmp {
+        return Err(json_error(
+            StatusCode::INSUFFICIENT_STORAGE,
+            format!("Temporary upload storage quota reached ({max_tmp} bytes); retry shortly or run GC"),
+        ));
+    }
+
     let tmp_path = tmp_dir.join(format!(".{prefix}-{}", crate::oidc::random_b64url(12)));
     let mut file = match tokio::fs::File::create(&tmp_path).await {
         Ok(f) => f,
@@ -257,7 +376,8 @@ async fn stream_body_to_temp(
     };
     let guard = TempFileGuard(tmp_path);
 
-    let mut draft_guard = draft_quota.map(|_| DraftReservedGuard::new(Arc::clone(&st.draft_reserved_bytes)));
+    let mut tmp_guard = ReservedBytesGuard::new(Arc::clone(&st.tmp_reserved_bytes));
+    let mut draft_guard = draft_quota.map(|_| ReservedBytesGuard::new(Arc::clone(&st.draft_reserved_bytes)));
     let mut hasher = Sha256::new();
     let mut size = 0u64;
     let deadline = tokio::time::Instant::now() + UPLOAD_TOTAL_TIMEOUT;
@@ -295,8 +415,15 @@ async fn stream_body_to_temp(
                 format!("Upload exceeds maximum size ({max_bytes} bytes)"),
             ));
         }
-        if let (Some((base_staged, max_draft)), Some(guard)) = (draft_quota, draft_guard.as_mut()) {
-            let reserved_now = guard.reserve(chunk_len);
+        let tmp_reserved_now = tmp_guard.reserve(chunk_len);
+        if tmp_reserved_now > max_tmp {
+            return Err(json_error(
+                StatusCode::INSUFFICIENT_STORAGE,
+                format!("Temporary upload storage quota exceeded ({max_tmp} bytes)"),
+            ));
+        }
+        if let (Some((base_staged, max_draft)), Some(dguard)) = (draft_quota, draft_guard.as_mut()) {
+            let reserved_now = dguard.reserve(chunk_len);
             if base_staged.saturating_add(reserved_now) > max_draft {
                 return Err(json_error(
                     StatusCode::INSUFFICIENT_STORAGE,
@@ -312,13 +439,101 @@ async fn stream_body_to_temp(
     if let Err(e) = file.sync_all().await {
         return Err(json_error(StatusCode::INTERNAL_SERVER_ERROR, format!("fsync tmp: {e}")));
     }
+    // Verify total on-disk data/tmp/ size does not exceed max_tmp (accounts for any stale files on disk)
+    let tmp_dir_post = tmp_dir.clone();
+    let tmp_lock_post = Arc::clone(&st.tmp_quota_lock);
+    let post_tmp = tokio::task::spawn_blocking(move || {
+        let _tl = tmp_lock_post.lock();
+        dir_total_bytes(&tmp_dir_post)
+    })
+    .await
+    .unwrap_or(0);
+    if post_tmp > max_tmp {
+        return Err(json_error(
+            StatusCode::INSUFFICIENT_STORAGE,
+            format!("Temporary upload storage quota exceeded ({max_tmp} bytes); run GC to clean stale temp files"),
+        ));
+    }
     drop(file);
-    Ok((guard, permit, draft_guard, hex::encode(hasher.finalize()), size))
+    Ok(StreamedTemp {
+        file: guard,
+        _permit: permit,
+        _tmp_reserved: tmp_guard,
+        _draft_reserved: draft_guard,
+        sha256: hex::encode(hasher.finalize()),
+        size,
+    })
 }
 
 impl AppState {
     fn snapshot_keys(&self) -> Vec<HybridPublicKey> {
         self.trusted_keys.read().map(|g| g.clone()).unwrap_or_default()
+    }
+
+    fn client_ip(&self, headers: &HeaderMap, peer: Option<IpAddr>) -> IpAddr {
+        extract_client_ip(headers, peer, self.trust_proxy, &self.trusted_proxies)
+    }
+}
+
+fn log_security_audit(
+    data_dir: PathBuf,
+    user: String,
+    action: &'static str,
+    key_ids: Vec<String>,
+    details: Value,
+) {
+    tokio::task::spawn_blocking(move || {
+        let _ = append_audit_log(
+            &data_dir,
+            &AuditLogEntry {
+                timestamp: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+                user,
+                action: action.to_string(),
+                key_ids,
+                details,
+            },
+        );
+    });
+}
+
+async fn healthz_handler(State(st): State<Arc<AppState>>, method: Method) -> Response {
+    if method != Method::GET && method != Method::HEAD {
+        return method_not_allowed();
+    }
+    let data_dir = st.data_dir.clone();
+    let auth_opt = st.auth.clone();
+    let ok = tokio::task::spawn_blocking(move || {
+        if !data_dir.exists() {
+            return false;
+        }
+        if let Some(auth) = auth_opt {
+            return auth
+                .with_read_db(|c| {
+                    c.query_row("SELECT 1", [], |r| r.get::<_, i64>(0))
+                        .map(|_| ())
+                        .map_err(|e| e.to_string())
+                })
+                .is_ok();
+        }
+        true
+    })
+    .await
+    .unwrap_or(false);
+
+    let (status, body) = if ok {
+        (StatusCode::OK, r#"{"status":"ok"}"#)
+    } else {
+        (StatusCode::SERVICE_UNAVAILABLE, r#"{"status":"unhealthy"}"#)
+    };
+    let builder = Response::builder()
+        .status(status)
+        .header(header::CONTENT_TYPE, "application/json; charset=utf-8")
+        .header(header::CACHE_CONTROL, "no-store")
+        .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff");
+    if method == Method::HEAD {
+        builder.body(Body::empty()).unwrap()
+    } else {
+        builder.body(Body::from(body)).unwrap()
     }
 }
 
@@ -597,7 +812,7 @@ async fn auth_rate_limit_middleware(
     next: Next,
 ) -> Response {
     let peer = req.extensions().get::<ConnectInfo<SocketAddr>>().map(|ci| ci.0.ip());
-    let ip = extract_client_ip(req.headers(), peer, st.trust_proxy);
+    let ip = st.client_ip(req.headers(), peer);
     if let Err(retry_after) = st.auth_rate_limiter.check(ip) {
         let mut resp = text_status(
             StatusCode::TOO_MANY_REQUESTS,
@@ -617,7 +832,7 @@ async fn admin_rate_limit_middleware(
     next: Next,
 ) -> Response {
     let peer = req.extensions().get::<ConnectInfo<SocketAddr>>().map(|ci| ci.0.ip());
-    let ip = extract_client_ip(req.headers(), peer, st.trust_proxy);
+    let ip = st.client_ip(req.headers(), peer);
     if let Err(retry_after) = st.admin_rate_limiter.check(ip) {
         let mut resp = json_error(
             StatusCode::TOO_MANY_REQUESTS,
@@ -745,9 +960,11 @@ struct CallbackQuery {
 
 async fn auth_callback(
     State(st): State<Arc<AppState>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
     Query(q): Query<CallbackQuery>,
 ) -> Response {
+    let client_ip = st.client_ip(&headers, Some(peer.ip())).to_string();
     let Some(ref auth) = st.auth else {
         return text_status(StatusCode::NOT_FOUND, "OIDC not enabled\n");
     };
@@ -764,6 +981,13 @@ async fn auth_callback(
             })
             .unwrap_or(false);
         let (safe_code, safe_desc) = describe_oauth_error(&err);
+        log_security_audit(
+            st.data_dir.clone(),
+            "anonymous".to_string(),
+            "auth-denied",
+            Vec::new(),
+            json!({ "ip": client_ip, "reason": safe_code }),
+        );
         let mut resp = (
             StatusCode::FORBIDDEN,
             Html(format!(
@@ -804,6 +1028,13 @@ async fn auth_callback(
     .await;
     match res {
         Ok(Ok(sess)) => {
+            log_security_audit(
+                st.data_dir.clone(),
+                sess.user.clone(),
+                "auth-login",
+                Vec::new(),
+                json!({ "sub": sess.sub, "ip": client_ip }),
+            );
             let Ok(sealed) = auth.seal_json(b"packsync-session", &sess) else {
                 return text_status(StatusCode::INTERNAL_SERVER_ERROR, "Session seal failed\n");
             };
@@ -817,6 +1048,13 @@ async fn auth_callback(
             resp
         }
         Ok(Err(e)) if e.forbidden => {
+            log_security_audit(
+                st.data_dir.clone(),
+                "anonymous".to_string(),
+                "auth-denied",
+                Vec::new(),
+                json!({ "ip": client_ip, "forbidden": true, "reason": e.message }),
+            );
             let mut resp = (
                 StatusCode::FORBIDDEN,
                 Html(format!(
@@ -833,6 +1071,13 @@ async fn auth_callback(
             resp
         }
         Ok(Err(e)) => {
+            log_security_audit(
+                st.data_dir.clone(),
+                "anonymous".to_string(),
+                "auth-denied",
+                Vec::new(),
+                json!({ "ip": client_ip, "forbidden": false, "reason": e.message }),
+            );
             let mut resp = (
                 StatusCode::UNAUTHORIZED,
                 Html(format!(
@@ -853,8 +1098,19 @@ async fn auth_callback(
 }
 
 async fn auth_logout(
+    State(st): State<Arc<AppState>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
     Extension((auth, ident)): Extension<(Arc<AuthManager>, AuthIdentity)>,
 ) -> Response {
+    let client_ip = st.client_ip(&headers, Some(peer.ip())).to_string();
+    log_security_audit(
+        st.data_dir.clone(),
+        ident.user.clone(),
+        "auth-logout",
+        Vec::new(),
+        json!({ "sub": ident.sub, "ip": client_ip }),
+    );
     let auth_c = Arc::clone(&auth);
     let sid_opt = ident.sid;
     let end_session_url = tokio::task::spawn_blocking(move || {
@@ -1170,7 +1426,7 @@ async fn api_blob_put(
     // once a cryptographically signed manifest referencing them is committed.
     let remaining_quota = max_draft_bytes.saturating_sub(cur_staged.saturating_add(in_flight));
     let effective_limit = MAX_BLOB_UPLOAD_BYTES.min(remaining_quota);
-    let (tmp_guard, permit, draft_guard, got, size) = match stream_body_to_temp(
+    let streamed = match stream_body_to_temp(
         &st,
         &format!("upload-{sha}"),
         effective_limit,
@@ -1182,6 +1438,8 @@ async fn api_blob_put(
         Ok(v) => v,
         Err(r) => return r,
     };
+    let got = streamed.sha256.clone();
+    let size = streamed.size;
 
     if got != sha {
         return json_error(
@@ -1190,10 +1448,10 @@ async fn api_blob_put(
         );
     }
 
-    let tmp_path = tmp_guard.0.clone();
+    let tmp_path = streamed.file.0.clone();
     let q_lock = Arc::clone(&st.draft_quota_lock);
     let res = tokio::task::spawn_blocking(move || -> Result<(), (StatusCode, String)> {
-        let _keep = (tmp_guard, permit, draft_guard);
+        let _keep = streamed;
         let _ql = q_lock
             .lock()
             .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "quota lock poisoned".into()))?;
@@ -1230,12 +1488,24 @@ async fn api_blob_put(
 
 async fn api_bundle_preview(
     State(st): State<Arc<AppState>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
     Extension((auth, ident)): Extension<(Arc<AuthManager>, AuthIdentity)>,
     req: Request<Body>,
 ) -> Response {
+    let client_ip = st.client_ip(req.headers(), Some(peer.ip())).to_string();
+    let via = if ident.via_cli_token { "cli-token" } else { "oidc-ui" };
     let bound = match auth.required_key_for_identity(&ident) {
         Ok(opt) => opt.map(ToString::to_string),
-        Err(e) => return json_error(StatusCode::FORBIDDEN, e),
+        Err(e) => {
+            log_security_audit(
+                st.data_dir.clone(),
+                ident.user.clone(),
+                "bundle-preview-rejected",
+                Vec::new(),
+                json!({ "auth_via": via, "ip": client_ip, "reason": e }),
+            );
+            return json_error(StatusCode::FORBIDDEN, e);
+        }
     };
     let Ok(bundle_permit) = Arc::clone(&st.bundle_semaphore).try_acquire_owned() else {
         return json_error(
@@ -1243,34 +1513,57 @@ async fn api_bundle_preview(
             "Too many concurrent bundle uploads; please retry shortly",
         );
     };
-    let (tmp_guard, permit, _, _, _) =
-        match stream_body_to_temp(&st, "bundle-prev", MAX_BUNDLE_UPLOAD_BYTES, None, req.into_body()).await {
+    let bundle_limit = MAX_BUNDLE_UPLOAD_BYTES.min(st.max_tmp_bytes);
+    let streamed =
+        match stream_body_to_temp(&st, "bundle-prev", bundle_limit, None, req.into_body()).await {
             Ok(v) => v,
             Err(r) => return r,
         };
     let data_dir = st.data_dir.clone();
     let keys = st.snapshot_keys();
+    let insecure_dev = st.insecure_dev;
 
     let res = tokio::task::spawn_blocking(move || {
-        let _keep = (&tmp_guard, permit, bundle_permit);
-        preview_psbundle_file(&tmp_guard.0, &data_dir, &keys, bound.as_deref())
+        let _keep = (&streamed, bundle_permit);
+        preview_psbundle_file(&streamed.file.0, &data_dir, &keys, bound.as_deref(), insecure_dev)
     })
     .await;
     match res {
         Ok(Ok(prev)) => Json(prev).into_response(),
-        Ok(Err(e)) => json_error(StatusCode::BAD_REQUEST, e),
+        Ok(Err(e)) => {
+            log_security_audit(
+                st.data_dir.clone(),
+                ident.user.clone(),
+                "bundle-preview-rejected",
+                Vec::new(),
+                json!({ "auth_via": via, "ip": client_ip, "reason": e }),
+            );
+            json_error(StatusCode::BAD_REQUEST, e)
+        }
         Err(_) => json_error(StatusCode::INTERNAL_SERVER_ERROR, "preview panicked"),
     }
 }
 
 async fn api_bundle_apply(
     State(st): State<Arc<AppState>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
     Extension((auth, ident)): Extension<(Arc<AuthManager>, AuthIdentity)>,
     req: Request<Body>,
 ) -> Response {
+    let client_ip = st.client_ip(req.headers(), Some(peer.ip())).to_string();
+    let via_str = if ident.via_cli_token { "cli-token" } else { "oidc-ui" };
     let bound = match auth.required_key_for_identity(&ident) {
         Ok(opt) => opt.map(ToString::to_string),
-        Err(e) => return json_error(StatusCode::FORBIDDEN, e),
+        Err(e) => {
+            log_security_audit(
+                st.data_dir.clone(),
+                ident.user.clone(),
+                "bundle-apply-rejected",
+                Vec::new(),
+                json!({ "auth_via": via_str, "ip": client_ip, "reason": e }),
+            );
+            return json_error(StatusCode::FORBIDDEN, e);
+        }
     };
     let Ok(bundle_permit) = Arc::clone(&st.bundle_semaphore).try_acquire_owned() else {
         return json_error(
@@ -1278,19 +1571,21 @@ async fn api_bundle_apply(
             "Too many concurrent bundle uploads; please retry shortly",
         );
     };
-    let (tmp_guard, permit, _, _, _) =
-        match stream_body_to_temp(&st, "bundle-apply", MAX_BUNDLE_UPLOAD_BYTES, None, req.into_body()).await {
+    let bundle_limit = MAX_BUNDLE_UPLOAD_BYTES.min(st.max_tmp_bytes);
+    let streamed =
+        match stream_body_to_temp(&st, "bundle-apply", bundle_limit, None, req.into_body()).await {
             Ok(v) => v,
             Err(r) => return r,
         };
     let data_dir = st.data_dir.clone();
     let keys = st.snapshot_keys();
     let user = ident.user.clone();
-    let via = if ident.via_cli_token { "cli-token" } else { "oidc-ui" }.to_string();
+    let via = via_str.to_string();
+    let insecure_dev = st.insecure_dev;
 
     let res = tokio::task::spawn_blocking(move || {
-        let _keep = (&tmp_guard, permit, bundle_permit);
-        apply_psbundle_file(&tmp_guard.0, &data_dir, &keys, bound.as_deref(), &user, &via)
+        let _keep = (&streamed, bundle_permit);
+        apply_psbundle_file(&streamed.file.0, &data_dir, &keys, bound.as_deref(), &user, &via, insecure_dev)
     })
     .await;
     match res {
@@ -1305,27 +1600,50 @@ async fn api_bundle_apply(
             .await;
             Json(prev).into_response()
         }
-        Ok(Err(e)) => json_error(StatusCode::BAD_REQUEST, e),
+        Ok(Err(e)) => {
+            log_security_audit(
+                st.data_dir.clone(),
+                ident.user.clone(),
+                "bundle-apply-rejected",
+                Vec::new(),
+                json!({ "auth_via": via_str, "ip": client_ip, "reason": e }),
+            );
+            json_error(StatusCode::BAD_REQUEST, e)
+        }
         Err(_) => json_error(StatusCode::INTERNAL_SERVER_ERROR, "apply panicked"),
     }
 }
 
 async fn api_publish_commit(
     State(st): State<Arc<AppState>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
     Extension((auth, ident)): Extension<(Arc<AuthManager>, AuthIdentity)>,
     Json(req): Json<PublishCommitRequest>,
 ) -> Response {
+    let client_ip = st.client_ip(&headers, Some(peer.ip())).to_string();
     let data_dir = st.data_dir.clone();
     let keys = st.snapshot_keys();
+    let via_str = if ident.via_cli_token { "cli-token" } else { "oidc-ui" };
     let bound = match auth.required_key_for_identity(&ident) {
         Ok(opt) => opt.map(ToString::to_string),
-        Err(e) => return json_error(StatusCode::FORBIDDEN, e),
+        Err(e) => {
+            log_security_audit(
+                st.data_dir.clone(),
+                ident.user.clone(),
+                "publish-rejected",
+                Vec::new(),
+                json!({ "auth_via": via_str, "ip": client_ip, "reason": e }),
+            );
+            return json_error(StatusCode::FORBIDDEN, e);
+        }
     };
     let user = ident.user.clone();
-    let via = if ident.via_cli_token { "cli-token" } else { "oidc-ui" }.to_string();
+    let via = via_str.to_string();
+    let insecure_dev = st.insecure_dev;
 
     let res = tokio::task::spawn_blocking(move || {
-        apply_commit_request(req, &data_dir, &keys, bound.as_deref(), &user, &via)
+        apply_commit_request(req, &data_dir, &keys, bound.as_deref(), &user, &via, insecure_dev)
     })
     .await;
     match res {
@@ -1340,7 +1658,16 @@ async fn api_publish_commit(
             .await;
             Json(prev).into_response()
         }
-        Ok(Err(e)) => json_error(StatusCode::BAD_REQUEST, e),
+        Ok(Err(e)) => {
+            log_security_audit(
+                st.data_dir.clone(),
+                ident.user.clone(),
+                "publish-rejected",
+                Vec::new(),
+                json!({ "auth_via": via_str, "ip": client_ip, "reason": e }),
+            );
+            json_error(StatusCode::BAD_REQUEST, e)
+        }
         Err(_) => json_error(StatusCode::INTERNAL_SERVER_ERROR, "commit panicked"),
     }
 }
@@ -1384,14 +1711,33 @@ struct GcReq {
 
 async fn api_gc(
     State(st): State<Arc<AppState>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Extension((_auth, ident)): Extension<(Arc<AuthManager>, AuthIdentity)>,
     Json(req): Json<GcReq>,
 ) -> Response {
+    let client_ip = st.client_ip(&headers, Some(peer.ip())).to_string();
     let data_dir = st.data_dir.clone();
     let res =
         tokio::task::spawn_blocking(move || gc_data_report(&data_dir, req.grace_secs, req.dry_run))
             .await;
     match res {
-        Ok(Ok(rep)) => Json(rep).into_response(),
+        Ok(Ok(rep)) => {
+            log_security_audit(
+                st.data_dir.clone(),
+                ident.user,
+                "gc",
+                Vec::new(),
+                json!({
+                    "ip": client_ip,
+                    "dry_run": rep.dry_run,
+                    "grace_secs": rep.grace_secs,
+                    "deleted_count": rep.deleted_blobs.len(),
+                    "freed_bytes": rep.freed_bytes,
+                }),
+            );
+            Json(rep).into_response()
+        }
         Ok(Err(e)) => json_error(StatusCode::BAD_REQUEST, e),
         Err(_) => json_error(StatusCode::INTERNAL_SERVER_ERROR, "gc panicked"),
     }
@@ -1469,6 +1815,9 @@ async fn api_tokens_list(
 }
 
 async fn api_tokens_mint(
+    State(st): State<Arc<AppState>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
     Extension((auth, ident)): Extension<(Arc<AuthManager>, AuthIdentity)>,
     Json(req): Json<MintTokenReq>,
 ) -> Response {
@@ -1478,22 +1827,61 @@ async fn api_tokens_mint(
             "CLI tokens cannot mint other CLI tokens; sign in via OIDC in /admin",
         );
     }
+    let client_ip = st.client_ip(&headers, Some(peer.ip())).to_string();
+    let user_log = ident.user.clone();
+    let sub_log = ident.sub.clone();
     let res = tokio::task::spawn_blocking(move || auth.mint_cli_token(&ident, req.label, req.ttl_mins)).await;
     match res {
-        Ok(Ok((token, info))) => Json(MintTokenResp { token, info }).into_response(),
-        Ok(Err(e)) => json_error(StatusCode::INTERNAL_SERVER_ERROR, e),
+        Ok(Ok((token, info))) => {
+            log_security_audit(
+                st.data_dir.clone(),
+                user_log,
+                "token-mint",
+                Vec::new(),
+                json!({
+                    "sub": sub_log,
+                    "ip": client_ip,
+                    "token_id": info.id,
+                    "label": info.label,
+                    "expires_at": info.expires_at,
+                }),
+            );
+            Json(MintTokenResp { token, info }).into_response()
+        }
+        Ok(Err(e)) => {
+            let status = if e.contains("limit reached") {
+                StatusCode::TOO_MANY_REQUESTS
+            } else {
+                StatusCode::INTERNAL_SERVER_ERROR
+            };
+            json_error(status, e)
+        }
         Err(_) => json_error(StatusCode::INTERNAL_SERVER_ERROR, "token mint failed"),
     }
 }
 
 async fn api_tokens_revoke(
+    State(st): State<Arc<AppState>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
     Extension((auth, ident)): Extension<(Arc<AuthManager>, AuthIdentity)>,
     AxumPath(id): AxumPath<String>,
 ) -> Response {
-    let sub = ident.sub;
-    let user = ident.user;
+    let client_ip = st.client_ip(&headers, Some(peer.ip())).to_string();
+    let sub = ident.sub.clone();
+    let user = ident.user.clone();
+    let id_log = id.clone();
     match tokio::task::spawn_blocking(move || auth.revoke_cli_token(sub.as_deref(), &user, &id)).await {
-        Ok(true) => Json(json!({ "ok": true })).into_response(),
+        Ok(true) => {
+            log_security_audit(
+                st.data_dir.clone(),
+                ident.user,
+                "token-revoke",
+                Vec::new(),
+                json!({ "sub": ident.sub, "ip": client_ip, "token_id": id_log }),
+            );
+            Json(json!({ "ok": true })).into_response()
+        }
         Ok(false) => json_error(StatusCode::NOT_FOUND, "Token not found"),
         Err(_) => json_error(StatusCode::INTERNAL_SERVER_ERROR, "token revoke failed"),
     }
@@ -1696,6 +2084,7 @@ async fn api_draft_get(
 }
 
 async fn api_draft_put(
+    State(st): State<Arc<AppState>>,
     Extension((auth, ident)): Extension<(Arc<AuthManager>, AuthIdentity)>,
     AxumPath(name): AxumPath<String>,
     Json(mut draft): Json<DraftPack>,
@@ -1704,8 +2093,9 @@ async fn api_draft_put(
         draft.name = name;
     }
     let user = ident.user;
+    let insecure_dev = st.insecure_dev;
     let res = tokio::task::spawn_blocking(move || {
-        auth.with_db(|c| builder::save_draft(c, &draft, &user))?;
+        auth.with_db(|c| builder::save_draft_with_mode(c, &draft, &user, insecure_dev))?;
         Ok::<DraftPack, String>(draft)
     })
     .await;
@@ -1735,10 +2125,11 @@ async fn api_draft_import(
 ) -> Response {
     let data_dir = st.data_dir.clone();
     let user = ident.user;
+    let insecure_dev = st.insecure_dev;
     let res = tokio::task::spawn_blocking(move || -> Result<DraftPack, (StatusCode, String)> {
         let draft = builder::import_live_pack_to_draft(&data_dir, &pack)
             .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
-        auth.with_db(|c| builder::save_draft(c, &draft, &user))
+        auth.with_db(|c| builder::save_draft_with_mode(c, &draft, &user, insecure_dev))
             .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
         Ok(draft)
     })
@@ -1781,7 +2172,7 @@ async fn api_draft_upload_file(
         );
     }
     let effective_limit = MAX_DRAFT_UPLOAD_BYTES.min(max_draft_bytes.saturating_sub(cur_staged.saturating_add(in_flight)));
-    let (tmp_guard, permit, draft_guard, sha256, size) = match stream_body_to_temp(
+    let streamed = match stream_body_to_temp(
         &st,
         "draft",
         effective_limit,
@@ -1793,10 +2184,12 @@ async fn api_draft_upload_file(
         Ok(v) => v,
         Err(r) => return r,
     };
+    let sha256 = streamed.sha256.clone();
+    let size = streamed.size;
     let data_dir = st.data_dir.clone();
     let q_lock = Arc::clone(&st.draft_quota_lock);
     let res = tokio::task::spawn_blocking(move || -> Result<builder::DraftFile, (StatusCode, String)> {
-        let _keep = (&tmp_guard, permit, draft_guard);
+        let _keep = &streamed;
         let _ql = q_lock
             .lock()
             .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "quota lock poisoned".into()))?;
@@ -1811,7 +2204,7 @@ async fn api_draft_upload_file(
                 format!("Staging storage quota exceeded ({max_draft_bytes} bytes); run GC to free space"),
             ));
         }
-        builder::ingest_custom_draft_file_from_path(&data_dir, &q.path, &tmp_guard.0, sha256, size)
+        builder::ingest_custom_draft_file_from_path(&data_dir, &q.path, &streamed.file.0, sha256, size)
             .map_err(|e| (StatusCode::BAD_REQUEST, e))
     })
     .await;
@@ -1830,13 +2223,14 @@ async fn api_draft_export_unsigned(
     let data_dir = st.data_dir.clone();
     let base_url = auth.cfg.public_base_url.clone();
     let user = ident.user;
+    let insecure_dev = st.insecure_dev;
     let res = tokio::task::spawn_blocking(move || -> Result<builder::ExportUnsignedResponse, (StatusCode, String)> {
         let draft = match auth.with_read_db(|c| builder::get_draft(c, &name)) {
             Ok(Some(d)) => d,
             Ok(None) => return Err((StatusCode::NOT_FOUND, "Draft not found".into())),
             Err(e) => return Err((StatusCode::INTERNAL_SERVER_ERROR, e)),
         };
-        builder::export_unsigned_from_draft(&draft, &data_dir, &base_url, &user)
+        builder::export_unsigned_from_draft_with_mode(&draft, &data_dir, &base_url, &user, insecure_dev)
             .map_err(|e| (StatusCode::BAD_REQUEST, e))
     })
     .await;
@@ -2187,7 +2581,10 @@ pub fn run_serve(cfg: ServeConfig) -> Result<(), String> {
             pub_keys_path: cfg.pub_keys_path,
             allow_key_management: cfg.allow_key_management,
             max_draft_blob_bytes: cfg.max_draft_blob_bytes,
+            max_tmp_bytes: cfg.max_tmp_bytes,
             trust_proxy: cfg.trust_proxy,
+            trusted_proxies: cfg.trusted_proxies,
+            insecure_dev: cfg.insecure_dev,
             mc_versions_cache: std::sync::RwLock::new(HashMap::new()),
             loader_versions_cache: std::sync::RwLock::new(HashMap::new()),
             verify_in_progress: Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -2205,6 +2602,8 @@ pub fn run_serve(cfg: ServeConfig) -> Result<(), String> {
             )),
             draft_quota_lock: Arc::new(std::sync::Mutex::new(())),
             draft_reserved_bytes: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            tmp_quota_lock: Arc::new(std::sync::Mutex::new(())),
+            tmp_reserved_bytes: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         });
 
         let admin_enabled = state.auth.is_some();
@@ -2272,6 +2671,8 @@ pub fn run_serve(cfg: ServeConfig) -> Result<(), String> {
             ));
 
         let app = Router::new()
+            // Internal container health probe (not exposed publicly by Nginx/Caddy)
+            .route("/healthz", get(healthz_handler).head(healthz_handler).fallback(method_not_allowed_handler))
             // Public read-only endpoints (HTTP §1)
             .route("/", get(public_root).head(public_root).fallback(method_not_allowed_handler))
             .route(
@@ -2301,7 +2702,7 @@ pub fn run_serve(cfg: ServeConfig) -> Result<(), String> {
             .merge(admin_api_routes)
             .fallback(fallback_handler)
             .layer(middleware::from_fn(security_headers_middleware))
-            .with_state(state);
+            .with_state(Arc::clone(&state));
 
         let listener = tokio::net::TcpListener::bind(&cfg.listen)
             .await
@@ -2313,13 +2714,86 @@ pub fn run_serve(cfg: ServeConfig) -> Result<(), String> {
             cfg.listen,
             if admin_enabled { "ENABLED at /admin" } else { "disabled (read-only static mode)" }
         );
-        axum::serve(
+        let shutdown_state = Arc::clone(&state);
+        let (stop_tx, mut stop_rx) = tokio::sync::watch::channel(false);
+        let maint_state = Arc::clone(&state);
+        let maint_handle = tokio::spawn(async move {
+            let mut interval = tokio::time::interval(std::time::Duration::from_secs(3600));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            // Skip immediate tick (startup cleanup already ran)
+            interval.tick().await;
+            loop {
+                tokio::select! {
+                    _ = interval.tick() => {
+                        let dd = maint_state.data_dir.clone();
+                        let auth_opt = maint_state.auth.clone();
+                        let _ = tokio::task::spawn_blocking(move || {
+                            let _ = crate::storage::cleanup_stale_tmp(&dd, crate::storage::MIN_GC_GRACE_SECS);
+                            if let Some(auth) = auth_opt {
+                                auth.purge_expired_rows();
+                            }
+                        }).await;
+                    }
+                    _ = stop_rx.changed() => {
+                        if *stop_rx.borrow() {
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+
+        let serve_res = axum::serve(
             listener,
             app.into_make_service_with_connect_info::<SocketAddr>(),
         )
+        .with_graceful_shutdown(shutdown_signal())
         .await
-        .map_err(|e| format!("server error: {e}"))
+        .map_err(|e| format!("server error: {e}"));
+
+        let _ = stop_tx.send(true);
+        let _ = maint_handle.await;
+
+        // All active HTTP handlers have now drained; clean up temp files and checkpoint SQLite WAL cleanly
+        let dd_exit = shutdown_state.data_dir.clone();
+        let auth_exit = shutdown_state.auth.clone();
+        let removed_tmp = tokio::task::spawn_blocking(move || {
+            let removed = crate::storage::cleanup_stale_tmp(&dd_exit, 0);
+            if let Some(auth) = auth_exit {
+                auth.checkpoint_db();
+            }
+            removed
+        })
+        .await
+        .unwrap_or(0);
+        println!("Shutdown complete (cleaned {removed_tmp} temp file(s)).");
+        serve_res
     })
+}
+
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+    #[cfg(unix)]
+    let terminate = async {
+        if let Ok(mut sig) = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            sig.recv().await;
+        } else {
+            std::future::pending::<()>().await;
+        }
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        _ = ctrl_c => {
+            println!("Received SIGINT, shutting down gracefully...");
+        }
+        _ = terminate => {
+            println!("Received SIGTERM, shutting down gracefully...");
+        }
+    }
 }
 
 #[cfg(test)]
@@ -2353,19 +2827,37 @@ mod tests {
         let docker_peer: IpAddr = "172.18.0.1".parse().unwrap();
 
         // trust_proxy=false ignores headers even from loopback
-        assert_eq!(extract_client_ip(&hdrs, Some(loopback_peer), false), loopback_peer);
+        assert_eq!(extract_client_ip(&hdrs, Some(loopback_peer), false, &[]), loopback_peer);
         // trust_proxy=true ignores headers from non-private/public peer
-        assert_eq!(extract_client_ip(&hdrs, Some(public_peer), true), public_peer);
+        assert_eq!(extract_client_ip(&hdrs, Some(public_peer), true, &[]), public_peer);
         // trust_proxy=true honors X-Real-IP from loopback/Docker bridge
         assert_eq!(
-            extract_client_ip(&hdrs, Some(docker_peer), true),
+            extract_client_ip(&hdrs, Some(docker_peer), true, &[]),
             "203.0.113.5".parse::<IpAddr>().unwrap()
+        );
+
+        // Explicit trusted proxy allowlist rejects unlisted private LAN peers
+        let allow = parse_trusted_proxies(Some("10.0.0.4/32,10.0.0.5/32")).unwrap();
+        let heimdall: IpAddr = "10.0.0.4".parse().unwrap();
+        let mapped_heimdall: IpAddr = "::ffff:10.0.0.4".parse().unwrap();
+        let other_lan: IpAddr = "10.0.0.99".parse().unwrap();
+        assert_eq!(
+            extract_client_ip(&hdrs, Some(heimdall), true, &allow),
+            "203.0.113.5".parse::<IpAddr>().unwrap()
+        );
+        assert_eq!(
+            extract_client_ip(&hdrs, Some(mapped_heimdall), true, &allow),
+            "203.0.113.5".parse::<IpAddr>().unwrap()
+        );
+        assert_eq!(
+            extract_client_ip(&hdrs, Some(other_lan), true, &allow),
+            other_lan
         );
 
         // Without X-Real-IP, uses rightmost X-Forwarded-For (not spoofed leftmost)
         hdrs.remove("x-real-ip");
         assert_eq!(
-            extract_client_ip(&hdrs, Some(loopback_peer), true),
+            extract_client_ip(&hdrs, Some(loopback_peer), true, &[]),
             "203.0.113.9".parse::<IpAddr>().unwrap()
         );
     }

@@ -561,6 +561,11 @@ function renderAuditDetails(e, idx) {
   const metaPills = [];
   if (d.index_revision != null) metaPills.push(`<span class="pill">index rev ${esc(d.index_revision)}</span>`);
   if (d.auth_via) metaPills.push(`<span class="pill">${esc(d.auth_via)}</span>`);
+  if (d.ip) metaPills.push(`<span class="pill">ip ${esc(d.ip)}</span>`);
+  if (d.token_id) metaPills.push(`<span class="pill">token ${esc(d.token_id)}</span>`);
+  if (d.label) metaPills.push(`<span class="pill">${esc(d.label)}</span>`);
+  if (d.dry_run != null) metaPills.push(`<span class="pill">${d.dry_run ? 'dry-run' : 'live'}</span>`);
+  if (d.deleted_count != null) metaPills.push(`<span class="pill">deleted ${esc(d.deleted_count)} (${fmtBytes(d.freed_bytes || 0)})</span>`);
   if (d.expires_days != null) metaPills.push(`<span class="pill warn">expires ${esc(d.expires_days)}d</span>`);
   if (d.manifests != null && !d.packs && !d.variants) {
     metaPills.push(`<span class="pill">${esc(d.manifests)} manifest(s)</span>`);
@@ -607,6 +612,9 @@ function renderAuditDetails(e, idx) {
   }
   if (d.pack && !d.removed_packs) {
     lines.push(`<div class="audit-line diff-rem">Unpublished pack: <b>${esc(d.pack)}</b></div>`);
+  }
+  if (d.reason) {
+    lines.push(`<div class="audit-line diff-rem">${esc(d.reason)}</div>`);
   }
 
   const rawJson = JSON.stringify(e, null, 2);

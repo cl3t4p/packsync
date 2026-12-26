@@ -639,6 +639,7 @@ public final class Sync {
             for (Path p : ds) {
                 String name = p.getFileName().toString().toLowerCase(Locale.ROOT);
                 if (Files.isSymbolicLink(p) || !Files.isRegularFile(p, java.nio.file.LinkOption.NOFOLLOW_LINKS) || !name.endsWith(".jar")) continue;
+                if (isSelfJar(p)) continue;
                 String normLower = p.toAbsolutePath().normalize().toString().toLowerCase(Locale.ROOT);
                 if (keepPathsLower.contains(normLower)) continue;
                 Files.delete(p);
@@ -653,10 +654,15 @@ public final class Sync {
 
     // ---------------------------------------------------------------- helpers
 
+    /** Returns true if {@code target} points to the running packsync agent jar itself. */
+    private static boolean isSelfJar(Path target) {
+        Path self = Installer.selfJar();
+        return self != null && target.toAbsolutePath().normalize().equals(self.toAbsolutePath().normalize());
+    }
+
     /** Refuses to overwrite or delete the running packsync agent jar itself. */
     private static void assertNotSelfJar(Path target) throws SecurityViolationException {
-        Path self = Installer.selfJar();
-        if (self != null && target.toAbsolutePath().normalize().equals(self.toAbsolutePath().normalize())) {
+        if (isSelfJar(target)) {
             throw new SecurityViolationException(
                     "Refusing to overwrite or delete the running packsync agent jar: " + target);
         }

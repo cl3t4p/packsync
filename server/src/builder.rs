@@ -12,8 +12,8 @@ use crate::storage::{
     record_known_manifest_revision,
 };
 use crate::validate::{
-    SHA256_RE, check_path, glob_to_regex, is_valid_pack_name, is_valid_variant_name,
-    validate_public_base_url,
+    SHA256_RE, check_path, glob_to_regex, is_modrinth_cdn_url, is_valid_pack_name,
+    is_valid_variant_name, validate_https_only_url, validate_public_base_url,
 };
 use chrono::{SecondsFormat, Utc};
 use rusqlite::{Connection, OptionalExtension, params};
@@ -29,6 +29,7 @@ use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipWriter};
 
 pub const UNSIGNED_FORMAT: &str = "packsync-unsigned-v1";
+const MAX_SAVED_DRAFTS: i64 = 100;
 const MODRINTH_API: &str = "https://api.modrinth.com/v2";
 const USER_AGENT: &str = "packsync-srv/2.0.0 (pack-builder)";
 
@@ -199,7 +200,35 @@ pub fn get_draft(conn: &Connection, name: &str) -> Result<Option<DraftPack>, Str
 }
 
 pub fn save_draft(conn: &Connection, draft: &DraftPack, user: &str) -> Result<(), String> {
-    validate_draft_basic(draft)?;
+    save_draft_with_mode(conn, draft, user, false)
+}
+
+pub fn save_draft_with_mode(
+    conn: &Connection,
+    draft: &DraftPack,
+    user: &str,
+    insecure_dev: bool,
+) -> Result<(), String> {
+    validate_draft_basic(draft, insecure_dev)?;
+    let exists: bool = conn
+        .query_row(
+            "SELECT 1 FROM pack_drafts WHERE name = ?1",
+            params![draft.name],
+            |_| Ok(()),
+        )
+        .optional()
+        .map_err(|e| format!("check draft '{}': {e}", draft.name))?
+        .is_some();
+    if !exists {
+        let count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM pack_drafts", [], |r| r.get(0))
+            .unwrap_or(0);
+        if count >= MAX_SAVED_DRAFTS {
+            return Err(format!(
+                "Draft limit reached ({MAX_SAVED_DRAFTS}); delete an unused draft first"
+            ));
+        }
+    }
     let raw = serde_json::to_string(draft).map_err(|e| format!("serialize draft: {e}"))?;
     let now = Utc::now().timestamp();
     conn.execute(
@@ -222,7 +251,7 @@ pub fn delete_draft(conn: &Connection, name: &str) -> Result<bool, String> {
     Ok(n > 0)
 }
 
-fn validate_draft_basic(draft: &DraftPack) -> Result<(), String> {
+fn validate_draft_basic(draft: &DraftPack, insecure_dev: bool) -> Result<(), String> {
     if !is_valid_pack_name(&draft.name) {
         return Err(format!("Invalid pack name '{}'", draft.name));
     }
@@ -249,7 +278,7 @@ fn validate_draft_basic(draft: &DraftPack) -> Result<(), String> {
         if let Some(ref u) = f.url
             && !u.is_empty()
         {
-            validate_public_base_url(u, false)
+            validate_https_only_url(u, insecure_dev)
                 .map_err(|e| format!("Invalid url for '{}': {e}", f.path))?;
         }
         if !seen.insert(f.path.to_ascii_lowercase()) {
@@ -268,7 +297,7 @@ fn validate_draft_basic(draft: &DraftPack) -> Result<(), String> {
             if let Some(ref u) = ov.url
                 && !u.is_empty()
             {
-                validate_public_base_url(u, false)
+                validate_https_only_url(u, insecure_dev)
                     .map_err(|e| format!("[{vn}] invalid overlay url for '{}': {e}", ov.path))?;
             }
         }
@@ -316,7 +345,7 @@ pub fn import_live_pack_to_draft(data_dir: &Path, pack_name: &str) -> Result<Dra
     let mut base_files_map: BTreeMap<String, DraftFile> = BTreeMap::new();
     let to_draft_file = |e: &ManifestFileEntry| -> DraftFile {
         let is_local = e.url.ends_with(&format!("/files/{}", e.sha256));
-        let is_modrinth = e.url.starts_with("https://cdn.modrinth.com/");
+        let is_modrinth = is_modrinth_cdn_url(&e.url);
         DraftFile {
             path: e.path.clone(),
             sha256: e.sha256.clone(),
@@ -727,7 +756,7 @@ pub fn modrinth_resolve_version(
         .get("url")
         .and_then(Value::as_str)
         .ok_or_else(|| "Modrinth file missing url".to_string())?;
-    if !cdn_url.starts_with("https://cdn.modrinth.com/") {
+    if !is_modrinth_cdn_url(cdn_url) {
         return Err(format!("Unexpected non-Modrinth CDN URL: {cdn_url}"));
     }
     let expected_sha512 = primary
@@ -742,7 +771,7 @@ pub fn modrinth_resolve_version(
     // Stream from Modrinth CDN, validating every redirect BEFORE following, verify SHA-512, enforce size cap
     const MAX_MODRINTH_FILE_BYTES: u64 = 512 * 1024 * 1024; // 512 MiB cap
     let (mut dl, _final_uri) = get_with_validated_redirects(&agent, cdn_url, 3, |u| {
-        if u.starts_with("https://cdn.modrinth.com/") {
+        if is_modrinth_cdn_url(u) {
             Ok(())
         } else {
             Err(format!("Refusing unexpected non-Modrinth CDN redirect URL: {u}"))
@@ -933,7 +962,17 @@ pub fn export_unsigned_from_draft(
     public_base_url: &str,
     actor_user: &str,
 ) -> Result<ExportUnsignedResponse, String> {
-    validate_draft_basic(draft)?;
+    export_unsigned_from_draft_with_mode(draft, data_dir, public_base_url, actor_user, false)
+}
+
+pub fn export_unsigned_from_draft_with_mode(
+    draft: &DraftPack,
+    data_dir: &Path,
+    public_base_url: &str,
+    actor_user: &str,
+    insecure_dev: bool,
+) -> Result<ExportUnsignedResponse, String> {
+    validate_draft_basic(draft, insecure_dev)?;
     let base_url = public_base_url.trim_end_matches('/').to_string();
     let blobs_dir = data_dir.join("blobs");
     let draft_blobs_dir = data_dir.join(DRAFT_BLOBS_DIR);
@@ -1821,7 +1860,7 @@ pub fn run_sign_proposal(opts: SignProposalOptions<'_>) -> Result<(), String> {
         let mut local_cnt = 0usize;
         let mut other_hosts = HashSet::new();
         for f in &m.payload.files {
-            if f.url.starts_with("https://cdn.modrinth.com/") {
+            if is_modrinth_cdn_url(&f.url) {
                 modrinth_cnt += 1;
             } else if f.url.starts_with(&format!("{base_url}/files/")) {
                 local_cnt += 1;

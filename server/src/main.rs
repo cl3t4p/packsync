@@ -345,6 +345,8 @@ enum Commands {
         pub_keys: PathBuf,
         #[arg(long)]
         dry_run: bool,
+        #[arg(long)]
+        insecure_dev: bool,
     },
 
     /// Sign offline and push missing blobs + signed manifests directly to a remote packsync server
@@ -559,23 +561,35 @@ enum Commands {
         oidc_client_id: Option<String>,
         #[arg(long, env = "OIDC_CLIENT_SECRET")]
         oidc_client_secret: Option<String>,
+        /// Path to file containing OIDC_CLIENT_SECRET (preferred over raw env var)
+        #[arg(long, env = "OIDC_CLIENT_SECRET_FILE")]
+        oidc_client_secret_file: Option<PathBuf>,
         #[arg(long, env = "OIDC_REQUIRED_GROUP", default_value = "packsync-maintainers")]
         oidc_required_group: String,
         #[arg(long, env = "OIDC_GROUPS_CLAIM", default_value = "groups")]
         oidc_groups_claim: String,
         #[arg(long, env = "SESSION_SECRET")]
         session_secret: Option<String>,
+        /// Path to file containing SESSION_SECRET (preferred over raw env var)
+        #[arg(long, env = "SESSION_SECRET_FILE")]
+        session_secret_file: Option<PathBuf>,
         #[arg(long, env = "PACKSYNC_KEY_BINDINGS")]
         key_bindings: Option<String>,
         /// Allow adding/removing trusted public keys at runtime via /api/admin/keys (disabled by default)
         #[arg(long, env = "PACKSYNC_ALLOW_KEY_MANAGEMENT")]
         allow_key_management: bool,
-        /// Maximum total bytes allowed in private staging directory data/draft-blobs/ (default 4 GiB)
+        /// Maximum total bytes allowed in private staging directory data/draft-blobs/ (default 2 GiB)
         #[arg(long, env = "PACKSYNC_MAX_DRAFT_BLOB_BYTES", default_value_t = http::DEFAULT_MAX_DRAFT_BLOB_BYTES)]
         max_draft_blob_bytes: u64,
-        /// Trust X-Real-IP / rightmost X-Forwarded-For from loopback/private reverse-proxy peers for rate limiting
+        /// Maximum total bytes allowed in temporary upload directory data/tmp/ (default 2 GiB)
+        #[arg(long, env = "PACKSYNC_MAX_TMP_BYTES", default_value_t = http::DEFAULT_MAX_TMP_BYTES)]
+        max_tmp_bytes: u64,
+        /// Trust X-Real-IP / rightmost X-Forwarded-For from trusted reverse-proxy peers for rate limiting
         #[arg(long, env = "PACKSYNC_TRUST_PROXY")]
         trust_proxy: bool,
+        /// Optional comma-separated IP/CIDR allowlist of trusted reverse proxies (e.g. "10.0.0.4/32,10.0.0.5/32,172.16.0.0/12")
+        #[arg(long, env = "PACKSYNC_TRUSTED_PROXIES")]
+        trusted_proxies: Option<String>,
         /// Per-IP requests/min limit for /auth/* and /admin (0 disables in-app limiting)
         #[arg(long, env = "PACKSYNC_AUTH_RATE_LIMIT", default_value_t = http::DEFAULT_AUTH_RATE_LIMIT_PER_MIN)]
         auth_rate_limit: u32,
@@ -584,6 +598,12 @@ enum Commands {
         admin_rate_limit: u32,
         #[arg(long, env = "PACKSYNC_INSECURE_DEV")]
         insecure_dev: bool,
+    },
+
+    /// Probe local /healthz endpoint (for shell-less distroless container HEALTHCHECK)
+    Healthcheck {
+        #[arg(long, default_value = "http://127.0.0.1:8080/healthz")]
+        url: String,
     },
 
     /// Create an example pack source directory with fake Fabric mods
@@ -658,6 +678,23 @@ fn read_passphrase(
         }
     }
     Ok(p1)
+}
+
+fn resolve_secret_opt(
+    val: Option<String>,
+    file: Option<PathBuf>,
+    name: &str,
+) -> Result<Option<String>, String> {
+    if let Some(p) = file {
+        let raw = fs::read_to_string(&p)
+            .map_err(|e| format!("read {name}_FILE {}: {e}", p.display()))?;
+        let trimmed = raw.trim().to_string();
+        if trimmed.is_empty() {
+            return Err(format!("{name}_FILE {} is empty", p.display()));
+        }
+        return Ok(Some(trimmed));
+    }
+    Ok(val.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()))
 }
 
 fn resolve_token(token: Option<String>, token_env: Option<String>) -> Result<Option<String>, String> {
@@ -827,12 +864,13 @@ fn run() -> Result<(), String> {
             data,
             pub_keys,
             dry_run,
+            insecure_dev,
         } => {
             let keys = load_public_keys(&pub_keys)?;
             let prev = if dry_run {
-                preview_psbundle_file(&bundle, &data, &keys, None)?
+                preview_psbundle_file(&bundle, &data, &keys, None, insecure_dev)?
             } else {
-                let p = apply_psbundle_file(&bundle, &data, &keys, None, &current_user(), "cli-apply")?;
+                let p = apply_psbundle_file(&bundle, &data, &keys, None, &current_user(), "cli-apply", insecure_dev)?;
                 if let Ok(conn) = open_local_db(&data) {
                     let _ = search::rebuild_packs_fts(&conn, &data, &keys);
                 }
@@ -1502,17 +1540,29 @@ fn run() -> Result<(), String> {
             oidc_issuer,
             oidc_client_id,
             oidc_client_secret,
+            oidc_client_secret_file,
             oidc_required_group,
             oidc_groups_claim,
             session_secret,
+            session_secret_file,
             key_bindings,
             allow_key_management,
             max_draft_blob_bytes,
+            max_tmp_bytes,
             trust_proxy,
+            trusted_proxies,
             auth_rate_limit,
             admin_rate_limit,
             insecure_dev,
         } => {
+            let parsed_trusted_proxies = http::parse_trusted_proxies(trusted_proxies.as_deref())?;
+            let oidc_client_secret = resolve_secret_opt(
+                oidc_client_secret,
+                oidc_client_secret_file,
+                "OIDC_CLIENT_SECRET",
+            )?;
+            let session_secret =
+                resolve_secret_opt(session_secret, session_secret_file, "SESSION_SECRET")?;
             let explicit_pub = pub_keys.is_some();
             let effective_pub_path = pub_keys.or_else(|| {
                 if oidc_issuer.is_some() {
@@ -1533,13 +1583,18 @@ fn run() -> Result<(), String> {
             };
             let _ = storage::cleanup_stale_tmp(&data, storage::MIN_GC_GRACE_SECS);
             let auth = if let Some(issuer) = oidc_issuer {
-                let issuer = validate::validate_public_base_url(&issuer, insecure_dev)
+                let issuer_parsed = validate::validate_https_only_url(&issuer, insecure_dev)
                     .map_err(|e| format!("unsafe OIDC_ISSUER_URL: {e}"))?;
+                let issuer = issuer_parsed.as_str().trim_end_matches('/').to_string();
                 let client_id = oidc_client_id
                     .ok_or_else(|| "OIDC_CLIENT_ID / --oidc-client-id is required when OIDC is enabled".to_string())?;
                 let pub_url = public_url
                     .ok_or_else(|| "PUBLIC_BASE_URL / --public-url is required when OIDC is enabled (for /auth/callback)".to_string())?;
-                let pub_url = validate::validate_public_base_url(&pub_url, insecure_dev)?;
+                let pub_url = validate::validate_https_only_url(&pub_url, insecure_dev)
+                    .map_err(|e| format!("unsafe PUBLIC_BASE_URL: {e}"))?
+                    .as_str()
+                    .trim_end_matches('/')
+                    .to_string();
                 if oidc_required_group.trim().is_empty() {
                     return Err("OIDC_REQUIRED_GROUP / --oidc-required-group must not be empty (failing closed)".into());
                 }
@@ -1547,7 +1602,7 @@ fn run() -> Result<(), String> {
                     match session_secret.as_deref().map(str::trim) {
                         Some(sec) if sec.len() >= 32 => {}
                         _ => {
-                            return Err("SESSION_SECRET must be set to at least 32 characters in production (e.g. `openssl rand -hex 32`)".into());
+                            return Err("SESSION_SECRET (or SESSION_SECRET_FILE) must be set to at least 32 characters in production (e.g. `openssl rand -hex 32`)".into());
                         }
                     }
                 }
@@ -1605,10 +1660,38 @@ fn run() -> Result<(), String> {
                 pub_keys_path: effective_pub_path,
                 allow_key_management,
                 max_draft_blob_bytes,
+                max_tmp_bytes,
                 trust_proxy,
+                trusted_proxies: parsed_trusted_proxies,
                 auth_rate_limit_per_min: auth_rate_limit,
                 admin_rate_limit_per_min: admin_rate_limit,
+                insecure_dev,
             })
+        }
+        Commands::Healthcheck { url } => {
+            let parsed = url::Url::parse(&url).map_err(|e| format!("invalid healthcheck URL '{url}': {e}"))?;
+            let host = parsed.host_str().unwrap_or("");
+            if parsed.scheme() != "http"
+                || !(host == "127.0.0.1" || host.eq_ignore_ascii_case("localhost") || host == "[::1]" || host == "::1")
+            {
+                return Err("healthcheck URL must target local loopback http://127.0.0.1/...".into());
+            }
+            let agent = ureq::Agent::new_with_config(
+                ureq::Agent::config_builder()
+                    .timeout_global(Some(std::time::Duration::from_secs(3)))
+                    .http_status_as_error(false)
+                    .max_redirects(0)
+                    .build(),
+            );
+            let resp = agent
+                .get(&url)
+                .call()
+                .map_err(|e| format!("healthcheck failed ({url}): {e}"))?;
+            if resp.status().as_u16() == 200 {
+                Ok(())
+            } else {
+                Err(format!("healthcheck unhealthy: HTTP {}", resp.status().as_u16()))
+            }
         }
         Commands::Example { dest } => run_example(&dest),
     }

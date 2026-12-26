@@ -1,17 +1,34 @@
 #!/bin/sh
 # Builds packsync.jar (needs JDK 17+ and Maven). Output is a single self-contained jar
 # with shaded, minimized Bouncy Castle ML-DSA-87 verifier that runs on Java 17+.
-# Usage: ./build.sh [folder]
+# Usage: ./build.sh [--allow-no-keys] [folder]
 # If folder/installer.properties, icon, or packsync-keys.json exists (default folder: this one),
-# they are baked into packsync.jar.
+# they are baked into packsync.jar. Fails by default if no signing public keys are found unless
+# --allow-no-keys is passed explicitly.
 set -e
-if [ -n "$1" ]; then
-    cfg=$(cd "$1" && pwd) || { echo "folder '$1' not found" >&2; exit 1; }
+allow_no_keys=0
+folder_arg=""
+for arg in "$@"; do
+    case "$arg" in
+        --allow-no-keys) allow_no_keys=1 ;;
+        -*) echo "unknown option '$arg'" >&2; exit 2 ;;
+        *)
+            if [ -n "$folder_arg" ]; then
+                echo "usage: $0 [--allow-no-keys] [folder]" >&2
+                exit 2
+            fi
+            folder_arg="$arg"
+            ;;
+    esac
+done
+
+if [ -n "$folder_arg" ]; then
+    cfg=$(cd "$folder_arg" && pwd) || { echo "folder '$folder_arg' not found" >&2; exit 1; }
 fi
 cd "$(dirname "$0")"
 cfg=${cfg:-$(pwd)}
 props="$cfg/installer.properties"
-[ -n "$1" ] && [ ! -f "$props" ] && [ ! -f "$cfg/packsync-keys.json" ] && {
+[ -n "$folder_arg" ] && [ ! -f "$props" ] && [ ! -f "$cfg/packsync-keys.json" ] && {
     echo "neither $props nor $cfg/packsync-keys.json found" >&2; exit 1;
 }
 
@@ -42,6 +59,12 @@ fi
 if [ -n "$keys_file" ]; then
     cp "$keys_file" build/resources/packsync-keys.json
     echo "Baked in signing public keys from $keys_file"
+elif [ "$allow_no_keys" -eq 1 ]; then
+    echo "WARNING: building packsync.jar WITHOUT embedded packsync-keys.json (--allow-no-keys); runtime requires -Dpacksync.keys=<path>" >&2
+else
+    echo "ERROR: no packsync-keys.json found in $cfg (and no keys= in installer.properties)." >&2
+    echo "Generate keys with 'packsync-srv keygen', place packsync-keys.json in $cfg, or pass --allow-no-keys explicitly." >&2
+    exit 1
 fi
 
 mvn -q -DskipTests clean package

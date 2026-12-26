@@ -19,7 +19,7 @@ use crate::storage::{
 };
 use crate::validate::{
     PackConfig, SHA256_RE, build_variant, check_path, is_valid_pack_name, is_valid_variant_name,
-    resolve_variants, validate_public_base_url,
+    resolve_variants, validate_https_only_url, validate_public_base_url,
 };
 use chrono::{DateTime, SecondsFormat, Utc};
 use rayon::prelude::*;
@@ -139,26 +139,13 @@ fn check_not_expired(expires: Option<&str>, what: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn check_http_url(raw: &str, what: &str) -> Result<(), String> {
-    let parsed = url::Url::parse(raw).map_err(|e| format!("{what}: invalid URL '{raw}': {e}"))?;
-    let host = parsed
-        .host_str()
-        .ok_or_else(|| format!("{what}: URL '{raw}' has no host"))?;
-    let is_local = host.eq_ignore_ascii_case("localhost")
-        || host == "127.0.0.1"
-        || host == "[::1]"
-        || host == "::1";
-    match parsed.scheme() {
-        "https" => Ok(()),
-        "http" if is_local => Ok(()),
-        "http" => Err(format!(
-            "{what}: refusing non-HTTPS URL '{raw}' (only https:// or loopback http:// allowed)"
-        )),
-        other => Err(format!("{what}: disallowed URL scheme '{other}' in '{raw}'")),
-    }
+fn check_http_url(raw: &str, what: &str, insecure_dev: bool) -> Result<(), String> {
+    validate_https_only_url(raw, insecure_dev)
+        .map(|_| ())
+        .map_err(|e| format!("{what}: {e}"))
 }
 
-fn validate_index_payload(idx: &IndexPayload) -> Result<(), String> {
+fn validate_index_payload(idx: &IndexPayload, insecure_dev: bool) -> Result<(), String> {
     if idx.schema != 2 {
         return Err(format!("packs/index.json: unsupported schema {}", idx.schema));
     }
@@ -167,7 +154,7 @@ fn validate_index_payload(idx: &IndexPayload) -> Result<(), String> {
     }
     check_not_expired(idx.expires.as_deref(), "packs/index.json")?;
     if let Some(ref inst) = idx.installer {
-        check_http_url(inst, "packs/index.json installer")?;
+        check_http_url(inst, "packs/index.json installer", insecure_dev)?;
     }
     if let Some(ref sha) = idx.installer_sha256
         && !SHA256_RE.is_match(sha)
@@ -189,7 +176,7 @@ fn validate_index_payload(idx: &IndexPayload) -> Result<(), String> {
                     p.name, vn
                 ));
             }
-            check_http_url(&vi.url, &format!("packs/index.json {}/{vn} url", p.name))?;
+            check_http_url(&vi.url, &format!("packs/index.json {}/{vn} url", p.name), insecure_dev)?;
             if let Some(rev) = vi.revision
                 && rev < 1
             {
@@ -207,7 +194,7 @@ fn validate_index_payload(idx: &IndexPayload) -> Result<(), String> {
                 ));
             }
             if let Some(ref mr) = vi.mrpack {
-                check_http_url(mr, &format!("packs/index.json {}/{vn} mrpack", p.name))?;
+                check_http_url(mr, &format!("packs/index.json {}/{vn} mrpack", p.name), insecure_dev)?;
             }
             if let Some(ref sha) = vi.mrpack_sha256
                 && !SHA256_RE.is_match(sha)
@@ -218,7 +205,7 @@ fn validate_index_payload(idx: &IndexPayload) -> Result<(), String> {
                 ));
             }
             if let Some(ref pr) = vi.prism {
-                check_http_url(pr, &format!("packs/index.json {}/{vn} prism", p.name))?;
+                check_http_url(pr, &format!("packs/index.json {}/{vn} prism", p.name), insecure_dev)?;
             }
             if let Some(ref sha) = vi.prism_sha256
                 && !SHA256_RE.is_match(sha)
@@ -238,6 +225,7 @@ fn validate_manifest_payload(
     variant: &str,
     m: &ManifestPayload,
     old: Option<&ManifestPayload>,
+    insecure_dev: bool,
 ) -> Result<(), String> {
     if m.schema != 2 {
         return Err(format!("{pack}/{variant}: unsupported schema {}", m.schema));
@@ -269,7 +257,7 @@ fn validate_manifest_payload(
         if !SHA256_RE.is_match(&f.sha256) {
             return Err(format!("{pack}/{variant}: bad sha256 for '{}'", f.path));
         }
-        check_http_url(&f.url, &format!("{pack}/{variant} file '{}'", f.path))?;
+        check_http_url(&f.url, &format!("{pack}/{variant} file '{}'", f.path), insecure_dev)?;
         if !seen.insert(f.path.to_ascii_lowercase()) {
             return Err(format!("{pack}/{variant}: duplicate path '{}'", f.path));
         }
@@ -472,6 +460,7 @@ fn verify_bundle_reader<R: Read + Seek>(
     data_dir: &Path,
     trusted_keys: &[HybridPublicKey],
     required_key_id: Option<&str>,
+    insecure_dev: bool,
 ) -> Result<VerifiedBundle, String> {
     if trusted_keys.is_empty() {
         return Err("server has no trusted public keys configured".into());
@@ -504,7 +493,7 @@ fn verify_bundle_reader<R: Read + Seek>(
             .map_err(|e| format!("packs/index.json signature INVALID: {e}"))?;
     let index_payload: IndexPayload = serde_json::from_slice(&idx_bytes)
         .map_err(|e| format!("parse packs/index.json payload: {e}"))?;
-    validate_index_payload(&index_payload)?;
+    validate_index_payload(&index_payload, insecure_dev)?;
 
     let old_index = read_existing_index(&data_dir.join("packs/index.json"));
     let old_idx_rev = old_index.as_ref().map(|i| i.revision).unwrap_or(0);
@@ -658,7 +647,7 @@ fn verify_bundle_reader<R: Read + Seek>(
                 .join(&variant)
                 .join("manifest.json"),
         );
-        validate_manifest_payload(&pack, &variant, &payload, old.as_ref())?;
+        validate_manifest_payload(&pack, &variant, &payload, old.as_ref(), insecure_dev)?;
 
         // Ensure every manifest is listed in signed packs/index.json with matching file count & total bytes
         let idx_v = index_payload
@@ -970,6 +959,49 @@ fn prune_orphaned_pack_dirs(packs_dir: &Path, index_payload: &IndexPayload) -> R
     Ok(())
 }
 
+/// Removes stale auxiliary archives (`pack.mrpack`, `prism.zip`, `packsync-installer.jar`)
+/// on disk when the newly committed signed `index_payload` no longer declares them.
+fn prune_stale_aux_files(data_dir: &Path, index_payload: &IndexPayload) -> Result<(), String> {
+    if index_payload.installer.is_none() {
+        let inst = data_dir.join("packsync-installer.jar");
+        if inst.is_file() {
+            fs::remove_file(&inst)
+                .map_err(|e| format!("prune stale packsync-installer.jar: {e}"))?;
+            let _ = fsync_dir(data_dir);
+        }
+    }
+    let packs_dir = data_dir.join("packs");
+    for p in &index_payload.packs {
+        for (vn, vi) in &p.variants {
+            let vdir = packs_dir.join(&p.name).join(vn);
+            if !vdir.is_dir() {
+                continue;
+            }
+            let mut changed = false;
+            if vi.mrpack.is_none() {
+                let mr = vdir.join("pack.mrpack");
+                if mr.is_file() {
+                    fs::remove_file(&mr)
+                        .map_err(|e| format!("prune stale {}/{vn}/pack.mrpack: {e}", p.name))?;
+                    changed = true;
+                }
+            }
+            if vi.prism.is_none() {
+                let pr = vdir.join("prism.zip");
+                if pr.is_file() {
+                    fs::remove_file(&pr)
+                        .map_err(|e| format!("prune stale {}/{vn}/prism.zip: {e}", p.name))?;
+                    changed = true;
+                }
+            }
+            if changed {
+                let _ = fsync_dir(&vdir);
+            }
+        }
+    }
+    Ok(())
+}
+
 fn apply_bundle_reader<R: Read + Seek>(
     z: &mut ZipArchive<R>,
     data_dir: &Path,
@@ -977,10 +1009,11 @@ fn apply_bundle_reader<R: Read + Seek>(
     required_key_id: Option<&str>,
     actor_user: &str,
     auth_via: &str,
+    insecure_dev: bool,
 ) -> Result<ReleasePreview, String> {
     let _lock = PublishLock::acquire(data_dir)?;
     // Re-verify under exclusive lock so revision monotonicity is race-free
-    let verified = verify_bundle_reader(z, data_dir, trusted_keys, required_key_id)?;
+    let verified = verify_bundle_reader(z, data_dir, trusted_keys, required_key_id, insecure_dev)?;
 
     let blobs_dir = data_dir.join("blobs");
     let tmp_dir = data_dir.join("tmp");
@@ -1095,7 +1128,10 @@ fn apply_bundle_reader<R: Read + Seek>(
         atomic_write_json(&dest, env)?;
     }
 
-    // 4. Delete removed variants & removed packs
+    // 4. Write signed packs/index.json atomically BEFORE pruning removed/stale artifacts
+    atomic_write_json(&packs_dir.join("index.json"), &verified.index_envelope)?;
+
+    // 5. Delete removed variants, removed packs, orphaned dirs, and stale auxiliary archives
     for (pack, variant) in &verified.meta.removed_variants {
         let vdir = packs_dir.join(pack).join(variant);
         if vdir.is_dir() {
@@ -1112,9 +1148,9 @@ fn apply_bundle_reader<R: Read + Seek>(
     }
 
     prune_orphaned_pack_dirs(&packs_dir, &verified.index_payload)?;
+    prune_stale_aux_files(data_dir, &verified.index_payload)?;
 
-    // 5. Write signed packs/index.json and regenerate static data/index.html
-    atomic_write_json(&packs_dir.join("index.json"), &verified.index_envelope)?;
+    // Regenerate static data/index.html
     let key_id_vec: Vec<String> = key_ids.into_iter().collect();
     let idx_val = serde_json::to_value(&verified.index_payload).unwrap();
     write_index_html(&data_dir.join("index.html"), &idx_val, &key_id_vec)?;
@@ -1149,7 +1185,7 @@ pub fn preview_psbundle(
 ) -> Result<ReleasePreview, String> {
     let mut z = ZipArchive::new(Cursor::new(bundle_bytes))
         .map_err(|e| format!("invalid .psbundle archive: {e}"))?;
-    let verified = verify_bundle_reader(&mut z, data_dir, trusted_keys, required_key_id)?;
+    let verified = verify_bundle_reader(&mut z, data_dir, trusted_keys, required_key_id, false)?;
     Ok(verified.preview)
 }
 
@@ -1158,10 +1194,11 @@ pub fn preview_psbundle_file(
     data_dir: &Path,
     trusted_keys: &[HybridPublicKey],
     required_key_id: Option<&str>,
+    insecure_dev: bool,
 ) -> Result<ReleasePreview, String> {
     let f = File::open(bundle_path).map_err(|e| format!("open bundle: {e}"))?;
     let mut z = ZipArchive::new(f).map_err(|e| format!("invalid .psbundle archive: {e}"))?;
-    let verified = verify_bundle_reader(&mut z, data_dir, trusted_keys, required_key_id)?;
+    let verified = verify_bundle_reader(&mut z, data_dir, trusted_keys, required_key_id, insecure_dev)?;
     Ok(verified.preview)
 }
 
@@ -1176,7 +1213,7 @@ pub fn apply_psbundle(
 ) -> Result<ReleasePreview, String> {
     let mut z = ZipArchive::new(Cursor::new(bundle_bytes))
         .map_err(|e| format!("invalid .psbundle archive: {e}"))?;
-    apply_bundle_reader(&mut z, data_dir, trusted_keys, required_key_id, actor_user, auth_via)
+    apply_bundle_reader(&mut z, data_dir, trusted_keys, required_key_id, actor_user, auth_via, false)
 }
 
 pub fn apply_psbundle_file(
@@ -1186,10 +1223,11 @@ pub fn apply_psbundle_file(
     required_key_id: Option<&str>,
     actor_user: &str,
     auth_via: &str,
+    insecure_dev: bool,
 ) -> Result<ReleasePreview, String> {
     let f = File::open(bundle_path).map_err(|e| format!("open bundle: {e}"))?;
     let mut z = ZipArchive::new(f).map_err(|e| format!("invalid .psbundle archive: {e}"))?;
-    apply_bundle_reader(&mut z, data_dir, trusted_keys, required_key_id, actor_user, auth_via)
+    apply_bundle_reader(&mut z, data_dir, trusted_keys, required_key_id, actor_user, auth_via, insecure_dev)
 }
 
 /// Verifies and atomically commits a direct `POST /api/admin/publish` request (after blobs were uploaded via PUT).
@@ -1200,6 +1238,7 @@ pub fn apply_commit_request(
     required_key_id: Option<&str>,
     actor_user: &str,
     auth_via: &str,
+    insecure_dev: bool,
 ) -> Result<ReleasePreview, String> {
     if trusted_keys.is_empty() {
         return Err("server has no trusted public keys configured".into());
@@ -1219,7 +1258,7 @@ pub fn apply_commit_request(
             .map_err(|e| format!("packs/index.json signature INVALID: {e}"))?;
     let index_payload: IndexPayload = serde_json::from_slice(&idx_bytes)
         .map_err(|e| format!("parse index payload: {e}"))?;
-    validate_index_payload(&index_payload)?;
+    validate_index_payload(&index_payload, insecure_dev)?;
 
     let old_index = read_existing_index(&packs_dir.join("index.json"));
     let old_idx_rev = old_index.as_ref().map(|i| i.revision).unwrap_or(0);
@@ -1255,7 +1294,7 @@ pub fn apply_commit_request(
         let old = read_existing_manifest(
             &packs_dir.join(&m.pack).join(&m.variant).join("manifest.json"),
         );
-        validate_manifest_payload(&m.pack, &m.variant, &payload, old.as_ref())?;
+        validate_manifest_payload(&m.pack, &m.variant, &payload, old.as_ref(), insecure_dev)?;
         let idx_v = index_payload
             .packs
             .iter()
@@ -1382,13 +1421,14 @@ pub fn apply_commit_request(
         }
     }
 
-    // 4. Promote staged/draft blobs into public data/blobs/, then commit manifests, removals, index.json, index.html
+    // 4. Promote staged/draft blobs, commit manifests & index.json atomically BEFORE pruning removals/stale aux
     for sha in &draft_blobs_to_promote {
         promote_draft_blob(data_dir, sha)?;
     }
     for (pack, variant, env) in &verified_manifests {
         atomic_write_json(&packs_dir.join(pack).join(variant).join("manifest.json"), env)?;
     }
+    atomic_write_json(&packs_dir.join("index.json"), &req.index_envelope)?;
     for (p, v) in &req.removed_variants {
         let vdir = packs_dir.join(p).join(v);
         if vdir.is_dir() {
@@ -1404,7 +1444,7 @@ pub fn apply_commit_request(
         }
     }
     prune_orphaned_pack_dirs(&packs_dir, &index_payload)?;
-    atomic_write_json(&packs_dir.join("index.json"), &req.index_envelope)?;
+    prune_stale_aux_files(data_dir, &index_payload)?;
     let key_id_vec: Vec<String> = key_ids.into_iter().collect();
     let idx_val = serde_json::to_value(&index_payload).unwrap();
     write_index_html(&data_dir.join("index.html"), &idx_val, &key_id_vec)?;
@@ -1489,6 +1529,7 @@ fn fetch_remote_index(
     server_url: &str,
     trusted_keys: Option<&[HybridPublicKey]>,
     fallback_keys: &[HybridPublicKey],
+    insecure_dev: bool,
 ) -> Result<Option<IndexPayload>, String> {
     let url = format!("{}/packs/index.json", server_url.trim_end_matches('/'));
     let mut resp = agent
@@ -1516,7 +1557,7 @@ fn fetch_remote_index(
     let raw = verify_remote_envelope(&env, CTX_INDEX, trusted_keys, fallback_keys, "packs/index.json")?;
     let idx: IndexPayload =
         serde_json::from_slice(&raw).map_err(|e| format!("parse remote index JSON: {e}"))?;
-    validate_index_payload(&idx)?;
+    validate_index_payload(&idx, insecure_dev || server_url.starts_with("http://127.0.0.1") || server_url.starts_with("http://localhost") || server_url.starts_with("http://[::1]"))?;
     check_known_index_revision(server_url, idx.revision)?;
     let active_scopes: HashSet<String> = idx
         .packs
@@ -1653,7 +1694,7 @@ fn prepare_offline_release(
     let agent = remote_agent();
     let fallback_pks = signer_public_keys(signers);
     let remote_index = if let Some(ref srv) = validated_server {
-        fetch_remote_index(&agent, srv, trusted_keys, &fallback_pks)?
+        fetch_remote_index(&agent, srv, trusted_keys, &fallback_pks, insecure_dev)?
     } else {
         None
     };
@@ -2031,7 +2072,7 @@ pub fn run_bundle_unpublish(
     let public_url = validate_public_base_url(server_url, insecure_dev)?;
     let agent = remote_agent();
     let fallback_pks = signer_public_keys(signers);
-    let mut idx = fetch_remote_index(&agent, &public_url, trusted_keys, &fallback_pks)?
+    let mut idx = fetch_remote_index(&agent, &public_url, trusted_keys, &fallback_pks, insecure_dev)?
         .ok_or_else(|| "remote server has no packs/index.json".to_string())?;
     let before = idx.packs.len();
     idx.packs.retain(|p| p.name != pack_name);
@@ -2194,7 +2235,7 @@ pub fn run_push_unpublish(
     let srv = validate_public_base_url(server_url, insecure_dev)?;
     let agent = remote_agent();
     let fallback_pks = signer_public_keys(signers);
-    let mut idx = fetch_remote_index(&agent, &srv, trusted_keys, &fallback_pks)?
+    let mut idx = fetch_remote_index(&agent, &srv, trusted_keys, &fallback_pks, insecure_dev)?
         .ok_or_else(|| "remote server has no packs/index.json".to_string())?;
     let before = idx.packs.len();
     idx.packs.retain(|p| p.name != pack_name);
@@ -2483,10 +2524,131 @@ mod tests {
             removed_variants: vec![],
             removed_packs: vec![],
         };
-        apply_commit_request(req, dir.path(), &[pk], None, "alice", "test").unwrap();
+        apply_commit_request(req, dir.path(), &[pk], None, "alice", "test", false).unwrap();
         assert!(
             !dir.path().join("packs/demo").exists(),
             "orphaned pack directory should be pruned when absent from signed index.json"
         );
+    }
+
+    #[test]
+    fn commit_prunes_stale_aux_archives_when_omitted_from_index() {
+        let dir = tempfile::tempdir().unwrap();
+        let kp = HybridKeyPair::generate(Some("test".into())).unwrap();
+        let pk = kp.to_public().unwrap();
+        let b1 = make_signed_bundle(&kp, "publish", &[], true, None);
+        apply_psbundle(&b1, dir.path(), &[pk.clone()], None, "alice", "test").unwrap();
+
+        // Simulate stale pack.mrpack, prism.zip, and packsync-installer.jar left on disk
+        let mr = dir.path().join("packs/demo/full/pack.mrpack");
+        let pr = dir.path().join("packs/demo/full/prism.zip");
+        let inst = dir.path().join("packsync-installer.jar");
+        fs::write(&mr, b"old-mrpack").unwrap();
+        fs::write(&pr, b"old-prism").unwrap();
+        fs::write(&inst, b"old-installer").unwrap();
+
+        let mod_bytes = b"fake-mod-bytes";
+        let mod_sha = hex::encode(Sha256::digest(mod_bytes));
+        let now = Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true);
+        let mf = ManifestPayload {
+            schema: 2,
+            pack: "demo".into(),
+            variant: "full".into(),
+            revision: 2,
+            generated: now.clone(),
+            expires: None,
+            files: vec![ManifestFileEntry {
+                path: "mods/a.jar".into(),
+                sha256: mod_sha.clone(),
+                size: mod_bytes.len() as u64,
+                url: format!("https://packs.example.com/files/{mod_sha}"),
+            }],
+            clean: vec!["mods".into()],
+        };
+        let mf_bytes = serde_json::to_vec_pretty(&mf).unwrap();
+        let mf_env = sign_envelope(&mf_bytes, CTX_MANIFEST, &[&kp]).unwrap();
+        let mut variants = BTreeMap::new();
+        variants.insert(
+            "full".into(),
+            IndexVariantInfo {
+                url: "https://packs.example.com/packs/demo/full/manifest.json".into(),
+                files: 1,
+                bytes: mod_bytes.len() as u64,
+                revision: Some(2),
+                manifest_sha256: Some(hex::encode(Sha256::digest(&mf_bytes))),
+                mrpack: None,
+                mrpack_sha256: None,
+                prism: None,
+                prism_sha256: None,
+            },
+        );
+        let idx = IndexPayload {
+            schema: 2,
+            revision: 2,
+            generated: now,
+            expires: None,
+            installer: None,
+            installer_sha256: None,
+            packs: vec![IndexPackInfo {
+                name: "demo".into(),
+                minecraft: Some("1.21.1".into()),
+                loader: Some("fabric 0.16.10".into()),
+                description: None,
+                variants,
+            }],
+        };
+        let idx_env = sign_envelope(&serde_json::to_vec_pretty(&idx).unwrap(), CTX_INDEX, &[&kp]).unwrap();
+        let req = PublishCommitRequest {
+            action: "publish".into(),
+            index_envelope: idx_env,
+            manifests: vec![SignedManifestCommit {
+                pack: "demo".into(),
+                variant: "full".into(),
+                envelope: mf_env,
+            }],
+            removed_variants: vec![],
+            removed_packs: vec![],
+        };
+        apply_commit_request(req, dir.path(), &[pk], None, "alice", "test", false).unwrap();
+        assert!(!mr.exists(), "stale pack.mrpack should be pruned");
+        assert!(!pr.exists(), "stale prism.zip should be pruned");
+        assert!(!inst.exists(), "stale packsync-installer.jar should be pruned");
+    }
+
+    #[test]
+    fn prod_mode_rejects_loopback_http_urls_in_index() {
+        let now = Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true);
+        let mut variants = BTreeMap::new();
+        variants.insert(
+            "full".into(),
+            IndexVariantInfo {
+                url: "http://127.0.0.1:8080/packs/demo/full/manifest.json".into(),
+                files: 0,
+                bytes: 0,
+                revision: Some(1),
+                manifest_sha256: None,
+                mrpack: None,
+                mrpack_sha256: None,
+                prism: None,
+                prism_sha256: None,
+            },
+        );
+        let idx = IndexPayload {
+            schema: 2,
+            revision: 1,
+            generated: now,
+            expires: None,
+            installer: None,
+            installer_sha256: None,
+            packs: vec![IndexPackInfo {
+                name: "demo".into(),
+                minecraft: None,
+                loader: None,
+                description: None,
+                variants,
+            }],
+        };
+        assert!(validate_index_payload(&idx, false).is_err());
+        assert!(validate_index_payload(&idx, true).is_ok());
     }
 }

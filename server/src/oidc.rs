@@ -27,6 +27,7 @@ pub const HOST_OIDC_TX_COOKIE: &str = "__Host-packsync_oidc_tx";
 const DISCOVERY_CACHE_TTL: StdDuration = StdDuration::from_secs(3600);
 const JWKS_CACHE_TTL: StdDuration = StdDuration::from_secs(3600);
 const MAX_CONSUMED_OIDC_STATES: i64 = 10_000;
+const MAX_ACTIVE_CLI_TOKENS_PER_USER: i64 = 20;
 const MAX_READ_POOL_CONNS: usize = 8;
 
 #[derive(Debug, Clone)]
@@ -372,7 +373,15 @@ impl AuthManager {
                 doc.issuer
             ));
         }
-        // Validate discovered endpoint URLs enforce HTTPS (unless loopback/insecure_dev)
+        // Validate discovered endpoint URLs enforce strict HTTPS (unless insecure_dev)
+        // AND share the exact origin (scheme, host, port) of the configured OIDC issuer.
+        let issuer_parsed = crate::validate::validate_https_only_url(base, self.cfg.insecure_dev)
+            .map_err(|e| format!("unsafe OIDC issuer_url: {e}"))?;
+        let issuer_origin = (
+            issuer_parsed.scheme().to_ascii_lowercase(),
+            issuer_parsed.host_str().unwrap_or("").to_ascii_lowercase(),
+            issuer_parsed.port_or_known_default(),
+        );
         for (label, ep) in [
             ("authorization_endpoint", Some(doc.authorization_endpoint.as_str())),
             ("token_endpoint", Some(doc.token_endpoint.as_str())),
@@ -381,8 +390,21 @@ impl AuthManager {
             ("end_session_endpoint", doc.end_session_endpoint.as_deref()),
         ] {
             if let Some(raw_ep) = ep {
-                crate::validate::validate_public_base_url(raw_ep, self.cfg.insecure_dev)
+                let ep_parsed = crate::validate::validate_https_only_url(raw_ep, self.cfg.insecure_dev)
                     .map_err(|e| format!("OIDC discovery unsafe {label}: {e}"))?;
+                let ep_origin = (
+                    ep_parsed.scheme().to_ascii_lowercase(),
+                    ep_parsed.host_str().unwrap_or("").to_ascii_lowercase(),
+                    ep_parsed.port_or_known_default(),
+                );
+                if ep_origin != issuer_origin {
+                    return Err(format!(
+                        "OIDC discovery {label} origin mismatch: expected {}://{}{}, got '{raw_ep}'",
+                        issuer_origin.0,
+                        issuer_origin.1,
+                        issuer_origin.2.map(|p| format!(":{p}")).unwrap_or_default()
+                    ));
+                }
             }
         }
         if let Ok(mut guard) = self.discovery.write() {
@@ -843,7 +865,30 @@ impl AuthManager {
             .map_err(|e| format!("serialize groups: {e}"))?;
 
         let conn = self.db.lock().map_err(|_| "DB lock poisoned".to_string())?;
-        let _ = conn.execute("DELETE FROM cli_tokens WHERE expires_at <= ?1", params![now.timestamp()]);
+        let now_ts = now.timestamp();
+        let _ = conn.execute("DELETE FROM cli_tokens WHERE expires_at <= ?1", params![now_ts]);
+        let active_count: i64 = if let Some(ref sub) = ident.sub
+            && !sub.is_empty()
+        {
+            conn.query_row(
+                "SELECT COUNT(*) FROM cli_tokens WHERE (sub = ?1 OR (sub IS NULL AND user = ?2)) AND expires_at > ?3",
+                params![sub, ident.user, now_ts],
+                |r| r.get(0),
+            )
+            .unwrap_or(0)
+        } else {
+            conn.query_row(
+                "SELECT COUNT(*) FROM cli_tokens WHERE sub IS NULL AND user = ?1 AND expires_at > ?2",
+                params![ident.user, now_ts],
+                |r| r.get(0),
+            )
+            .unwrap_or(0)
+        };
+        if active_count >= MAX_ACTIVE_CLI_TOKENS_PER_USER {
+            return Err(format!(
+                "Active CLI token limit reached ({MAX_ACTIVE_CLI_TOKENS_PER_USER}); revoke an existing token first"
+            ));
+        }
         conn.execute(
             "INSERT INTO cli_tokens (token_hash, id, sub, user, email, groups_json, label, created_at, expires_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
@@ -995,6 +1040,30 @@ impl AuthManager {
         res
     }
 
+    /// Purges expired sessions, CLI tokens, and OIDC state replay rows from SQLite.
+    pub fn purge_expired_rows(&self) {
+        let now_ts = Utc::now().timestamp();
+        if let Ok(conn) = self.db.lock() {
+            let _ = conn.execute("DELETE FROM sessions WHERE expires_at <= ?1", params![now_ts]);
+            let _ = conn.execute("DELETE FROM cli_tokens WHERE expires_at <= ?1", params![now_ts]);
+            let _ = conn.execute(
+                "DELETE FROM consumed_oidc_states WHERE expires_at <= ?1",
+                params![now_ts],
+            );
+        }
+    }
+
+    /// Runs a WAL checkpoint (TRUNCATE) during graceful shutdown so SQLite state is cleanly flushed.
+    pub fn checkpoint_db(&self) {
+        self.purge_expired_rows();
+        if let Ok(mut pool) = self.read_pool.lock() {
+            pool.clear();
+        }
+        if let Ok(conn) = self.db.lock() {
+            let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+        }
+    }
+
     pub fn revoke_cli_token(&self, for_sub: Option<&str>, for_user: &str, id: &str) -> bool {
         let Ok(conn) = self.db.lock() else {
             return false;
@@ -1034,10 +1103,8 @@ fn find_jwk(set: &JwkSet, kid: Option<&str>) -> Option<jsonwebtoken::jwk::Jwk> {
     } else if set.keys.len() == 1 {
         set.keys.first().filter(|j| jwk_allows_signature(j)).cloned()
     } else {
-        set.keys
-            .iter()
-            .find(|j| jwk_allows_signature(j))
-            .cloned()
+        // Refuse ambiguous ID tokens missing `kid` when the IdP publishes multiple keys
+        None
     }
 }
 
@@ -1218,5 +1285,52 @@ mod tests {
             })
             .unwrap();
         assert_eq!(count, MAX_CONSUMED_OIDC_STATES);
+    }
+
+    #[test]
+    fn cli_token_mint_enforces_per_user_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = AuthManager::new(
+            OidcConfig {
+                issuer_url: "https://auth.example.com/o/packsync".into(),
+                client_id: "cid".into(),
+                client_secret: None,
+                required_group: "maintainers".into(),
+                groups_claim: "groups".into(),
+                public_base_url: "https://packs.example.com".into(),
+                session_key: [3u8; 32],
+                insecure_dev: false,
+                key_bindings: HashMap::new(),
+            },
+            &dir.path().join(".packsync.db"),
+        )
+        .unwrap();
+        let alice = AuthIdentity {
+            sid: Some("s1".into()),
+            sub: Some("sub-alice".into()),
+            user: "alice".into(),
+            email: None,
+            groups: vec!["maintainers".into()],
+            csrf_token: Some("c1".into()),
+            via_cli_token: false,
+        };
+        for i in 0..MAX_ACTIVE_CLI_TOKENS_PER_USER {
+            mgr.mint_cli_token(&alice, format!("t-{i}"), 15).unwrap();
+        }
+        let err = mgr.mint_cli_token(&alice, "overflow".into(), 15).unwrap_err();
+        assert!(err.contains("limit reached"), "got: {err}");
+    }
+
+    #[test]
+    fn find_jwk_rejects_missing_kid_when_multiple_keys() {
+        let jwks: JwkSet = serde_json::from_value(serde_json::json!({
+            "keys": [
+                {"kty": "RSA", "kid": "k1", "use": "sig", "n": "AQAB", "e": "AQAB"},
+                {"kty": "RSA", "kid": "k2", "use": "sig", "n": "AQAB", "e": "AQAB"}
+            ]
+        }))
+        .unwrap();
+        assert!(find_jwk(&jwks, None).is_none());
+        assert!(find_jwk(&jwks, Some("k2")).is_some());
     }
 }

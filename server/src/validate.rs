@@ -432,6 +432,35 @@ pub fn validate_public_base_url(raw: &str, insecure_dev: bool) -> Result<String,
     Ok(raw.trim_end_matches('/').to_string())
 }
 
+/// Strict HTTPS validator for production server boundaries (OIDC endpoints, signed manifest URLs, drafts).
+/// Rejects ALL `http://` URLs (including loopback) unless `insecure_dev` is explicitly enabled.
+pub fn validate_https_only_url(raw: &str, insecure_dev: bool) -> Result<url::Url, String> {
+    let parsed = url::Url::parse(raw).map_err(|e| format!("invalid URL '{raw}': {e}"))?;
+    if parsed.host_str().is_none() {
+        return Err(format!("URL '{raw}' has no host"));
+    }
+    match parsed.scheme() {
+        "https" => Ok(parsed),
+        "http" if insecure_dev => Ok(parsed),
+        "http" => Err(format!(
+            "refusing non-HTTPS URL '{raw}' (strict https:// required unless --insecure-dev is enabled)"
+        )),
+        other => Err(format!("disallowed URL scheme '{other}' in '{raw}'")),
+    }
+}
+
+/// Strictly validates that `raw` is an HTTPS URL on `cdn.modrinth.com` with default port and no userinfo.
+pub fn is_modrinth_cdn_url(raw: &str) -> bool {
+    let Ok(parsed) = url::Url::parse(raw) else {
+        return false;
+    };
+    parsed.scheme() == "https"
+        && parsed.host_str() == Some("cdn.modrinth.com")
+        && parsed.port().is_none()
+        && parsed.username().is_empty()
+        && parsed.password().is_none()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -547,5 +576,20 @@ mod tests {
         symlink(pack_dir2.join("mods"), pack_dir2.join("mods/sub/loop")).unwrap();
         let err2 = build_variant(&pack_dir2, "full", &rv).unwrap_err();
         assert!(err2.contains("cycle"), "expected symlink cycle error, got: {err2}");
+    }
+
+    #[test]
+    fn strict_https_and_modrinth_cdn_url_checks() {
+        assert!(validate_https_only_url("https://packs.example.com/a", false).is_ok());
+        assert!(validate_https_only_url("http://127.0.0.1:8080/a", false).is_err());
+        assert!(validate_https_only_url("http://localhost:8080/a", false).is_err());
+        assert!(validate_https_only_url("http://127.0.0.1:8080/a", true).is_ok());
+        assert!(validate_https_only_url("file:///etc/passwd", true).is_err());
+
+        assert!(is_modrinth_cdn_url("https://cdn.modrinth.com/data/abc/versions/1/mod.jar"));
+        assert!(!is_modrinth_cdn_url("http://cdn.modrinth.com/data/abc/mod.jar"));
+        assert!(!is_modrinth_cdn_url("https://cdn.modrinth.com.evil.com/mod.jar"));
+        assert!(!is_modrinth_cdn_url("https://cdn.modrinth.com:8443/mod.jar"));
+        assert!(!is_modrinth_cdn_url("https://user@cdn.modrinth.com/mod.jar"));
     }
 }
