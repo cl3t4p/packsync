@@ -183,6 +183,8 @@
   .mr-title { font-weight: 700; font-size: 0.92rem; display: flex; align-items: center; gap: 0.4rem; flex-wrap: wrap; }
   .mr-desc { font-size: 0.8rem; color: var(--muted); margin: 0.15rem 0 0.35rem; overflow: hidden; text-overflow: ellipsis; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; }
   .chip-wrap { display: flex; flex-wrap: wrap; gap: 0.35rem; margin: 0.45rem 0; }
+  .chip-wrap.variant-chips { max-height: 260px; overflow-y: auto; padding: 0.45rem; background: #0a0e16; border: 1px solid var(--border); border-radius: 8px; }
+  .filter-pill.active { background: var(--accent-dim); border-color: var(--accent); color: var(--accent); }
   .mod-toggle {
     font-family: var(--mono); font-size: 0.76rem; padding: 0.22rem 0.5rem; border-radius: 6px;
     border: 1px solid var(--border); background: #0a0e16; color: var(--text); cursor: pointer; transition: 0.12s;
@@ -347,6 +349,11 @@
       <div class="card-head">
         <h3 style="margin:0">Pack Files (<span id="bFileCount">0</span>)</h3>
         <span class="muted">Base files shared across all variants unless excluded or overridden</span>
+      </div>
+      <div class="row-inline" style="margin-bottom:0.65rem">
+        <input id="draftFilesSearchInput" type="text" placeholder="Search pack files (FTS5): mod name, path, title, client, modrinth, blob…" style="flex:1">
+        <button id="draftFilesSearchClear" type="button" class="btn sm" style="display:none" data-action="clear-draft-files-search">Clear</button>
+        <span id="draftFilesSearchMeta" class="muted"></span>
       </div>
       <div id="bFilesTable"></div>
     </div>

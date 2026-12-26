@@ -1096,27 +1096,64 @@ async function deleteCurrentDraft() {
   }
 }
 
-function renderDraft() {
-  if (!DRAFT) return;
-  document.getElementById('bName').value = DRAFT.name || '';
-  populateMcSelect(DRAFT.minecraft || '1.21.1');
-  const parsedLoader = parseLoaderField(DRAFT.loader);
-  document.getElementById('bLoaderKind').value = parsedLoader.kind;
-  refreshLoaderVersions(parsedLoader.kind, DRAFT.minecraft || document.getElementById('bMc').value, parsedLoader.version);
-  document.getElementById('bDesc').value = DRAFT.description || '';
-  document.getElementById('bClean').value = (DRAFT.clean || []).join(', ');
-  document.getElementById('bExpDays').value = DRAFT.expires_days != null ? DRAFT.expires_days : '';
+const VARIANT_SEARCH_STATE = new Map();
+let DRAFT_FILES_SEARCH_STATE = { q: '', matchedPaths: null, timer: null };
 
-  const files = DRAFT.files || [];
+function localFallbackMatchFiles(files, q) {
+  const terms = q.toLowerCase().split(/\s+/).filter(Boolean);
+  if (!terms.length) return null;
+  const set = new Set();
+  for (const f of files) {
+    const hay = `${f.path} ${f.title || ''} ${f.source || ''} ${f.environment || ''}`.toLowerCase();
+    if (terms.every(t => hay.includes(t))) set.add(f.path.toLowerCase());
+  }
+  return set;
+}
+
+async function queryDraftFilesFts(q) {
+  const files = (DRAFT && DRAFT.files) || [];
+  const localSet = localFallbackMatchFiles(files, q);
+  if (!DRAFT || !DRAFT.name || !/^[a-z0-9]([a-z0-9._-]{0,62}[a-z0-9_-])?$/.test(DRAFT.name)) {
+    return localSet;
+  }
+  try {
+    const res = await api(`/api/admin/drafts/${encodeURIComponent(DRAFT.name)}/files/search?q=${encodeURIComponent(q)}`);
+    const merged = new Set((res.paths || []).map(p => p.toLowerCase()));
+    if (localSet) {
+      for (const p of localSet) merged.add(p);
+    }
+    return merged;
+  } catch {
+    return localSet;
+  }
+}
+
+function renderDraftFilesTable() {
+  const files = (DRAFT && DRAFT.files) || [];
   document.getElementById('bFileCount').textContent = files.length;
+  const metaEl = document.getElementById('draftFilesSearchMeta');
   if (!files.length) {
+    if (metaEl) metaEl.textContent = '';
     document.getElementById('bFilesTable').innerHTML = '<p class="muted">No files yet — search Modrinth or drop custom files above.</p>';
-  } else {
-    document.getElementById('bFilesTable').innerHTML = `
+    return;
+  }
+  const matched = DRAFT_FILES_SEARCH_STATE.matchedPaths;
+  const indexed = files
+    .map((f, idx) => ({ f, idx }))
+    .filter(({ f }) => !matched || matched.has(f.path.toLowerCase()));
+  if (metaEl) {
+    metaEl.textContent = DRAFT_FILES_SEARCH_STATE.q ? `${indexed.length} / ${files.length} match(es)` : '';
+  }
+  if (!indexed.length) {
+    document.getElementById('bFilesTable').innerHTML = '<p class="muted">No files match your search query.</p>';
+    return;
+  }
+  document.getElementById('bFilesTable').innerHTML = `
+    <div style="max-height:420px;overflow-y:auto">
       <table>
         <thead><tr><th>Path</th><th>Source</th><th>Side</th><th>Size</th><th>SHA-256</th><th></th></tr></thead>
         <tbody>
-          ${files.map((f, idx) => `
+          ${indexed.map(({ f, idx }) => `
             <tr>
               <td><code>${esc(f.path)}</code>${f.title ? ` <span class="muted">(${esc(f.title)})</span>` : ''}</td>
               <td class="nowrap"><span class="pill ${f.source === 'modrinth' ? 'pq' : 'accent'}">${esc(f.source === 'modrinth' ? 'Modrinth CDN' : 'Local Blob')}</span></td>
@@ -1128,8 +1165,48 @@ function renderDraft() {
           `).join('')}
         </tbody>
       </table>
-    `;
+    </div>
+  `;
+}
+
+function onDraftFilesSearchInput() {
+  const inp = document.getElementById('draftFilesSearchInput');
+  const q = (inp ? inp.value : '').trim();
+  const clr = document.getElementById('draftFilesSearchClear');
+  if (clr) clr.style.display = q ? 'inline-flex' : 'none';
+  DRAFT_FILES_SEARCH_STATE.q = q;
+  clearTimeout(DRAFT_FILES_SEARCH_STATE.timer);
+  if (!q) {
+    DRAFT_FILES_SEARCH_STATE.matchedPaths = null;
+    renderDraftFilesTable();
+    return;
   }
+  DRAFT_FILES_SEARCH_STATE.timer = setTimeout(async () => {
+    const matched = await queryDraftFilesFts(q);
+    if (DRAFT_FILES_SEARCH_STATE.q !== q) return;
+    DRAFT_FILES_SEARCH_STATE.matchedPaths = matched;
+    renderDraftFilesTable();
+  }, 150);
+}
+
+function clearDraftFilesSearch() {
+  const inp = document.getElementById('draftFilesSearchInput');
+  if (inp) inp.value = '';
+  onDraftFilesSearchInput();
+}
+
+function renderDraft() {
+  if (!DRAFT) return;
+  document.getElementById('bName').value = DRAFT.name || '';
+  populateMcSelect(DRAFT.minecraft || '1.21.1');
+  const parsedLoader = parseLoaderField(DRAFT.loader);
+  document.getElementById('bLoaderKind').value = parsedLoader.kind;
+  refreshLoaderVersions(parsedLoader.kind, DRAFT.minecraft || document.getElementById('bMc').value, parsedLoader.version);
+  document.getElementById('bDesc').value = DRAFT.description || '';
+  document.getElementById('bClean').value = (DRAFT.clean || []).join(', ');
+  document.getElementById('bExpDays').value = DRAFT.expires_days != null ? DRAFT.expires_days : '';
+
+  renderDraftFilesTable();
   renderDraftVariants();
 }
 
@@ -1138,13 +1215,97 @@ function removeDraftFile(idx) {
   renderDraft();
 }
 
+function getVariantSearchState(vn) {
+  let st = VARIANT_SEARCH_STATE.get(vn);
+  if (!st) {
+    st = { q: '', excludedOnly: false, clientOnly: false, matchedPaths: null, timer: null };
+    VARIANT_SEARCH_STATE.set(vn, st);
+  }
+  return st;
+}
+
+function renderVariantChips(vn) {
+  const box = document.getElementById('vchips-' + vn);
+  const meta = document.getElementById('vmeta-' + vn);
+  if (!box || !DRAFT || !DRAFT.variants || !DRAFT.variants[vn]) return;
+  const v = DRAFT.variants[vn];
+  const baseFiles = DRAFT.files || [];
+  const exSet = new Set((v.exclude || []).map(x => x.toLowerCase()));
+  const st = getVariantSearchState(vn);
+
+  if (!baseFiles.length) {
+    box.innerHTML = '<span class="muted">Add base files first</span>';
+    if (meta) meta.textContent = '';
+    return;
+  }
+
+  const filtered = baseFiles.filter(f => {
+    const pl = f.path.toLowerCase();
+    if (st.matchedPaths && !st.matchedPaths.has(pl)) return false;
+    if (st.excludedOnly && !exSet.has(pl)) return false;
+    if (st.clientOnly && String(f.environment || '').toLowerCase() !== 'client') return false;
+    return true;
+  });
+
+  if (meta) {
+    const exCount = baseFiles.filter(f => exSet.has(f.path.toLowerCase())).length;
+    meta.textContent = (st.q || st.excludedOnly || st.clientOnly)
+      ? `Showing ${filtered.length} of ${baseFiles.length} (${exCount} excluded)`
+      : `${baseFiles.length} files (${exCount} excluded)`;
+  }
+
+  if (!filtered.length) {
+    box.innerHTML = '<span class="muted">No files match the current search/filter.</span>';
+    return;
+  }
+
+  box.innerHTML = filtered.map(f => {
+    const isEx = exSet.has(f.path.toLowerCase());
+    return `<button type="button" class="mod-toggle ${isEx ? 'excluded' : ''}" data-action="toggle-variant-exclude" data-variant="${esc(vn)}" data-path="${esc(f.path)}">${esc(f.path)}</button>`;
+  }).join('');
+}
+
+function onVariantSearchInput(vn, value) {
+  const st = getVariantSearchState(vn);
+  const q = value.trim();
+  st.q = q;
+  const clr = document.getElementById('vclear-' + vn);
+  if (clr) clr.style.display = q ? 'inline-flex' : 'none';
+  clearTimeout(st.timer);
+  if (!q) {
+    st.matchedPaths = null;
+    renderVariantChips(vn);
+    return;
+  }
+  st.timer = setTimeout(async () => {
+    const matched = await queryDraftFilesFts(q);
+    if (st.q !== q) return;
+    st.matchedPaths = matched;
+    renderVariantChips(vn);
+  }, 150);
+}
+
+function clearVariantSearch(vn) {
+  const inp = document.getElementById('vsearch-' + vn);
+  if (inp) inp.value = '';
+  onVariantSearchInput(vn, '');
+}
+
+function toggleVariantFilter(vn, which, btn) {
+  const st = getVariantSearchState(vn);
+  if (which === 'excluded') st.excludedOnly = !st.excludedOnly;
+  else if (which === 'client') st.clientOnly = !st.clientOnly;
+  if (btn) btn.classList.toggle('active', which === 'excluded' ? st.excludedOnly : st.clientOnly);
+  renderVariantChips(vn);
+}
+
 function renderDraftVariants() {
   const vars = DRAFT.variants || {};
   const vnames = Object.keys(vars);
   const baseFiles = DRAFT.files || [];
   document.getElementById('bVariantsBox').innerHTML = vnames.map(vn => {
     const v = vars[vn];
-    const exSet = new Set((v.exclude || []).map(x => x.toLowerCase()));
+    const st = getVariantSearchState(vn);
     const otherVars = vnames.filter(o => o !== vn);
     return `
       <div class="card" style="background:var(--surface-2);margin-bottom:0.8rem">
@@ -1160,13 +1321,15 @@ function renderDraftVariants() {
           </div>
           ${vnames.length > 1 ? `<button class="btn sm danger" data-action="remove-draft-variant" data-variant="${esc(vn)}">Remove Variant</button>` : ''}
         </div>
-        <div class="muted" style="font-size:0.8rem">Click a file below to exclude it from <b>${esc(vn)}</b>:</div>
-        <div class="chip-wrap">
-          ${baseFiles.length ? baseFiles.map(f => {
-            const isEx = exSet.has(f.path.toLowerCase());
-            return `<button type="button" class="mod-toggle ${isEx ? 'excluded' : ''}" data-action="toggle-variant-exclude" data-variant="${esc(vn)}" data-path="${esc(f.path)}">${esc(f.path)}</button>`;
-          }).join('') : '<span class="muted">Add base files first</span>'}
+        <div class="row-inline" style="margin-bottom:0.45rem">
+          <input id="vsearch-${esc(vn)}" type="text" value="${esc(st.q)}" data-variant-search="${esc(vn)}" placeholder="Search files to exclude (FTS5): mod name, path, client, modrinth…" style="flex:1;min-width:220px">
+          <button id="vclear-${esc(vn)}" type="button" class="btn sm" style="display:${st.q ? 'inline-flex' : 'none'}" data-action="clear-variant-search" data-variant="${esc(vn)}">Clear</button>
+          <button type="button" class="btn sm filter-pill ${st.excludedOnly ? 'active' : ''}" data-action="toggle-variant-filter" data-variant="${esc(vn)}" data-filter="excluded">Excluded only</button>
+          <button type="button" class="btn sm filter-pill ${st.clientOnly ? 'active' : ''}" data-action="toggle-variant-filter" data-variant="${esc(vn)}" data-filter="client">Client-only</button>
+          <span id="vmeta-${esc(vn)}" class="muted"></span>
         </div>
+        <div class="muted" style="font-size:0.8rem">Click a file below to toggle exclusion from <b>${esc(vn)}</b>:</div>
+        <div id="vchips-${esc(vn)}" class="chip-wrap variant-chips"></div>
         <div class="row-inline" style="margin-top:0.5rem">
           <input id="glob-${esc(vn)}" type="text" placeholder="Add exclude glob (e.g. shaderpacks/**)" style="width:270px">
           <button class="btn sm" data-action="add-variant-glob" data-variant="${esc(vn)}">+ Exclude Glob</button>
@@ -1188,6 +1351,7 @@ function renderDraftVariants() {
       </div>
     `;
   }).join('');
+  for (const vn of vnames) renderVariantChips(vn);
 }
 
 function addDraftVariant() {
@@ -1217,7 +1381,7 @@ function toggleVariantExclude(vn, path) {
   const i = ex.findIndex(x => x.toLowerCase() === path.toLowerCase());
   if (i >= 0) ex.splice(i, 1);
   else ex.push(path);
-  renderDraftVariants();
+  renderVariantChips(vn);
 }
 
 function addVariantGlob(vn) {
@@ -1912,6 +2076,9 @@ document.addEventListener('click', (e) => {
     case 'remove-draft-file': removeDraftFile(parseInt(el.dataset.idx, 10)); break;
     case 'remove-draft-variant': removeDraftVariant(el.dataset.variant); break;
     case 'toggle-variant-exclude': toggleVariantExclude(el.dataset.variant, el.dataset.path); break;
+    case 'clear-variant-search': clearVariantSearch(el.dataset.variant); break;
+    case 'toggle-variant-filter': toggleVariantFilter(el.dataset.variant, el.dataset.filter, el); break;
+    case 'clear-draft-files-search': clearDraftFilesSearch(); break;
     case 'add-variant-glob': addVariantGlob(el.dataset.variant); break;
     case 'remove-variant-glob': removeVariantGlob(el.dataset.variant, el.dataset.glob); break;
     case 'remove-variant-overlay': removeVariantOverlay(el.dataset.variant, parseInt(el.dataset.idx, 10)); break;
@@ -1935,6 +2102,13 @@ document.addEventListener('change', (e) => {
 });
 
 document.getElementById('packSearchInput').addEventListener('input', onPackSearchInput);
+document.getElementById('draftFilesSearchInput').addEventListener('input', onDraftFilesSearchInput);
+document.addEventListener('input', (e) => {
+  const el = e.target;
+  if (el && el.dataset && el.dataset.variantSearch) {
+    onVariantSearchInput(el.dataset.variantSearch, el.value);
+  }
+});
 document.getElementById('mrQuery').addEventListener('keydown', (e) => {
   if (e.key === 'Enter') searchModrinth();
 });

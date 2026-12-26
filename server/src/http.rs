@@ -2105,6 +2105,42 @@ async fn api_draft_get(
     }
 }
 
+async fn api_draft_files_search(
+    Extension((auth, _)): Extension<(Arc<AuthManager>, AuthIdentity)>,
+    AxumPath(name): AxumPath<String>,
+    Query(q): Query<PackSearchQuery>,
+) -> Response {
+    if !is_valid_pack_name(&name) {
+        return json_error(StatusCode::BAD_REQUEST, "Invalid draft name");
+    }
+    let query_str = q.q.clone();
+    let res = tokio::task::spawn_blocking(move || -> Result<Vec<String>, (StatusCode, String)> {
+        let draft = match auth.with_read_db(|c| builder::get_draft(c, &name)) {
+            Ok(Some(d)) => d,
+            Ok(None) => return Err((StatusCode::NOT_FOUND, "Draft not found".into())),
+            Err(e) => return Err((StatusCode::INTERNAL_SERVER_ERROR, e)),
+        };
+        if !draft.files.is_empty() {
+            let fts_count = auth
+                .with_read_db(|c| search::draft_fts_row_count(c, &name))
+                .unwrap_or(0);
+            if fts_count as usize != draft.files.len() {
+                let _ = auth.with_db(|c| search::sync_draft_files_fts(c, &name, &draft.files));
+            }
+        }
+        let paths = auth
+            .with_read_db(|c| search::query_draft_files_fts(c, &name, &query_str))
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+        Ok(paths)
+    })
+    .await;
+    match res {
+        Ok(Ok(paths)) => Json(json!({ "query": q.q, "paths": paths })).into_response(),
+        Ok(Err((code, msg))) => json_error(code, msg),
+        Err(_) => json_error(StatusCode::INTERNAL_SERVER_ERROR, "draft search failed"),
+    }
+}
+
 async fn api_draft_put(
     State(st): State<Arc<AppState>>,
     Extension((auth, ident)): Extension<(Arc<AuthManager>, AuthIdentity)>,
@@ -2824,6 +2860,7 @@ pub fn run_serve(cfg: ServeConfig) -> Result<(), String> {
             .route("/api/admin/drafts", get(api_drafts_list))
             .route("/api/admin/drafts/import/{pack}", post(api_draft_import))
             .route("/api/admin/drafts/{name}", get(api_draft_get).put(api_draft_put).delete(api_draft_delete))
+            .route("/api/admin/drafts/{name}/files/search", get(api_draft_files_search))
             .route("/api/admin/drafts/{name}/export-unsigned", post(api_draft_export_unsigned))
             .merge(upload_routes)
             .route_layer(middleware::from_fn_with_state(

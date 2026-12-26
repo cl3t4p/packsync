@@ -242,6 +242,7 @@ pub fn save_draft_with_mode(
         params![draft.name, raw, now, user],
     )
     .map_err(|e| format!("save draft '{}': {e}", draft.name))?;
+    crate::search::sync_draft_files_fts(conn, &draft.name, &draft.files)?;
     Ok(())
 }
 
@@ -249,6 +250,7 @@ pub fn delete_draft(conn: &Connection, name: &str) -> Result<bool, String> {
     let n = conn
         .execute("DELETE FROM pack_drafts WHERE name = ?1", params![name])
         .map_err(|e| format!("delete draft '{name}': {e}"))?;
+    let _ = crate::search::delete_draft_files_fts(conn, name);
     Ok(n > 0)
 }
 

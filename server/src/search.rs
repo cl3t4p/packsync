@@ -28,6 +28,15 @@ pub fn init_fts_tables(conn: &Connection) -> Result<(), String> {
              files_text,
              signers_text,
              tokenize = 'unicode61 tokenchars ''._-'''
+         );
+         CREATE VIRTUAL TABLE IF NOT EXISTS draft_files_fts USING fts5(
+             draft_name UNINDEXED,
+             file_path,
+             path_tokens,
+             title,
+             source,
+             environment,
+             tokenize = 'unicode61 tokenchars ''._-'''
          );",
     )
     .map_err(|e| format!("init FTS5 tables: {e}"))
@@ -295,6 +304,90 @@ pub fn search_packs_fts(
     Ok(hydrate_search_hits(data_dir, matches, &terms))
 }
 
+
+/// Replaces FTS5 rows for a saved Pack Builder draft's files.
+pub fn sync_draft_files_fts(
+    conn: &Connection,
+    draft_name: &str,
+    files: &[crate::builder::DraftFile],
+) -> Result<(), String> {
+    init_fts_tables(conn)?;
+    let tx = conn
+        .unchecked_transaction()
+        .map_err(|e| format!("begin draft FTS tx: {e}"))?;
+    tx.execute(
+        "DELETE FROM draft_files_fts WHERE draft_name = ?1",
+        params![draft_name],
+    )
+    .map_err(|e| format!("clear draft FTS for '{draft_name}': {e}"))?;
+
+    for f in files {
+        let path_tokens = f.path.replace(['/', '-', '_', '.'], " ");
+        tx.execute(
+            "INSERT INTO draft_files_fts (draft_name, file_path, path_tokens, title, source, environment)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                draft_name,
+                f.path,
+                path_tokens,
+                f.title.as_deref().unwrap_or(""),
+                f.source,
+                f.environment.as_deref().unwrap_or(""),
+            ],
+        )
+        .map_err(|e| format!("insert draft FTS row for '{}': {e}", f.path))?;
+    }
+    tx.commit().map_err(|e| format!("commit draft FTS tx: {e}"))?;
+    Ok(())
+}
+
+pub fn delete_draft_files_fts(conn: &Connection, draft_name: &str) -> Result<(), String> {
+    init_fts_tables(conn)?;
+    conn.execute(
+        "DELETE FROM draft_files_fts WHERE draft_name = ?1",
+        params![draft_name],
+    )
+    .map_err(|e| format!("delete draft FTS for '{draft_name}': {e}"))?;
+    Ok(())
+}
+
+pub fn draft_fts_row_count(conn: &Connection, draft_name: &str) -> Result<i64, String> {
+    conn.query_row(
+        "SELECT COUNT(*) FROM draft_files_fts WHERE draft_name = ?1",
+        params![draft_name],
+        |r| r.get(0),
+    )
+    .map_err(|e| format!("count draft FTS for '{draft_name}': {e}"))
+}
+
+/// Runs an injection-proof FTS5 BM25-ranked search across a single draft's files.
+pub fn query_draft_files_fts(
+    conn: &Connection,
+    draft_name: &str,
+    query: &str,
+) -> Result<Vec<String>, String> {
+    let Some((fts_expr, _)) = build_fts5_query(query) else {
+        return Ok(Vec::new());
+    };
+    let mut stmt = conn
+        .prepare(
+            "SELECT file_path
+             FROM draft_files_fts
+             WHERE draft_name = ?1 AND draft_files_fts MATCH ?2
+             ORDER BY bm25(draft_files_fts, 0.0, 6.0, 4.0, 5.0, 1.5, 2.0) ASC, file_path ASC
+             LIMIT 500",
+        )
+        .map_err(|e| format!("prepare draft FTS query: {e}"))?;
+    let rows = stmt
+        .query_map(params![draft_name, fts_expr], |r| r.get::<_, String>(0))
+        .map_err(|e| format!("run draft FTS query: {e}"))?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row.map_err(|e| e.to_string())?);
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -343,5 +436,43 @@ mod tests {
         let many = (0..100).map(|i| format!("t{i}")).collect::<Vec<_>>().join(" ");
         let (_, terms) = build_fts5_query(&many).unwrap();
         assert_eq!(terms.len(), MAX_FTS_TERMS);
+    }
+
+    #[test]
+    fn draft_files_fts_indexes_and_ranks_files() {
+        let conn = Connection::open_in_memory().unwrap();
+        init_fts_tables(&conn).unwrap();
+        let files = vec![
+            crate::builder::DraftFile {
+                path: "mods/sodium-forge-0.6.5.jar".into(),
+                sha256: "a".repeat(64),
+                size: 100,
+                url: None,
+                source: "modrinth".into(),
+                title: Some("Sodium".into()),
+                modrinth_project_id: None,
+                modrinth_version_id: None,
+                environment: Some("client".into()),
+            },
+            crate::builder::DraftFile {
+                path: "mods/create-1.20.1-0.5.1.jar".into(),
+                sha256: "b".repeat(64),
+                size: 200,
+                url: None,
+                source: "blob".into(),
+                title: Some("Create".into()),
+                modrinth_project_id: None,
+                modrinth_version_id: None,
+                environment: Some("*".into()),
+            },
+        ];
+        sync_draft_files_fts(&conn, "foggia", &files).unwrap();
+        assert_eq!(draft_fts_row_count(&conn, "foggia").unwrap(), 2);
+        let hits = query_draft_files_fts(&conn, "foggia", "sod client").unwrap();
+        assert_eq!(hits, vec!["mods/sodium-forge-0.6.5.jar"]);
+        let hits2 = query_draft_files_fts(&conn, "foggia", "create").unwrap();
+        assert_eq!(hits2, vec!["mods/create-1.20.1-0.5.1.jar"]);
+        delete_draft_files_fts(&conn, "foggia").unwrap();
+        assert_eq!(draft_fts_row_count(&conn, "foggia").unwrap(), 0);
     }
 }
