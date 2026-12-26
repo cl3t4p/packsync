@@ -2277,7 +2277,7 @@ async fn api_draft_import_mrpack(
     let name_opt = q.name;
 
     if wants_ndjson {
-        let (tx, mut rx) = tokio::sync::mpsc::channel::<String>(64);
+        let (tx, rx) = tokio::sync::mpsc::channel::<String>(64);
         let audit_data_dir = st.data_dir.clone();
         let audit_user = ident.user.clone();
         tokio::task::spawn_blocking(move || {

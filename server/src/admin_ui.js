@@ -873,8 +873,7 @@ function uploadMrpackStreaming(url, file, onEvent) {
       const txt = xhr.responseText || '';
       if (txt.length <= processedLen) return;
       const chunk = txt.slice(processedLen);
-      const lines = chunk.split('
-');
+      const lines = chunk.split('\n');
       const completeCount = flush ? lines.length : lines.length - 1;
       let consumed = 0;
       for (let i = 0; i < completeCount; i++) {
