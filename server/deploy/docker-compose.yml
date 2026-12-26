@@ -29,7 +29,7 @@ services:
       # Alternative to raw env vars (mount secret files :ro,Z and unset raw vars above):
       # OIDC_CLIENT_SECRET_FILE: /run/secrets/oidc_client_secret
       # SESSION_SECRET_FILE: /run/secrets/session_secret
-      OIDC_REQUIRED_GROUP: packsync-maintainers
+      OIDC_REQUIRED_GROUP: ${OIDC_REQUIRED_GROUP:-packsync-maintainers}
       OIDC_GROUPS_CLAIM: groups
       SESSION_SECRET: ${SESSION_SECRET}
       # Bounded staging & temporary upload disk quotas (2 GiB each)
@@ -39,7 +39,7 @@ services:
       PACKSYNC_TRUST_PROXY: "true"
       PACKSYNC_TRUSTED_PROXIES: "127.0.0.1/32,::1/128,10.0.0.4/32,10.0.0.5/32,172.16.0.0/12"
       # Optional: enforce per-user signing key binding (always prefix with immutable Authentik `sub:` over mutable username)
-      # PACKSYNC_KEY_BINDINGS: sub:<authentik_sub>=<key_id>
+      PACKSYNC_KEY_BINDINGS: ${PACKSYNC_KEY_BINDINGS:-}
     volumes:
       - ../../data:/data:Z
       - ../../packsync-keys.json:/config/packsync-keys.json:ro,Z
