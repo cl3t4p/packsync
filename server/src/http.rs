@@ -2251,6 +2251,12 @@ async fn api_draft_import_mrpack(
     req: Request<Body>,
 ) -> Response {
     let client_ip = st.client_ip(req.headers(), Some(peer.ip())).to_string();
+    let wants_ndjson = req
+        .headers()
+        .get(header::ACCEPT)
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.contains("application/x-ndjson"))
+        .unwrap_or(false);
     let Ok(bundle_permit) = Arc::clone(&st.bundle_semaphore).try_acquire_owned() else {
         return json_error(
             StatusCode::TOO_MANY_REQUESTS,
@@ -2269,6 +2275,74 @@ async fn api_draft_import_mrpack(
     let user = ident.user.clone();
     let insecure_dev = st.insecure_dev;
     let name_opt = q.name;
+
+    if wants_ndjson {
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<String>(64);
+        let audit_data_dir = st.data_dir.clone();
+        let audit_user = ident.user.clone();
+        tokio::task::spawn_blocking(move || {
+            let _keep = (&streamed, bundle_permit);
+            let send_json = |val: Value| {
+                if let Ok(mut line) = serde_json::to_string(&val) {
+                    line.push('\n');
+                    let _ = tx.blocking_send(line);
+                }
+            };
+            let imported_res = builder::import_mrpack_file_to_draft_with_progress(
+                &streamed.file.0,
+                &data_dir,
+                name_opt.as_deref(),
+                max_draft_bytes,
+                &q_lock,
+                |ev| {
+                    if let Ok(v) = serde_json::to_value(ev) {
+                        send_json(v);
+                    }
+                },
+            );
+            let imported = match imported_res {
+                Ok(v) => v,
+                Err(e) => {
+                    send_json(json!({ "type": "error", "error": e }));
+                    return;
+                }
+            };
+            if let Err(e) = auth.with_db(|c| {
+                builder::save_draft_with_mode(c, &imported.draft, &user, insecure_dev)
+            }) {
+                send_json(json!({ "type": "error", "error": e }));
+                return;
+            }
+            let _ = append_audit_log(
+                &audit_data_dir,
+                &AuditLogEntry {
+                    timestamp: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+                    user: audit_user,
+                    action: "draft-import-mrpack".to_string(),
+                    key_ids: Vec::new(),
+                    details: json!({
+                        "ip": client_ip,
+                        "pack": imported.draft.name,
+                        "modrinth_files": imported.stats.modrinth_files,
+                        "override_files": imported.stats.override_files,
+                        "skipped_files": imported.stats.skipped_files,
+                    }),
+                },
+            );
+            send_json(json!({ "type": "done", "result": imported }));
+        });
+
+        let body_stream = futures_util::stream::unfold(rx, |mut rx| async move {
+            rx.recv().await.map(|line| (Ok::<String, std::io::Error>(line), rx))
+        });
+        return Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, "application/x-ndjson; charset=utf-8")
+            .header(header::CACHE_CONTROL, "no-store")
+            .header("X-Accel-Buffering", "no")
+            .body(Body::from_stream(body_stream))
+            .unwrap();
+    }
 
     let res = tokio::task::spawn_blocking(move || -> Result<builder::MrpackImportResult, (StatusCode, String)> {
         let _keep = (&streamed, bundle_permit);

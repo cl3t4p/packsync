@@ -550,6 +550,21 @@ fn resolve_mrpack_cdn_file(
 /// - Parses `modrinth.index.json` for Minecraft/loader versions and Modrinth CDN mod entries.
 /// - Streams CDN mods concurrently (up to 8 threads), verifying SHA-512 and computing SHA-256 (zero server disk usage).
 /// - Stages `overrides/` and `client-overrides/` privately into `data/draft-blobs/` under `max_draft_blob_bytes`.
+#[derive(Debug, Clone, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum MrpackProgressEvent {
+    Stage {
+        stage: String,
+        message: String,
+    },
+    Progress {
+        stage: String,
+        done: usize,
+        total: usize,
+        item: String,
+    },
+}
+
 pub fn import_mrpack_file_to_draft(
     mrpack_path: &Path,
     data_dir: &Path,
@@ -557,6 +572,31 @@ pub fn import_mrpack_file_to_draft(
     max_draft_blob_bytes: u64,
     draft_quota_lock: &std::sync::Mutex<()>,
 ) -> Result<MrpackImportResult, String> {
+    import_mrpack_file_to_draft_with_progress(
+        mrpack_path,
+        data_dir,
+        name_override,
+        max_draft_blob_bytes,
+        draft_quota_lock,
+        |_| {},
+    )
+}
+
+pub fn import_mrpack_file_to_draft_with_progress<F>(
+    mrpack_path: &Path,
+    data_dir: &Path,
+    name_override: Option<&str>,
+    max_draft_blob_bytes: u64,
+    draft_quota_lock: &std::sync::Mutex<()>,
+    on_progress: F,
+) -> Result<MrpackImportResult, String>
+where
+    F: Fn(MrpackProgressEvent) + Sync,
+{
+    on_progress(MrpackProgressEvent::Stage {
+        stage: "parsing".into(),
+        message: "Reading modrinth.index.json…".into(),
+    });
     let f = File::open(mrpack_path).map_err(|e| format!("open .mrpack: {e}"))?;
     let mut z = zip::ZipArchive::new(f).map_err(|e| format!("invalid .mrpack zip: {e}"))?;
     if z.len() > MAX_MRPACK_ENTRIES {
@@ -699,6 +739,14 @@ pub fn import_mrpack_file_to_draft(
     let mut files_map: BTreeMap<String, DraftFile> = BTreeMap::new();
     let mut modrinth_files = 0usize;
     if !cdn_jobs.is_empty() {
+        let total_cdn = cdn_jobs.len();
+        let done_cdn = std::sync::atomic::AtomicUsize::new(0);
+        on_progress(MrpackProgressEvent::Progress {
+            stage: "modrinth".into(),
+            done: 0,
+            total: total_cdn,
+            item: format!("Starting {total_cdn} Modrinth CDN verifications…"),
+        });
         let pool = rayon::ThreadPoolBuilder::new()
             .num_threads(8)
             .build()
@@ -708,7 +756,15 @@ pub fn import_mrpack_file_to_draft(
                 .into_par_iter()
                 .map(|(path, url, sha512, sz, env)| {
                     let p_clone = path.clone();
-                    (p_clone, resolve_mrpack_cdn_file(path, url, sha512, sz, env))
+                    let res = resolve_mrpack_cdn_file(path, url, sha512, sz, env);
+                    let done = done_cdn.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
+                    on_progress(MrpackProgressEvent::Progress {
+                        stage: "modrinth".into(),
+                        done,
+                        total: total_cdn,
+                        item: p_clone.clone(),
+                    });
+                    (p_clone, res)
                 })
                 .collect()
         });
@@ -753,8 +809,17 @@ pub fn import_mrpack_file_to_draft(
     // Apply overrides/ (priority 0) before client-overrides/ (priority 1)
     override_entries.sort_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
 
+    let total_overrides = override_entries.len();
+    if total_overrides > 0 {
+        on_progress(MrpackProgressEvent::Progress {
+            stage: "overrides".into(),
+            done: 0,
+            total: total_overrides,
+            item: format!("Staging {total_overrides} override file(s)…"),
+        });
+    }
     let mut override_files = 0usize;
-    for (_, rel_path, zip_idx) in override_entries {
+    for (ov_idx, (_, rel_path, zip_idx)) in override_entries.into_iter().enumerate() {
         if rel_path.eq_ignore_ascii_case("packsync.jar")
             || rel_path.eq_ignore_ascii_case("PACKSYNC-README.txt")
             || rel_path.to_ascii_lowercase().starts_with(".packsync/")
@@ -820,7 +885,17 @@ pub fn import_mrpack_file_to_draft(
             files_map.insert(df.path.to_ascii_lowercase(), df);
             override_files += 1;
         }
+        on_progress(MrpackProgressEvent::Progress {
+            stage: "overrides".into(),
+            done: ov_idx + 1,
+            total: total_overrides,
+            item: rel_path,
+        });
     }
+    on_progress(MrpackProgressEvent::Stage {
+        stage: "saving".into(),
+        message: "Saving draft to database…".into(),
+    });
 
     let mut variants = BTreeMap::new();
     variants.insert("full".to_string(), DraftVariant::default());

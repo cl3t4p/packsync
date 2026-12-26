@@ -791,6 +791,144 @@ async function importLivePack() {
   }
 }
 
+function renderImportProgressUi(box, filename, filesize) {
+  box.innerHTML = `
+    <div class="prog-card">
+      <div class="prog-steps">
+        <span class="prog-step active" id="impStep-upload">1. Upload</span>
+        <span class="prog-step" id="impStep-parsing">2. Parse Index</span>
+        <span class="prog-step" id="impStep-modrinth">3. Verify Modrinth CDN</span>
+        <span class="prog-step" id="impStep-overrides">4. Stage Overrides</span>
+        <span class="prog-step" id="impStep-saving">5. Save Draft</span>
+      </div>
+      <div class="prog-head">
+        <b id="impProgLabel">Uploading ${esc(filename)} (${fmtBytes(filesize)})…</b>
+        <span id="impProgPct" class="muted">0%</span>
+      </div>
+      <div class="prog-track"><div id="impProgFill" class="prog-fill"></div></div>
+      <div id="impProgDetail" class="prog-detail">Connecting…</div>
+    </div>
+  `;
+}
+
+function setImportStep(stage) {
+  const order = ['upload', 'parsing', 'modrinth', 'overrides', 'saving'];
+  const idx = order.indexOf(stage);
+  for (let i = 0; i < order.length; i++) {
+    const el = document.getElementById('impStep-' + order[i]);
+    if (!el) continue;
+    el.classList.remove('active', 'done');
+    if (i < idx) el.classList.add('done');
+    else if (i === idx) el.classList.add('active');
+  }
+}
+
+function updateImportProgress(stage, label, pct, detail, indeterminate = false) {
+  setImportStep(stage);
+  const lbl = document.getElementById('impProgLabel');
+  const pctEl = document.getElementById('impProgPct');
+  const fill = document.getElementById('impProgFill');
+  const det = document.getElementById('impProgDetail');
+  if (lbl) lbl.textContent = label;
+  if (pctEl) pctEl.textContent = indeterminate ? '…' : `${Math.round(pct)}%`;
+  if (fill) {
+    fill.classList.toggle('indet', indeterminate);
+    if (!indeterminate) fill.style.width = `${Math.max(0, Math.min(100, pct))}%`;
+  }
+  if (det && detail != null) det.textContent = detail;
+}
+
+function uploadMrpackStreaming(url, file, onEvent) {
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open('POST', url, true);
+    xhr.setRequestHeader('Content-Type', 'application/octet-stream');
+    xhr.setRequestHeader('Accept', 'application/x-ndjson');
+    if (ME && ME.csrf_token) xhr.setRequestHeader('X-CSRF-Token', ME.csrf_token);
+
+    const startedAt = Date.now();
+    xhr.upload.onprogress = (e) => {
+      if (e.lengthComputable && e.total > 0) {
+        const pct = (e.loaded / e.total) * 100;
+        const elapsedSec = Math.max(0.1, (Date.now() - startedAt) / 1000);
+        const speed = fmtBytes(e.loaded / elapsedSec) + '/s';
+        updateImportProgress(
+          'upload',
+          `Uploading ${file.name}…`,
+          pct,
+          `${fmtBytes(e.loaded)} / ${fmtBytes(e.total)} · ${speed}`,
+          false
+        );
+      }
+    };
+    xhr.upload.onload = () => {
+      updateImportProgress('parsing', 'Upload complete — waiting for server to parse .mrpack…', 0, 'Streaming to server complete; inspecting archive…', true);
+    };
+
+    let processedLen = 0;
+    let finalResult = null;
+    let streamError = null;
+
+    const drainLines = (flush) => {
+      const txt = xhr.responseText || '';
+      if (txt.length <= processedLen) return;
+      const chunk = txt.slice(processedLen);
+      const lines = chunk.split('
+');
+      const completeCount = flush ? lines.length : lines.length - 1;
+      let consumed = 0;
+      for (let i = 0; i < completeCount; i++) {
+        const line = lines[i];
+        consumed += line.length + (i < lines.length - 1 ? 1 : 0);
+        const trimmed = line.trim();
+        if (!trimmed) continue;
+        try {
+          const ev = JSON.parse(trimmed);
+          if (ev.type === 'done') finalResult = ev.result;
+          else if (ev.type === 'error') streamError = ev.error || 'Import failed';
+          else onEvent(ev);
+        } catch {}
+      }
+      processedLen += consumed;
+    };
+
+    xhr.onprogress = () => drainLines(false);
+    xhr.onload = () => {
+      if (xhr.status === 401) {
+        location.href = '/auth/login';
+        reject(new Error('Authentication required'));
+        return;
+      }
+      drainLines(true);
+      if (xhr.status < 200 || xhr.status >= 300) {
+        let msg = `HTTP ${xhr.status}`;
+        try { msg = JSON.parse(xhr.responseText).error || msg; } catch { if (xhr.responseText) msg = xhr.responseText.slice(0, 300); }
+        reject(new Error(msg));
+        return;
+      }
+      if (streamError) {
+        reject(new Error(streamError));
+        return;
+      }
+      if (finalResult) {
+        resolve(finalResult);
+        return;
+      }
+      // Fallback for plain JSON response
+      try {
+        const parsed = JSON.parse(xhr.responseText);
+        if (parsed.error) reject(new Error(parsed.error));
+        else resolve(parsed);
+      } catch {
+        reject(new Error('Unexpected end of import stream'));
+      }
+    };
+    xhr.onerror = () => reject(new Error('Network error during .mrpack upload'));
+    xhr.ontimeout = () => reject(new Error('Upload timed out'));
+    xhr.send(file);
+  });
+}
+
 async function importMrpackFile(input) {
   const file = input.files && input.files[0];
   if (!file) return;
@@ -798,16 +936,22 @@ async function importMrpackFile(input) {
   const btn = document.getElementById('mrpackImportBtn');
   const box = document.getElementById('builderExportBox');
   if (btn) { btn.disabled = true; btn.textContent = 'Importing .mrpack…'; }
-  box.innerHTML = `<div class="alert info">Importing <b>${esc(file.name)}</b> (${fmtBytes(file.size)}) — verifying Modrinth CDN SHA-512 &rarr; SHA-256 hashes &amp; staging overrides…</div>`;
+  renderImportProgressUi(box, file.name, file.size);
   try {
     const curName = (document.getElementById('bName')?.value || '').trim();
     const qs = (curName && curName !== 'my-pack' && curName !== 'new-pack')
       ? ('?name=' + encodeURIComponent(curName))
       : '';
-    const res = await api('/api/admin/drafts/import-mrpack' + qs, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/octet-stream' },
-      body: file,
+    const res = await uploadMrpackStreaming('/api/admin/drafts/import-mrpack' + qs, file, (ev) => {
+      if (ev.type === 'stage') {
+        updateImportProgress(ev.stage, ev.message || ev.stage, 0, ev.message || '', true);
+      } else if (ev.type === 'progress') {
+        const pct = ev.total > 0 ? (ev.done / ev.total) * 100 : 0;
+        const label = ev.stage === 'modrinth'
+          ? `Verifying Modrinth CDN mods (${ev.done} / ${ev.total})…`
+          : `Staging override files (${ev.done} / ${ev.total})…`;
+        updateImportProgress(ev.stage, label, pct, ev.item || '', false);
+      }
     });
     DRAFT = res.draft;
     if (!DRAFT.variants || !Object.keys(DRAFT.variants).length) {
