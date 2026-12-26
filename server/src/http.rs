@@ -38,6 +38,7 @@ const ADMIN_UI_JS: &str = include_str!("admin_ui.js");
 const MAX_BUNDLE_UPLOAD_BYTES: u64 = 2 * 1024 * 1024 * 1024; // 2 GiB
 const MAX_BLOB_UPLOAD_BYTES: u64 = 512 * 1024 * 1024; // 512 MiB
 const MAX_DRAFT_UPLOAD_BYTES: u64 = 256 * 1024 * 1024; // 256 MiB
+const MAX_MRPACK_UPLOAD_BYTES: u64 = 1024 * 1024 * 1024; // 1 GiB
 const MAX_BLOB_CHECK_HASHES: usize = 10_000;
 const MAX_AUDIT_TAIL_BYTES: u64 = 1024 * 1024; // 1 MiB tail read
 const MAX_CONCURRENT_UPLOADS: usize = 4;
@@ -2256,7 +2257,7 @@ async fn api_draft_import_mrpack(
             "Too many concurrent archive imports; please retry shortly",
         );
     };
-    let max_mrpack = MAX_DRAFT_UPLOAD_BYTES.min(st.max_tmp_bytes);
+    let max_mrpack = MAX_MRPACK_UPLOAD_BYTES.min(st.max_tmp_bytes);
     let streamed =
         match stream_body_to_temp(&st, "mrpack", max_mrpack, None, req.into_body()).await {
             Ok(v) => v,

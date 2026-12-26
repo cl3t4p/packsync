@@ -69,7 +69,10 @@ packs.nocturn9x.space {
         path_regexp ^/api/admin/(blobs/[0-9a-f]{64}|bundle/(preview|apply))$
     }
     @draft_upload {
-        path /api/admin/drafts/upload /api/admin/drafts/import-mrpack
+        path /api/admin/drafts/upload
+    }
+    @mrpack_import {
+        path /api/admin/drafts/import-mrpack
     }
     @admin_api {
         path /api/admin/*
@@ -141,6 +144,24 @@ packs.nocturn9x.space {
             transport http {
                 read_timeout 300s
                 write_timeout 300s
+            }
+            header_down -X-Content-Type-Options
+            header_down -X-Frame-Options
+            header_down -Referrer-Policy
+        }
+    }
+
+    # 6b. .mrpack Pack Builder import (capped at 1GB)
+    handle @mrpack_import {
+        request_body {
+            max_size 1GB
+        }
+        reverse_proxy 127.0.0.1:8080 {
+            flush_interval -1
+            header_up X-Real-IP {remote_host}
+            transport http {
+                read_timeout 600s
+                write_timeout 600s
             }
             header_down -X-Content-Type-Options
             header_down -X-Frame-Options
