@@ -5,7 +5,7 @@ use crate::oidc::{
     AuthIdentity, AuthManager, constant_time_eq, extract_cookie,
 };
 use crate::publish::{ManifestPayload, read_existing_index, read_existing_manifest};
-use crate::packages::{INDEX_HTML_SCRIPT_CSP_HASH, escape_html};
+use crate::packages::{INDEX_HTML_SCRIPT_CSP_HASH, escape_html, render_index_html};
 use crate::remote::{
     PublishCommitRequest, apply_commit_request, apply_psbundle_file, preview_psbundle_file,
 };
@@ -603,14 +603,35 @@ async fn public_root(State(st): State<Arc<AppState>>, method: Method) -> Respons
     if method != Method::GET && method != Method::HEAD {
         return method_not_allowed();
     }
-    serve_static_file(
-        st.data_dir.join("index.html"),
-        "text/html; charset=utf-8",
-        "no-cache",
-        None,
-        method == Method::HEAD,
-    )
-    .await
+    let idx_html = st.data_dir.join("index.html");
+    if tokio::fs::metadata(&idx_html)
+        .await
+        .map(|m| m.is_file())
+        .unwrap_or(false)
+    {
+        return serve_static_file(
+            idx_html,
+            "text/html; charset=utf-8",
+            "no-cache",
+            None,
+            method == Method::HEAD,
+        )
+        .await;
+    }
+    let key_ids: Vec<String> = st.snapshot_keys().into_iter().map(|k| k.key_id).collect();
+    let html = render_index_html(&json!({ "packs": [] }), &key_ids);
+    let len = html.len();
+    let builder = Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "text/html; charset=utf-8")
+        .header(header::CONTENT_LENGTH, len.to_string())
+        .header(header::CACHE_CONTROL, "no-cache")
+        .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff");
+    if method == Method::HEAD {
+        builder.body(Body::empty()).unwrap()
+    } else {
+        builder.body(Body::from(html)).unwrap()
+    }
 }
 
 async fn public_blob(

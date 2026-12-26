@@ -231,8 +231,8 @@ fn safe_href(u: &str) -> Option<&str> {
     }
 }
 
-/// Renders a static read-only `data/index.html` catalog from the inner index JSON and signing key IDs.
-pub fn write_index_html(dest: &Path, index_inner: &Value, key_ids: &[String]) -> Result<(), String> {
+/// Renders the read-only HTML catalog from the inner index JSON and signing key IDs.
+pub fn render_index_html(index_inner: &Value, key_ids: &[String]) -> String {
     let mut cards = String::new();
     if let Some(packs) = index_inner.get("packs").and_then(Value::as_array) {
         for p in packs {
@@ -369,6 +369,12 @@ pub fn write_index_html(dest: &Path, index_inner: &Value, key_ids: &[String]) ->
          <div id='toast' class='toast'></div>\
          <script>{INDEX_HTML_SCRIPT}</script></body></html>\n"
     );
+    html
+}
+
+/// Renders and atomically writes `data/index.html` from the inner index JSON and signing key IDs.
+pub fn write_index_html(dest: &Path, index_inner: &Value, key_ids: &[String]) -> Result<(), String> {
+    let html = render_index_html(index_inner, key_ids);
     atomic_write_bytes(dest, html.as_bytes())
 }
 
