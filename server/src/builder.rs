@@ -1550,6 +1550,12 @@ pub fn export_unsigned_from_draft_with_mode(
         resolved_variants.insert(vn.clone(), r);
     }
 
+    let old_index = read_existing_index(&packs_dir.join("index.json"));
+    let old_pack_same_env = old_index
+        .as_ref()
+        .and_then(|oi| oi.packs.iter().find(|p| p.name == draft.name))
+        .filter(|op| op.minecraft == draft.minecraft && op.loader == draft.loader);
+
     let (generated, expires) = iso_now_plus_days(draft.expires_days)?;
     let mut warnings = Vec::new();
     let mut manifests = Vec::new();
@@ -1655,6 +1661,27 @@ pub fn export_unsigned_from_draft_with_mode(
         let payload_bytes = serde_json::to_vec_pretty(&payload)
             .map_err(|e| format!("serialize manifest {}/{vn}: {e}", draft.name))?;
         let manifest_sha256 = hex::encode(Sha256::digest(&payload_bytes));
+        let prev_vi = old_pack_same_env.and_then(|op| op.variants.get(vn));
+        let (mrpack, mrpack_sha256) = match prev_vi {
+            Some(pv)
+                if pv.mrpack.is_some()
+                    && pv.mrpack_sha256.is_some()
+                    && packs_dir.join(&draft.name).join(vn).join("pack.mrpack").is_file() =>
+            {
+                (pv.mrpack.clone(), pv.mrpack_sha256.clone())
+            }
+            _ => (None, None),
+        };
+        let (prism, prism_sha256) = match prev_vi {
+            Some(pv)
+                if pv.prism.is_some()
+                    && pv.prism_sha256.is_some()
+                    && packs_dir.join(&draft.name).join(vn).join("prism.zip").is_file() =>
+            {
+                (pv.prism.clone(), pv.prism_sha256.clone())
+            }
+            _ => (None, None),
+        };
         var_infos.insert(
             vn.clone(),
             IndexVariantInfo {
@@ -1663,10 +1690,10 @@ pub fn export_unsigned_from_draft_with_mode(
                 bytes: total_bytes,
                 revision: Some(next_rev),
                 manifest_sha256: Some(manifest_sha256),
-                mrpack: None,
-                mrpack_sha256: None,
-                prism: None,
-                prism_sha256: None,
+                mrpack,
+                mrpack_sha256,
+                prism,
+                prism_sha256,
             },
         );
         manifests.push(UnsignedManifestProposal {
@@ -1677,7 +1704,6 @@ pub fn export_unsigned_from_draft_with_mode(
     }
 
     // Detect removed variants vs currently live pack
-    let old_index = read_existing_index(&packs_dir.join("index.json"));
     let mut removed_variants = Vec::new();
     if let Some(ref oi) = old_index
         && let Some(op) = oi.packs.iter().find(|p| p.name == draft.name)
@@ -1749,6 +1775,7 @@ pub struct SignProposalOptions<'a> {
     pub token: Option<String>,
     pub signers: Vec<&'a HybridKeyPair>,
     pub trusted_keys: Vec<HybridPublicKey>,
+    pub client_jar: Option<PathBuf>,
     pub yes: bool,
     pub allow_index_changes: bool,
     pub insecure_dev: bool,
@@ -1780,6 +1807,12 @@ pub fn run_sign_proposal(opts: SignProposalOptions<'_>) -> Result<(), String> {
         Some(srv) => Some(validate_public_base_url(srv, opts.insecure_dev)?),
         None => None,
     };
+    if opts.push && opts.client_jar.is_some() {
+        return Err(
+            "--client-jar attaches packsync-installer.jar and launcher bundles (.mrpack / prism.zip), which must be packaged into a .psbundle (omit --push, pass -o release.psbundle, and upload in /admin -> Publish Release)"
+                .into(),
+        );
+    }
     if opts.push && validated_server_override.is_none() {
         return Err(
             "--push requires --server <url> explicitly (refusing to send push token to untrusted base_url inside .psunsigned)"
@@ -2305,6 +2338,12 @@ pub fn run_sign_proposal(opts: SignProposalOptions<'_>) -> Result<(), String> {
     if let Some(ref isha) = prop.index_payload.installer_sha256 {
         println!("  Inst SHA256: {isha}");
     }
+    if let Some(ref jar) = opts.client_jar {
+        println!(
+            "  Client JAR:  {} (will build & sign packsync-installer.jar + .mrpack / prism.zip into .psbundle)",
+            sanitize_terminal_str(&jar.display().to_string())
+        );
+    }
     if prop.index_payload.packs.is_empty() {
         println!("  Index packs: (none)");
     } else {
@@ -2642,8 +2681,71 @@ pub fn run_sign_proposal(opts: SignProposalOptions<'_>) -> Result<(), String> {
         }
     }
 
+    // If --client-jar was passed, generate packsync-installer.jar + per-variant .mrpack / prism.zip
+    // and embed their SHA-256 hashes into index_payload BEFORE signing!
+    let mut index_payload_final = prop.index_payload;
+    let aux_tmp = if opts.client_jar.is_some() {
+        Some(tempfile::tempdir().map_err(|e| format!("tempdir: {e}"))?)
+    } else {
+        None
+    };
+    let mut aux_files: Vec<(String, PathBuf)> = Vec::new();
+    if let (Some(jar), Some(tdir)) = (&opts.client_jar, &aux_tmp) {
+        let inst_path = tdir.path().join("packsync-installer.jar");
+        crate::packages::write_installer_jar(&inst_path, jar, &base_url)?;
+        let (inst_sha, _) = crate::storage::sha256_file(&inst_path)?;
+        index_payload_final.installer = Some(format!("{base_url}/packsync-installer.jar"));
+        index_payload_final.installer_sha256 = Some(inst_sha);
+        aux_files.push(("packsync-installer.jar".to_string(), inst_path));
+
+        for m in &prop.manifests {
+            if let Some(pinfo) = index_payload_final.packs.iter_mut().find(|p| p.name == m.pack) {
+                let pack_cfg = crate::validate::PackConfig {
+                    name: pinfo.name.clone(),
+                    minecraft: pinfo.minecraft.clone(),
+                    loader: pinfo.loader.clone(),
+                    description: pinfo.description.clone(),
+                    include: vec![],
+                    clean: None,
+                    variants: None,
+                    modrinth: false,
+                    urls: BTreeMap::new(),
+                    expires_days: None,
+                };
+                let (deps_opt, deps_warn) = crate::packages::mrpack_dependencies(&pack_cfg);
+                if let Some(w) = deps_warn {
+                    eprintln!("  WARNING ({}/{}): {w}", m.pack, m.variant);
+                }
+                if let (Some(deps), Some(vi)) = (deps_opt, pinfo.variants.get_mut(&m.variant)) {
+                    let murl = vi.url.clone();
+                    let mr = tdir.path().join(format!("{}-{}.mrpack", m.pack, m.variant));
+                    crate::packages::write_mrpack(
+                        &mr,
+                        &m.pack,
+                        &m.variant,
+                        &deps,
+                        jar,
+                        &murl,
+                        &format!("{}-r{}", m.variant, m.payload.revision),
+                    )?;
+                    let (mr_sha, _) = crate::storage::sha256_file(&mr)?;
+                    vi.mrpack = Some(format!("{base_url}/packs/{}/{}/pack.mrpack", m.pack, m.variant));
+                    vi.mrpack_sha256 = Some(mr_sha);
+                    aux_files.push((format!("packs/{}/{}/pack.mrpack", m.pack, m.variant), mr));
+
+                    let pr = tdir.path().join(format!("{}-{}-prism.zip", m.pack, m.variant));
+                    crate::packages::write_prism_zip(&pr, &m.pack, &m.variant, &deps, jar, &murl)?;
+                    let (pr_sha, _) = crate::storage::sha256_file(&pr)?;
+                    vi.prism = Some(format!("{base_url}/packs/{}/{}/prism.zip", m.pack, m.variant));
+                    vi.prism_sha256 = Some(pr_sha);
+                    aux_files.push((format!("packs/{}/{}/prism.zip", m.pack, m.variant), pr));
+                }
+            }
+        }
+    }
+
     // Sign index & every manifest offline!
-    let idx_bytes = serde_json::to_vec_pretty(&prop.index_payload)
+    let idx_bytes = serde_json::to_vec_pretty(&index_payload_final)
         .map_err(|e| format!("serialize index: {e}"))?;
     let idx_env = sign_envelope(&idx_bytes, CTX_INDEX, &opts.signers)?;
 
@@ -2723,6 +2825,12 @@ pub fn run_sign_proposal(opts: SignProposalOptions<'_>) -> Result<(), String> {
             .map_err(|e| e.to_string())?;
         zw.write_all((serde_json::to_string_pretty(&env).unwrap() + "\n").as_bytes())
             .map_err(|e| e.to_string())?;
+    }
+    let stored = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+    for (zip_name, path) in &aux_files {
+        let bytes = fs::read(path).map_err(|e| format!("read aux {}: {e}", path.display()))?;
+        zw.start_file(zip_name, stored).map_err(|e| e.to_string())?;
+        zw.write_all(&bytes).map_err(|e| e.to_string())?;
     }
     zw.finish().map_err(|e| e.to_string())?;
     println!(

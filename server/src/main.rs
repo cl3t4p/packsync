@@ -417,6 +417,9 @@ enum Commands {
         extra_keys: Vec<PathBuf>,
         #[arg(long = "pub", env = "PACKSYNC_PUB_KEYS")]
         pub_keys: Option<PathBuf>,
+        /// Optional packsync.jar to package & sign packsync-installer.jar + .mrpack / prism.zip into the .psbundle
+        #[arg(long)]
+        client_jar: Option<PathBuf>,
         #[arg(short = 'y', long)]
         yes: bool,
         /// Permit --yes auto-signing when sensitive/unlisted packs/index.json changes are detected
@@ -950,6 +953,7 @@ fn run() -> Result<(), String> {
             key,
             extra_keys,
             pub_keys,
+            client_jar,
             yes,
             allow_index_changes,
             insecure_dev,
@@ -971,6 +975,7 @@ fn run() -> Result<(), String> {
                 token: tok,
                 signers: refs,
                 trusted_keys: trusted,
+                client_jar,
                 yes,
                 allow_index_changes,
                 insecure_dev,
