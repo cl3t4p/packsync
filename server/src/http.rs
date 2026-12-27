@@ -17,7 +17,7 @@ use axum::{
     extract::{ConnectInfo, DefaultBodyLimit, Path as AxumPath, Query, State},
     http::{HeaderMap, HeaderValue, Method, Request, StatusCode, header},
     middleware::{self, Next},
-    response::{Html, IntoResponse, Redirect, Response},
+    response::{Html, IntoResponse, Redirect, Response, sse::{Event, KeepAlive, Sse}},
     routing::{delete, get, post, put},
 };
 use futures_util::StreamExt;
@@ -45,6 +45,8 @@ const MAX_CONCURRENT_UPLOADS: usize = 4;
 const MAX_CONCURRENT_BUNDLES: usize = 2;
 const MAX_CONCURRENT_MODRINTH: usize = 8;
 const MAX_CONCURRENT_AUTH_CALLBACKS: usize = 8;
+const MAX_CONCURRENT_SSE: usize = 64;
+const SSE_EVENT_CHANNEL_CAP: usize = 128;
 const VERSIONS_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(900);
 const MAX_LOADER_CACHE_ENTRIES: usize = 256;
 const UPLOAD_CHUNK_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
@@ -289,6 +291,41 @@ struct AppState {
     draft_reserved_bytes: Arc<std::sync::atomic::AtomicU64>,
     tmp_quota_lock: Arc<std::sync::Mutex<()>>,
     tmp_reserved_bytes: Arc<std::sync::atomic::AtomicU64>,
+    events_tx: tokio::sync::broadcast::Sender<AdminEvent>,
+    shutdown_rx: tokio::sync::watch::Receiver<bool>,
+    sse_semaphore: Arc<tokio::sync::Semaphore>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct AdminEvent {
+    kind: &'static str,
+    action: String,
+    actor: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    target: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    summary: Option<String>,
+    ts: String,
+}
+
+impl AppState {
+    fn emit_event(
+        &self,
+        kind: &'static str,
+        action: impl Into<String>,
+        actor: impl Into<String>,
+        target: Option<String>,
+        summary: Option<String>,
+    ) {
+        let _ = self.events_tx.send(AdminEvent {
+            kind,
+            action: action.into(),
+            actor: actor.into(),
+            target,
+            summary,
+            ts: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        });
+    }
 }
 
 struct TempFileGuard(PathBuf);
@@ -477,23 +514,35 @@ impl AppState {
 }
 
 fn log_security_audit(
-    data_dir: PathBuf,
+    st: &AppState,
     user: String,
     action: &'static str,
     key_ids: Vec<String>,
     details: Value,
 ) {
+    let data_dir = st.data_dir.clone();
+    let tx = st.events_tx.clone();
     tokio::task::spawn_blocking(move || {
+        let ts = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let actor = user.clone();
         let _ = append_audit_log(
             &data_dir,
             &AuditLogEntry {
-                timestamp: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+                timestamp: ts.clone(),
                 user,
                 action: action.to_string(),
                 key_ids,
                 details,
             },
         );
+        let _ = tx.send(AdminEvent {
+            kind: "audit",
+            action: action.to_string(),
+            actor,
+            target: None,
+            summary: None,
+            ts,
+        });
     });
 }
 
@@ -1003,8 +1052,7 @@ async fn auth_callback(
             })
             .unwrap_or(false);
         let (safe_code, safe_desc) = describe_oauth_error(&err);
-        log_security_audit(
-            st.data_dir.clone(),
+        log_security_audit(&st,
             "anonymous".to_string(),
             "auth-denied",
             Vec::new(),
@@ -1050,8 +1098,7 @@ async fn auth_callback(
     .await;
     match res {
         Ok(Ok(sess)) => {
-            log_security_audit(
-                st.data_dir.clone(),
+            log_security_audit(&st,
                 sess.user.clone(),
                 "auth-login",
                 Vec::new(),
@@ -1070,8 +1117,7 @@ async fn auth_callback(
             resp
         }
         Ok(Err(e)) if e.forbidden => {
-            log_security_audit(
-                st.data_dir.clone(),
+            log_security_audit(&st,
                 "anonymous".to_string(),
                 "auth-denied",
                 Vec::new(),
@@ -1093,8 +1139,7 @@ async fn auth_callback(
             resp
         }
         Ok(Err(e)) => {
-            log_security_audit(
-                st.data_dir.clone(),
+            log_security_audit(&st,
                 "anonymous".to_string(),
                 "auth-denied",
                 Vec::new(),
@@ -1126,8 +1171,7 @@ async fn auth_logout(
     Extension((auth, ident)): Extension<(Arc<AuthManager>, AuthIdentity)>,
 ) -> Response {
     let client_ip = st.client_ip(&headers, Some(peer.ip())).to_string();
-    log_security_audit(
-        st.data_dir.clone(),
+    log_security_audit(&st,
         ident.user.clone(),
         "auth-logout",
         Vec::new(),
@@ -1519,8 +1563,7 @@ async fn api_bundle_preview(
     let bound = match auth.required_key_for_identity(&ident) {
         Ok(opt) => opt.map(ToString::to_string),
         Err(e) => {
-            log_security_audit(
-                st.data_dir.clone(),
+            log_security_audit(&st,
                 ident.user.clone(),
                 "bundle-preview-rejected",
                 Vec::new(),
@@ -1553,8 +1596,7 @@ async fn api_bundle_preview(
     match res {
         Ok(Ok(prev)) => Json(prev).into_response(),
         Ok(Err(e)) => {
-            log_security_audit(
-                st.data_dir.clone(),
+            log_security_audit(&st,
                 ident.user.clone(),
                 "bundle-preview-rejected",
                 Vec::new(),
@@ -1577,8 +1619,7 @@ async fn api_bundle_apply(
     let bound = match auth.required_key_for_identity(&ident) {
         Ok(opt) => opt.map(ToString::to_string),
         Err(e) => {
-            log_security_audit(
-                st.data_dir.clone(),
+            log_security_audit(&st,
                 ident.user.clone(),
                 "bundle-apply-rejected",
                 Vec::new(),
@@ -1620,11 +1661,17 @@ async fn api_bundle_apply(
                 auth_fts.with_db(|c| search::write_fts_snapshot(c, rev.as_deref(), &rows))
             })
             .await;
+            st.emit_event(
+                "packs",
+                format!("remote-{}", prev.action),
+                ident.user.clone(),
+                None,
+                Some(format!("Published release (index rev {})", prev.index_new_revision)),
+            );
             Json(prev).into_response()
         }
         Ok(Err(e)) => {
-            log_security_audit(
-                st.data_dir.clone(),
+            log_security_audit(&st,
                 ident.user.clone(),
                 "bundle-apply-rejected",
                 Vec::new(),
@@ -1650,8 +1697,7 @@ async fn api_publish_commit(
     let bound = match auth.required_key_for_identity(&ident) {
         Ok(opt) => opt.map(ToString::to_string),
         Err(e) => {
-            log_security_audit(
-                st.data_dir.clone(),
+            log_security_audit(&st,
                 ident.user.clone(),
                 "publish-rejected",
                 Vec::new(),
@@ -1678,11 +1724,17 @@ async fn api_publish_commit(
                 auth_fts.with_db(|c| search::write_fts_snapshot(c, rev.as_deref(), &rows))
             })
             .await;
+            st.emit_event(
+                "packs",
+                format!("push-{}", prev.action),
+                ident.user.clone(),
+                None,
+                Some(format!("Pushed release (index rev {})", prev.index_new_revision)),
+            );
             Json(prev).into_response()
         }
         Ok(Err(e)) => {
-            log_security_audit(
-                st.data_dir.clone(),
+            log_security_audit(&st,
                 ident.user.clone(),
                 "publish-rejected",
                 Vec::new(),
@@ -1745,8 +1797,10 @@ async fn api_gc(
             .await;
     match res {
         Ok(Ok(rep)) => {
-            log_security_audit(
-                st.data_dir.clone(),
+            let actor = ident.user.clone();
+            let dry_run = rep.dry_run;
+            let deleted_n = rep.deleted_blobs.len();
+            log_security_audit(&st,
                 ident.user,
                 "gc",
                 Vec::new(),
@@ -1754,10 +1808,19 @@ async fn api_gc(
                     "ip": client_ip,
                     "dry_run": rep.dry_run,
                     "grace_secs": rep.grace_secs,
-                    "deleted_count": rep.deleted_blobs.len(),
+                    "deleted_count": deleted_n,
                     "freed_bytes": rep.freed_bytes,
                 }),
             );
+            if !dry_run {
+                st.emit_event(
+                    "storage",
+                    "gc",
+                    actor,
+                    None,
+                    Some(format!("Ran GC ({deleted_n} blob(s) deleted)")),
+                );
+            }
             Json(rep).into_response()
         }
         Ok(Err(e)) => json_error(StatusCode::BAD_REQUEST, e),
@@ -1836,6 +1899,115 @@ async fn api_tokens_list(
     }
 }
 
+#[derive(Deserialize)]
+struct ExpiredTokensQuery {
+    user: Option<String>,
+    #[serde(default = "default_page")]
+    page: u32,
+    #[serde(default = "default_per_page")]
+    per_page: u32,
+}
+fn default_page() -> u32 { 1 }
+fn default_per_page() -> u32 { 10 }
+
+async fn api_tokens_expired(
+    Extension((auth, ident)): Extension<(Arc<AuthManager>, AuthIdentity)>,
+    Query(q): Query<ExpiredTokensQuery>,
+) -> Response {
+    if ident.via_cli_token {
+        return json_error(
+            StatusCode::FORBIDDEN,
+            "CLI tokens cannot inspect expired token history; sign in via OIDC in /admin",
+        );
+    }
+    let current_user = ident.user;
+    let req_user = q.user;
+    let page = q.page;
+    let per_page = q.per_page;
+    match tokio::task::spawn_blocking(move || {
+        auth.list_expired_cli_tokens(req_user.as_deref(), &current_user, page, per_page)
+    })
+    .await
+    {
+        Ok(res) => Json(res).into_response(),
+        Err(_) => json_error(StatusCode::INTERNAL_SERVER_ERROR, "expired token query failed"),
+    }
+}
+
+async fn api_events(
+    State(st): State<Arc<AppState>>,
+    Extension((_auth, ident)): Extension<(Arc<AuthManager>, AuthIdentity)>,
+) -> Response {
+    if ident.via_cli_token {
+        return json_error(
+            StatusCode::FORBIDDEN,
+            "CLI tokens cannot subscribe to admin event streams",
+        );
+    }
+    let Ok(permit) = Arc::clone(&st.sse_semaphore).try_acquire_owned() else {
+        return json_error(
+            StatusCode::TOO_MANY_REQUESTS,
+            "Too many concurrent admin event streams",
+        );
+    };
+    let rx = st.events_tx.subscribe();
+    let shutdown_rx = st.shutdown_rx.clone();
+    let ready_payload = json!({
+        "ok": true,
+        "ts": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+    })
+    .to_string();
+    let initial = futures_util::stream::once(async move {
+        Ok::<Event, std::convert::Infallible>(Event::default().event("ready").data(ready_payload))
+    });
+    let updates = futures_util::stream::unfold(
+        (rx, shutdown_rx, permit),
+        |(mut rx, mut shutdown_rx, permit)| async move {
+            if *shutdown_rx.borrow() {
+                return None;
+            }
+            tokio::select! {
+                res = rx.recv() => match res {
+                    Ok(ev) => {
+                        let data = serde_json::to_string(&ev).unwrap_or_else(|_| "{}".into());
+                        Some((
+                            Ok::<Event, std::convert::Infallible>(Event::default().event("update").data(data)),
+                            (rx, shutdown_rx, permit),
+                        ))
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                        let data = json!({
+                            "kind": "resync",
+                            "action": "resync",
+                            "actor": "",
+                            "ts": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+                        })
+                        .to_string();
+                        Some((
+                            Ok::<Event, std::convert::Infallible>(Event::default().event("update").data(data)),
+                            (rx, shutdown_rx, permit),
+                        ))
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => None,
+                },
+                _ = shutdown_rx.changed() => None,
+            }
+        },
+    );
+    let stream = initial.chain(updates);
+    let sse = Sse::new(stream).keep_alive(
+        KeepAlive::new()
+            .interval(std::time::Duration::from_secs(20))
+            .text("keepalive"),
+    );
+    let mut resp = sse.into_response();
+    resp.headers_mut()
+        .insert("x-accel-buffering", HeaderValue::from_static("no"));
+    resp.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    resp
+}
+
 async fn api_tokens_mint(
     State(st): State<Arc<AppState>>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
@@ -1855,8 +2027,8 @@ async fn api_tokens_mint(
     let res = tokio::task::spawn_blocking(move || auth.mint_cli_token(&ident, req.label, req.ttl_mins)).await;
     match res {
         Ok(Ok((token, info))) => {
-            log_security_audit(
-                st.data_dir.clone(),
+            let actor = user_log.clone();
+            log_security_audit(&st,
                 user_log,
                 "token-mint",
                 Vec::new(),
@@ -1868,6 +2040,7 @@ async fn api_tokens_mint(
                     "expires_at": info.expires_at,
                 }),
             );
+            st.emit_event("tokens", "token-mint", actor, None, None);
             Json(MintTokenResp { token, info }).into_response()
         }
         Ok(Err(e)) => {
@@ -1895,13 +2068,14 @@ async fn api_tokens_revoke(
     let id_log = id.clone();
     match tokio::task::spawn_blocking(move || auth.revoke_cli_token(sub.as_deref(), &user, &id)).await {
         Ok(true) => {
-            log_security_audit(
-                st.data_dir.clone(),
+            let actor = ident.user.clone();
+            log_security_audit(&st,
                 ident.user,
                 "token-revoke",
                 Vec::new(),
                 json!({ "sub": ident.sub, "ip": client_ip, "token_id": id_log }),
             );
+            st.emit_event("tokens", "token-revoke", actor, None, None);
             Json(json!({ "ok": true })).into_response()
         }
         Ok(false) => json_error(StatusCode::NOT_FOUND, "Token not found"),
@@ -2150,7 +2324,8 @@ async fn api_draft_put(
     if draft.name != name {
         draft.name = name;
     }
-    let user = ident.user;
+    let user = ident.user.clone();
+    let actor = ident.user;
     let insecure_dev = st.insecure_dev;
     let res = tokio::task::spawn_blocking(move || {
         auth.with_db(|c| builder::save_draft_with_mode(c, &draft, &user, insecure_dev))?;
@@ -2158,18 +2333,38 @@ async fn api_draft_put(
     })
     .await;
     match res {
-        Ok(Ok(saved)) => Json(json!({ "ok": true, "draft": saved })).into_response(),
+        Ok(Ok(saved)) => {
+            st.emit_event(
+                "drafts",
+                "draft-save",
+                actor,
+                Some(saved.name.clone()),
+                Some(format!("Saved draft '{}'", saved.name)),
+            );
+            Json(json!({ "ok": true, "draft": saved })).into_response()
+        }
         Ok(Err(e)) => json_error(StatusCode::BAD_REQUEST, e),
         Err(_) => json_error(StatusCode::INTERNAL_SERVER_ERROR, "draft save failed"),
     }
 }
 
 async fn api_draft_delete(
-    Extension((auth, _)): Extension<(Arc<AuthManager>, AuthIdentity)>,
+    State(st): State<Arc<AppState>>,
+    Extension((auth, ident)): Extension<(Arc<AuthManager>, AuthIdentity)>,
     AxumPath(name): AxumPath<String>,
 ) -> Response {
+    let name_ev = name.clone();
     match tokio::task::spawn_blocking(move || auth.with_db(|c| builder::delete_draft(c, &name))).await {
-        Ok(Ok(true)) => Json(json!({ "ok": true })).into_response(),
+        Ok(Ok(true)) => {
+            st.emit_event(
+                "drafts",
+                "draft-delete",
+                ident.user,
+                Some(name_ev.clone()),
+                Some(format!("Deleted draft '{name_ev}'")),
+            );
+            Json(json!({ "ok": true })).into_response()
+        }
         Ok(Ok(false)) => json_error(StatusCode::NOT_FOUND, "Draft not found"),
         Ok(Err(e)) => json_error(StatusCode::INTERNAL_SERVER_ERROR, e),
         Err(_) => json_error(StatusCode::INTERNAL_SERVER_ERROR, "draft delete failed"),
@@ -2182,7 +2377,8 @@ async fn api_draft_import(
     AxumPath(pack): AxumPath<String>,
 ) -> Response {
     let data_dir = st.data_dir.clone();
-    let user = ident.user;
+    let user = ident.user.clone();
+    let actor = ident.user;
     let insecure_dev = st.insecure_dev;
     let res = tokio::task::spawn_blocking(move || -> Result<DraftPack, (StatusCode, String)> {
         let draft = builder::import_live_pack_to_draft(&data_dir, &pack)
@@ -2193,7 +2389,16 @@ async fn api_draft_import(
     })
     .await;
     match res {
-        Ok(Ok(draft)) => Json(draft).into_response(),
+        Ok(Ok(draft)) => {
+            st.emit_event(
+                "drafts",
+                "draft-import",
+                actor,
+                Some(draft.name.clone()),
+                Some(format!("Imported live pack '{}' into draft", draft.name)),
+            );
+            Json(draft).into_response()
+        }
         Ok(Err((code, e))) => json_error(code, e),
         Err(_) => json_error(StatusCode::INTERNAL_SERVER_ERROR, "import failed"),
     }
@@ -2316,6 +2521,7 @@ async fn api_draft_import_mrpack(
         let (tx, rx) = tokio::sync::mpsc::channel::<String>(64);
         let audit_data_dir = st.data_dir.clone();
         let audit_user = ident.user.clone();
+        let ev_tx = st.events_tx.clone();
         tokio::task::spawn_blocking(move || {
             let _keep = (&streamed, bundle_permit);
             let send_json = |val: Value| {
@@ -2365,6 +2571,22 @@ async fn api_draft_import_mrpack(
                     }),
                 },
             );
+            let _ = ev_tx.send(AdminEvent {
+                kind: "drafts",
+                action: "draft-import-mrpack".to_string(),
+                actor: user.clone(),
+                target: Some(imported.draft.name.clone()),
+                summary: Some(format!("Imported .mrpack into draft '{}'", imported.draft.name)),
+                ts: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            });
+            let _ = ev_tx.send(AdminEvent {
+                kind: "audit",
+                action: "draft-import-mrpack".to_string(),
+                actor: user,
+                target: Some(imported.draft.name.clone()),
+                summary: None,
+                ts: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            });
             send_json(json!({ "type": "done", "result": imported }));
         });
 
@@ -2405,8 +2627,8 @@ async fn api_draft_import_mrpack(
 
     match res {
         Ok(Ok(imported)) => {
-            log_security_audit(
-                st.data_dir.clone(),
+            let actor = ident.user.clone();
+            log_security_audit(&st,
                 ident.user,
                 "draft-import-mrpack",
                 Vec::new(),
@@ -2417,6 +2639,13 @@ async fn api_draft_import_mrpack(
                     "override_files": imported.stats.override_files,
                     "skipped_files": imported.stats.skipped_files,
                 }),
+            );
+            st.emit_event(
+                "drafts",
+                "draft-import-mrpack",
+                actor,
+                Some(imported.draft.name.clone()),
+                Some(format!("Imported .mrpack into draft '{}'", imported.draft.name)),
             );
             Json(imported).into_response()
         }
@@ -2651,6 +2880,7 @@ async fn api_keys_add(
     let keys_lock = Arc::clone(&st.trusted_keys);
     let pub_path_owned = pub_path.clone();
     let data_dir = st.data_dir.clone();
+    let actor_add = ident.user.clone();
     let user = ident.user;
     let res = tokio::task::spawn_blocking(move || -> Result<Vec<String>, (StatusCode, String)> {
         let mut added_ids = Vec::new();
@@ -2687,7 +2917,16 @@ async fn api_keys_add(
     })
     .await;
     match res {
-        Ok(Ok(added_ids)) => Json(json!({ "ok": true, "added": added_ids })).into_response(),
+        Ok(Ok(added_ids)) => {
+            st.emit_event(
+                "keys",
+                "key-add",
+                actor_add,
+                None,
+                Some(format!("Added {} trusted key(s)", added_ids.len())),
+            );
+            Json(json!({ "ok": true, "added": added_ids })).into_response()
+        }
         Ok(Err((code, msg))) => json_error(code, msg),
         Err(_) => json_error(StatusCode::INTERNAL_SERVER_ERROR, "key add failed"),
     }
@@ -2713,6 +2952,8 @@ async fn api_keys_remove(
     let keys_lock = Arc::clone(&st.trusted_keys);
     let pub_path_owned = pub_path.clone();
     let data_dir = st.data_dir.clone();
+    let actor_rem = ident.user.clone();
+    let key_id_ev = key_id.clone();
     let user = ident.user;
     let res = tokio::task::spawn_blocking(move || -> Result<(), (StatusCode, String)> {
         {
@@ -2748,7 +2989,16 @@ async fn api_keys_remove(
     })
     .await;
     match res {
-        Ok(Ok(())) => Json(json!({ "ok": true })).into_response(),
+        Ok(Ok(())) => {
+            st.emit_event(
+                "keys",
+                "key-remove",
+                actor_rem,
+                Some(key_id_ev),
+                Some("Removed a trusted key".to_string()),
+            );
+            Json(json!({ "ok": true })).into_response()
+        }
         Ok(Err((code, msg))) => json_error(code, msg),
         Err(_) => json_error(StatusCode::INTERNAL_SERVER_ERROR, "key remove failed"),
     }
@@ -2784,6 +3034,8 @@ pub fn run_serve(cfg: ServeConfig) -> Result<(), String> {
         .map_err(|e| format!("tokio runtime: {e}"))?;
 
     rt.block_on(async move {
+        let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+        let (events_tx, _) = tokio::sync::broadcast::channel(SSE_EVENT_CHANNEL_CAP);
         let state = Arc::new(AppState {
             data_dir: cfg.data_dir.clone(),
             auth: cfg.auth,
@@ -2814,6 +3066,9 @@ pub fn run_serve(cfg: ServeConfig) -> Result<(), String> {
             draft_reserved_bytes: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             tmp_quota_lock: Arc::new(std::sync::Mutex::new(())),
             tmp_reserved_bytes: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            events_tx,
+            shutdown_rx: stop_rx.clone(),
+            sse_semaphore: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_SSE)),
         });
 
         let admin_enabled = state.auth.is_some();
@@ -2843,8 +3098,10 @@ pub fn run_serve(cfg: ServeConfig) -> Result<(), String> {
             .route("/api/admin/publish", post(api_publish_commit))
             .route("/api/admin/verify", post(api_verify))
             .route("/api/admin/gc", post(api_gc))
+            .route("/api/admin/events", get(api_events))
             .route("/api/admin/audit", get(api_audit))
             .route("/api/admin/tokens", get(api_tokens_list).post(api_tokens_mint))
+            .route("/api/admin/tokens/expired", get(api_tokens_expired))
             .route("/api/admin/tokens/{id}", delete(api_tokens_revoke))
             .route("/api/admin/keys", post(api_keys_add))
             .route("/api/admin/keys/download", get(api_keys_download))
@@ -2927,7 +3184,7 @@ pub fn run_serve(cfg: ServeConfig) -> Result<(), String> {
             if admin_enabled { "ENABLED at /admin" } else { "disabled (read-only static mode)" }
         );
         let shutdown_state = Arc::clone(&state);
-        let (stop_tx, mut stop_rx) = tokio::sync::watch::channel(false);
+        let mut stop_rx = stop_rx;
         let maint_state = Arc::clone(&state);
         let maint_handle = tokio::spawn(async move {
             let mut interval = tokio::time::interval(std::time::Duration::from_secs(3600));
@@ -2955,11 +3212,15 @@ pub fn run_serve(cfg: ServeConfig) -> Result<(), String> {
             }
         });
 
+        let stop_tx_sig = stop_tx.clone();
         let serve_res = axum::serve(
             listener,
             app.into_make_service_with_connect_info::<SocketAddr>(),
         )
-        .with_graceful_shutdown(shutdown_signal())
+        .with_graceful_shutdown(async move {
+            shutdown_signal().await;
+            let _ = stop_tx_sig.send(true);
+        })
         .await
         .map_err(|e| format!("server error: {e}"));
 

@@ -1589,7 +1589,88 @@ def main():
         )
         assert st_tmp in (413, 507), (st_tmp, tmp_err)
 
-        # Graceful SIGTERM cleans leftover files in data/tmp/
+        # 14g. Expired/revoked CLI token retention & per-user pagination + SSE live updates + clean SIGTERM with open SSE
+        print("[14g] Testing expired CLI token pagination & SSE live event stream...")
+        st_exp, _, exp_b = req_raw(op_p, f"{base_p}/api/admin/tokens/expired?user=bob&page=1&per_page=1")
+        assert st_exp == 200, (st_exp, exp_b)
+        exp_data = json.loads(exp_b)
+        assert exp_data["selected_user"] == "bob", exp_data
+        assert exp_data["total"] >= 1 and len(exp_data["items"]) == 1, exp_data
+        assert exp_data["items"][0]["status"] == "revoked", exp_data
+        assert any(u["user"] == "bob" and u["count"] >= 1 for u in exp_data["users"]), exp_data
+
+        # Mint a fresh token to test CLI scoping on /tokens/expired and /events, plus live SSE delivery
+        sse_events = []
+        sse_ready = threading.Event()
+        sse_done = threading.Event()
+        cookie_hdr = ""
+        # Extract cookie header directly from op_p's HTTPCookieProcessor
+        for h in op_p.handlers:
+            if isinstance(h, urllib.request.HTTPCookieProcessor):
+                cookie_hdr = "; ".join(f"{c.name}={c.value}" for c in h.cookiejar)
+                break
+
+        def sse_reader():
+            req = urllib.request.Request(f"{base_p}/api/admin/events", headers={"Cookie": cookie_hdr})
+            try:
+                with urllib.request.urlopen(req, timeout=15) as resp:
+                    assert resp.status == 200
+                    assert resp.headers.get("X-Accel-Buffering") == "no"
+                    ev_name = None
+                    for raw_line in resp:
+                        line = raw_line.decode("utf-8", errors="replace").rstrip("\r\n")
+                        if line.startswith("event:"):
+                            ev_name = line.split(":", 1)[1].strip()
+                        elif line.startswith("data:"):
+                            payload = line.split(":", 1)[1].strip()
+                            sse_events.append((ev_name, payload))
+                            if ev_name == "ready":
+                                sse_ready.set()
+            except Exception:
+                pass
+            finally:
+                sse_done.set()
+
+        t_sse = threading.Thread(target=sse_reader, daemon=True)
+        t_sse.start()
+        assert sse_ready.wait(timeout=5), f"SSE did not emit ready event: {sse_events}"
+
+        st_mt, _, mt_b = req_raw(
+            op_p, f"{base_p}/api/admin/tokens", method="POST",
+            data=json.dumps({"label": "sse-test-tok", "ttl_mins": 10}).encode(),
+            headers={"Content-Type": "application/json", "X-CSRF-Token": csrf_p},
+        )
+        assert st_mt == 200, (st_mt, mt_b)
+        mt_res = json.loads(mt_b)
+        mt_raw, mt_id = mt_res["token"], mt_res["info"]["id"]
+
+        # CLI token must be FORBIDDEN on /tokens/expired and /events
+        for forbidden_ep in ("/api/admin/tokens/expired", "/api/admin/events"):
+            st_f, _, _ = req_raw(
+                op_no_redir, f"{base_p}{forbidden_ep}",
+                headers={"Authorization": f"Bearer {mt_raw}"},
+            )
+            assert st_f == 403, f"Expected 403 for CLI token on {forbidden_ep}, got {st_f}"
+
+        # Revoke the token and verify it shows up in Alice's expired/revoked history AND SSE received token events
+        st_rv, _, _ = req_raw(
+            op_p, f"{base_p}/api/admin/tokens/{mt_id}", method="DELETE",
+            headers={"X-CSRF-Token": csrf_p},
+        )
+        assert st_rv == 200
+        deadline = time.time() + 5
+        while time.time() < deadline:
+            if any(ev == "update" and '"kind":"tokens"' in data_s for ev, data_s in sse_events):
+                break
+            time.sleep(0.05)
+        assert any(ev == "update" and '"kind":"tokens"' in data_s for ev, data_s in sse_events), f"Missing tokens SSE update: {sse_events}"
+
+        st_exp_a, _, exp_a_b = req_raw(op_p, f"{base_p}/api/admin/tokens/expired?user=alice&page=1&per_page=10")
+        assert st_exp_a == 200
+        exp_a = json.loads(exp_a_b)
+        assert any(it["id"] == mt_id and it["status"] == "revoked" for it in exp_a["items"]), exp_a
+
+        # Graceful SIGTERM cleans leftover files in data/tmp/ (even while an SSE stream is open!)
         stale_tmp = data / "tmp" / ".sigterm-leftover"
         stale_tmp.parent.mkdir(parents=True, exist_ok=True)
         stale_tmp.write_bytes(b"cleanup-me")

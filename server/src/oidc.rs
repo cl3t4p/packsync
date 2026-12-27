@@ -42,6 +42,8 @@ pub struct OidcConfig {
     pub insecure_dev: bool,
     /// Optional map: authentik username (lowercase) -> allowed signing key_id
     pub key_bindings: HashMap<String, String>,
+    /// Retention period in days for expired/revoked CLI push tokens (0 = keep indefinitely)
+    pub cli_token_retention_days: u64,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -119,6 +121,83 @@ pub struct CliTokenView {
     pub label: String,
     pub created_at: String,
     pub expires_at: String,
+    pub last_used_at: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct CliTokenHistoryView {
+    pub id: String,
+    pub user: String,
+    pub label: String,
+    pub created_at: String,
+    pub expires_at: String,
+    pub revoked_at: Option<String>,
+    pub last_used_at: Option<String>,
+    pub status: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ExpiredTokensUserSummary {
+    pub user: String,
+    pub count: u64,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ExpiredTokensPage {
+    pub items: Vec<CliTokenHistoryView>,
+    pub users: Vec<ExpiredTokensUserSummary>,
+    pub selected_user: String,
+    pub page: u32,
+    pub per_page: u32,
+    pub total: u64,
+    pub total_pages: u32,
+}
+
+/// Idempotent schema migration for `cli_tokens` (`revoked_at`, `last_used_at`, and indexes).
+/// Safe to call from both `AuthManager::new` and local CLI commands (`open_local_db`).
+pub fn ensure_cli_tokens_migrations(conn: &Connection) -> Result<(), String> {
+    let table_exists: bool = conn
+        .query_row(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'cli_tokens'",
+            [],
+            |_| Ok(true),
+        )
+        .optional()
+        .map_err(|e| format!("check cli_tokens table: {e}"))?
+        .unwrap_or(false);
+    if !table_exists {
+        return Ok(());
+    }
+    let mut existing = std::collections::HashSet::new();
+    {
+        let mut stmt = conn
+            .prepare("PRAGMA table_info(cli_tokens)")
+            .map_err(|e| format!("pragma cli_tokens: {e}"))?;
+        let rows = stmt
+            .query_map([], |r| r.get::<_, String>(1))
+            .map_err(|e| format!("pragma cli_tokens rows: {e}"))?;
+        for col in rows.flatten() {
+            existing.insert(col);
+        }
+    }
+    for (col, ddl) in [
+        ("sub", "ALTER TABLE cli_tokens ADD COLUMN sub TEXT"),
+        ("revoked_at", "ALTER TABLE cli_tokens ADD COLUMN revoked_at INTEGER"),
+        ("last_used_at", "ALTER TABLE cli_tokens ADD COLUMN last_used_at INTEGER"),
+    ] {
+        if !existing.contains(col) {
+            conn.execute(ddl, [])
+                .map_err(|e| format!("migrate cli_tokens.{col}: {e}"))?;
+        }
+    }
+    conn.execute_batch(
+        "CREATE INDEX IF NOT EXISTS idx_cli_tokens_sub ON cli_tokens(sub);
+         CREATE INDEX IF NOT EXISTS idx_cli_tokens_user_exp ON cli_tokens(user, expires_at DESC);
+         CREATE INDEX IF NOT EXISTS idx_cli_tokens_sub_exp ON cli_tokens(sub, expires_at DESC);
+         CREATE INDEX IF NOT EXISTS idx_cli_tokens_revoked ON cli_tokens(revoked_at);",
+    )
+    .map_err(|e| format!("init cli_tokens indexes: {e}"))?;
+    Ok(())
 }
 
 pub struct AuthManager {
@@ -210,9 +289,9 @@ impl AuthManager {
                     .map_err(|e| format!("migrate {table}.sub: {e}"))?;
             }
         }
+        ensure_cli_tokens_migrations(&conn)?;
         conn.execute_batch(
-            "CREATE INDEX IF NOT EXISTS idx_cli_tokens_sub ON cli_tokens(sub);
-             CREATE INDEX IF NOT EXISTS idx_sessions_sub ON sessions(sub);",
+            "CREATE INDEX IF NOT EXISTS idx_sessions_sub ON sessions(sub);",
         )
         .map_err(|e| format!("init sub indexes: {e}"))?;
         crate::builder::init_drafts_table(&conn)?;
@@ -866,19 +945,19 @@ impl AuthManager {
 
         let conn = self.db.lock().map_err(|_| "DB lock poisoned".to_string())?;
         let now_ts = now.timestamp();
-        let _ = conn.execute("DELETE FROM cli_tokens WHERE expires_at <= ?1", params![now_ts]);
+        self.purge_expired_cli_tokens_on(&conn, now_ts);
         let active_count: i64 = if let Some(ref sub) = ident.sub
             && !sub.is_empty()
         {
             conn.query_row(
-                "SELECT COUNT(*) FROM cli_tokens WHERE (sub = ?1 OR (sub IS NULL AND user = ?2)) AND expires_at > ?3",
+                "SELECT COUNT(*) FROM cli_tokens WHERE (sub = ?1 OR (sub IS NULL AND user = ?2)) AND expires_at > ?3 AND revoked_at IS NULL",
                 params![sub, ident.user, now_ts],
                 |r| r.get(0),
             )
             .unwrap_or(0)
         } else {
             conn.query_row(
-                "SELECT COUNT(*) FROM cli_tokens WHERE sub IS NULL AND user = ?1 AND expires_at > ?2",
+                "SELECT COUNT(*) FROM cli_tokens WHERE sub IS NULL AND user = ?1 AND expires_at > ?2 AND revoked_at IS NULL",
                 params![ident.user, now_ts],
                 |r| r.get(0),
             )
@@ -912,6 +991,7 @@ impl AuthManager {
             label: clean_label,
             created_at: now.to_rfc3339(),
             expires_at: exp.to_rfc3339(),
+            last_used_at: None,
         };
         Ok((raw_token, view))
     }
@@ -922,22 +1002,30 @@ impl AuthManager {
         }
         let token_hash = hex::encode(Sha256::digest(bearer.as_bytes()));
         let now_ts = Utc::now().timestamp();
-        let row: Option<(Option<String>, String, Option<String>, String, i64)> = self
+        let row: Option<(Option<String>, String, Option<String>, String, i64, Option<i64>, Option<i64>)> = self
             .with_read_db(|conn| {
                 conn.query_row(
-                    "SELECT sub, user, email, groups_json, expires_at FROM cli_tokens WHERE token_hash = ?1",
+                    "SELECT sub, user, email, groups_json, expires_at, revoked_at, last_used_at
+                     FROM cli_tokens WHERE token_hash = ?1",
                     params![token_hash],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+                    |r| {
+                        Ok((
+                            r.get(0)?,
+                            r.get(1)?,
+                            r.get(2)?,
+                            r.get(3)?,
+                            r.get(4)?,
+                            r.get(5)?,
+                            r.get(6)?,
+                        ))
+                    },
                 )
                 .optional()
                 .map_err(|e| e.to_string())
             })
             .ok()?;
-        let (sub, user, email, groups_json, expires_at) = row?;
-        if expires_at <= now_ts {
-            if let Ok(conn) = self.db.lock() {
-                let _ = conn.execute("DELETE FROM cli_tokens WHERE token_hash = ?1", params![token_hash]);
-            }
+        let (sub, user, email, groups_json, expires_at, revoked_at, last_used_at) = row?;
+        if revoked_at.is_some() || expires_at <= now_ts {
             return None;
         }
         let groups: Vec<String> = serde_json::from_str(&groups_json).unwrap_or_default();
@@ -945,6 +1033,14 @@ impl AuthManager {
             || !groups.iter().any(|g| g == &self.cfg.required_group)
         {
             return None;
+        }
+        if last_used_at.map(|ts| now_ts.saturating_sub(ts) >= 5).unwrap_or(true)
+            && let Ok(conn) = self.db.lock()
+        {
+            let _ = conn.execute(
+                "UPDATE cli_tokens SET last_used_at = ?1 WHERE token_hash = ?2",
+                params![now_ts, token_hash],
+            );
         }
         Some(AuthIdentity {
             sid: None,
@@ -957,34 +1053,36 @@ impl AuthManager {
         })
     }
 
+    fn fmt_ts(ts: i64) -> String {
+        Utc.timestamp_opt(ts, 0)
+            .single()
+            .unwrap_or_else(Utc::now)
+            .to_rfc3339()
+    }
+
     pub fn list_cli_tokens(&self, for_sub: Option<&str>, for_user: &str) -> Vec<CliTokenView> {
         let now_ts = Utc::now().timestamp();
         self.with_read_db(|conn| {
             let map_row = |r: &rusqlite::Row<'_>| -> rusqlite::Result<CliTokenView> {
                 let created_ts: i64 = r.get(3)?;
                 let expires_ts: i64 = r.get(4)?;
+                let last_used_ts: Option<i64> = r.get(5)?;
                 Ok(CliTokenView {
                     id: r.get(0)?,
                     user: r.get(1)?,
                     label: r.get(2)?,
-                    created_at: Utc
-                        .timestamp_opt(created_ts, 0)
-                        .single()
-                        .unwrap_or_else(Utc::now)
-                        .to_rfc3339(),
-                    expires_at: Utc
-                        .timestamp_opt(expires_ts, 0)
-                        .single()
-                        .unwrap_or_else(Utc::now)
-                        .to_rfc3339(),
+                    created_at: Self::fmt_ts(created_ts),
+                    expires_at: Self::fmt_ts(expires_ts),
+                    last_used_at: last_used_ts.map(Self::fmt_ts),
                 })
             };
             if let Some(sub) = for_sub.filter(|s| !s.is_empty()) {
                 let mut stmt = conn
                     .prepare(
-                        "SELECT id, user, label, created_at, expires_at
+                        "SELECT id, user, label, created_at, expires_at, last_used_at
                          FROM cli_tokens
-                         WHERE (sub = ?1 OR (sub IS NULL AND user = ?2)) AND expires_at > ?3
+                         WHERE (sub = ?1 OR (sub IS NULL AND user = ?2))
+                           AND expires_at > ?3 AND revoked_at IS NULL
                          ORDER BY created_at DESC",
                     )
                     .map_err(|e| e.to_string())?;
@@ -995,9 +1093,10 @@ impl AuthManager {
             } else {
                 let mut stmt = conn
                     .prepare(
-                        "SELECT id, user, label, created_at, expires_at
+                        "SELECT id, user, label, created_at, expires_at, last_used_at
                          FROM cli_tokens
-                         WHERE sub IS NULL AND user = ?1 AND expires_at > ?2
+                         WHERE sub IS NULL AND user = ?1
+                           AND expires_at > ?2 AND revoked_at IS NULL
                          ORDER BY created_at DESC",
                     )
                     .map_err(|e| e.to_string())?;
@@ -1008,6 +1107,158 @@ impl AuthManager {
             }
         })
         .unwrap_or_default()
+    }
+
+    pub fn list_expired_cli_tokens(
+        &self,
+        requested_user: Option<&str>,
+        current_user: &str,
+        page: u32,
+        per_page: u32,
+    ) -> ExpiredTokensPage {
+        let now_ts = Utc::now().timestamp();
+        let per_page = per_page.clamp(1, 100);
+        let selected_user = requested_user
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(current_user)
+            .to_string();
+
+        self.with_read_db(|conn| {
+            let mut users: Vec<ExpiredTokensUserSummary> = Vec::new();
+            {
+                let mut stmt = conn
+                    .prepare(
+                        "SELECT user, COUNT(*)
+                         FROM cli_tokens
+                         WHERE revoked_at IS NOT NULL OR expires_at <= ?1
+                         GROUP BY user
+                         ORDER BY LOWER(user) ASC",
+                    )
+                    .map_err(|e| e.to_string())?;
+                let rows = stmt
+                    .query_map(params![now_ts], |r| {
+                        Ok(ExpiredTokensUserSummary {
+                            user: r.get(0)?,
+                            count: r.get::<_, i64>(1)?.max(0) as u64,
+                        })
+                    })
+                    .map_err(|e| e.to_string())?;
+                users.extend(rows.filter_map(Result::ok));
+            }
+            if !users.iter().any(|u| u.user.eq_ignore_ascii_case(current_user)) {
+                users.push(ExpiredTokensUserSummary {
+                    user: current_user.to_string(),
+                    count: 0,
+                });
+                users.sort_by(|a, b| a.user.to_lowercase().cmp(&b.user.to_lowercase()));
+            }
+
+            let filter_all = selected_user == "*";
+            let total: u64 = if filter_all {
+                conn.query_row(
+                    "SELECT COUNT(*) FROM cli_tokens
+                     WHERE revoked_at IS NOT NULL OR expires_at <= ?1",
+                    params![now_ts],
+                    |r| r.get::<_, i64>(0),
+                )
+                .unwrap_or(0)
+                .max(0) as u64
+            } else {
+                conn.query_row(
+                    "SELECT COUNT(*) FROM cli_tokens
+                     WHERE user = ?1 COLLATE NOCASE
+                       AND (revoked_at IS NOT NULL OR expires_at <= ?2)",
+                    params![&selected_user, now_ts],
+                    |r| r.get::<_, i64>(0),
+                )
+                .unwrap_or(0)
+                .max(0) as u64
+            };
+
+            let total_pages = if total == 0 {
+                1
+            } else {
+                ((total + per_page as u64 - 1) / per_page as u64) as u32
+            };
+            let clamped_page = page.clamp(1, total_pages);
+            let offset = (clamped_page - 1) as i64 * per_page as i64;
+
+            let map_row = |r: &rusqlite::Row<'_>| -> rusqlite::Result<CliTokenHistoryView> {
+                let created_ts: i64 = r.get(3)?;
+                let expires_ts: i64 = r.get(4)?;
+                let revoked_ts: Option<i64> = r.get(5)?;
+                let last_used_ts: Option<i64> = r.get(6)?;
+                let status = if revoked_ts.is_some() {
+                    "revoked".to_string()
+                } else {
+                    "expired".to_string()
+                };
+                Ok(CliTokenHistoryView {
+                    id: r.get(0)?,
+                    user: r.get(1)?,
+                    label: r.get(2)?,
+                    created_at: Self::fmt_ts(created_ts),
+                    expires_at: Self::fmt_ts(expires_ts),
+                    revoked_at: revoked_ts.map(Self::fmt_ts),
+                    last_used_at: last_used_ts.map(Self::fmt_ts),
+                    status,
+                })
+            };
+
+            let items: Vec<CliTokenHistoryView> = if filter_all {
+                let mut stmt = conn
+                    .prepare(
+                        "SELECT id, user, label, created_at, expires_at, revoked_at, last_used_at
+                         FROM cli_tokens
+                         WHERE revoked_at IS NOT NULL OR expires_at <= ?1
+                         ORDER BY COALESCE(revoked_at, expires_at) DESC, created_at DESC
+                         LIMIT ?2 OFFSET ?3",
+                    )
+                    .map_err(|e| e.to_string())?;
+                let rows = stmt
+                    .query_map(params![now_ts, per_page as i64, offset], map_row)
+                    .map_err(|e| e.to_string())?;
+                rows.filter_map(Result::ok).collect()
+            } else {
+                let mut stmt = conn
+                    .prepare(
+                        "SELECT id, user, label, created_at, expires_at, revoked_at, last_used_at
+                         FROM cli_tokens
+                         WHERE user = ?1 COLLATE NOCASE
+                           AND (revoked_at IS NOT NULL OR expires_at <= ?2)
+                         ORDER BY COALESCE(revoked_at, expires_at) DESC, created_at DESC
+                         LIMIT ?3 OFFSET ?4",
+                    )
+                    .map_err(|e| e.to_string())?;
+                let rows = stmt
+                    .query_map(params![&selected_user, now_ts, per_page as i64, offset], map_row)
+                    .map_err(|e| e.to_string())?;
+                rows.filter_map(Result::ok).collect()
+            };
+
+            Ok(ExpiredTokensPage {
+                items,
+                users,
+                selected_user: selected_user.clone(),
+                page: clamped_page,
+                per_page,
+                total,
+                total_pages,
+            })
+        })
+        .unwrap_or_else(|_| ExpiredTokensPage {
+            items: Vec::new(),
+            users: vec![ExpiredTokensUserSummary {
+                user: current_user.to_string(),
+                count: 0,
+            }],
+            selected_user,
+            page: 1,
+            per_page,
+            total: 0,
+            total_pages: 1,
+        })
     }
 
     pub fn with_db<T, F: FnOnce(&Connection) -> Result<T, String>>(&self, f: F) -> Result<T, String> {
@@ -1040,12 +1291,31 @@ impl AuthManager {
         res
     }
 
-    /// Purges expired sessions, CLI tokens, and OIDC state replay rows from SQLite.
+    fn purge_expired_cli_tokens_on(&self, conn: &Connection, now_ts: i64) {
+        if self.cfg.cli_token_retention_days == 0 {
+            return;
+        }
+        let retention_secs = self
+            .cfg
+            .cli_token_retention_days
+            .saturating_mul(86_400)
+            .min(i64::MAX as u64) as i64;
+        let cutoff = now_ts.saturating_sub(retention_secs);
+        let _ = conn.execute(
+            "DELETE FROM cli_tokens
+             WHERE (revoked_at IS NOT NULL OR expires_at <= ?1)
+               AND COALESCE(revoked_at, expires_at) <= ?2",
+            params![now_ts, cutoff],
+        );
+    }
+
+    /// Purges expired sessions, OIDC state replay rows, and (when configured) CLI tokens older
+    /// than `cli_token_retention_days` (0 = indefinite retention).
     pub fn purge_expired_rows(&self) {
         let now_ts = Utc::now().timestamp();
         if let Ok(conn) = self.db.lock() {
             let _ = conn.execute("DELETE FROM sessions WHERE expires_at <= ?1", params![now_ts]);
-            let _ = conn.execute("DELETE FROM cli_tokens WHERE expires_at <= ?1", params![now_ts]);
+            self.purge_expired_cli_tokens_on(&conn, now_ts);
             let _ = conn.execute(
                 "DELETE FROM consumed_oidc_states WHERE expires_at <= ?1",
                 params![now_ts],
@@ -1068,17 +1338,28 @@ impl AuthManager {
         let Ok(conn) = self.db.lock() else {
             return false;
         };
+        let now_ts = Utc::now().timestamp();
         if let Some(sub) = for_sub.filter(|s| !s.is_empty()) {
             conn.execute(
-                "DELETE FROM cli_tokens WHERE (sub = ?1 OR (sub IS NULL AND user = ?2)) AND id = ?3",
-                params![sub, for_user, id],
+                "UPDATE cli_tokens
+                 SET revoked_at = ?1
+                 WHERE (sub = ?2 OR (sub IS NULL AND user = ?3))
+                   AND id = ?4
+                   AND revoked_at IS NULL
+                   AND expires_at > ?1",
+                params![now_ts, sub, for_user, id],
             )
             .map(|n| n > 0)
             .unwrap_or(false)
         } else {
             conn.execute(
-                "DELETE FROM cli_tokens WHERE sub IS NULL AND user = ?1 AND id = ?2",
-                params![for_user, id],
+                "UPDATE cli_tokens
+                 SET revoked_at = ?1
+                 WHERE sub IS NULL AND user = ?2
+                   AND id = ?3
+                   AND revoked_at IS NULL
+                   AND expires_at > ?1",
+                params![now_ts, for_user, id],
             )
             .map(|n| n > 0)
             .unwrap_or(false)
@@ -1191,6 +1472,7 @@ mod tests {
                 session_key: [7u8; 32],
                 insecure_dev: false,
                 key_bindings: bindings,
+                cli_token_retention_days: 0,
             },
             &dir.path().join(".packsync.db"),
         )
@@ -1253,6 +1535,7 @@ mod tests {
                 session_key: [9u8; 32],
                 insecure_dev: false,
                 key_bindings: HashMap::new(),
+                cli_token_retention_days: 0,
             },
             &dir.path().join(".packsync.db"),
         )
@@ -1301,6 +1584,7 @@ mod tests {
                 session_key: [3u8; 32],
                 insecure_dev: false,
                 key_bindings: HashMap::new(),
+                cli_token_retention_days: 0,
             },
             &dir.path().join(".packsync.db"),
         )
@@ -1332,5 +1616,140 @@ mod tests {
         .unwrap();
         assert!(find_jwk(&jwks, None).is_none());
         assert!(find_jwk(&jwks, Some("k2")).is_some());
+    }
+
+    #[test]
+    fn expired_and_revoked_cli_tokens_retained_and_paginated() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = AuthManager::new(
+            OidcConfig {
+                issuer_url: "https://auth.example.com/o/packsync".into(),
+                client_id: "cid".into(),
+                client_secret: None,
+                required_group: "maintainers".into(),
+                groups_claim: "groups".into(),
+                public_base_url: "https://packs.example.com".into(),
+                session_key: [5u8; 32],
+                insecure_dev: false,
+                key_bindings: HashMap::new(),
+                cli_token_retention_days: 0,
+            },
+            &dir.path().join(".packsync.db"),
+        )
+        .unwrap();
+
+        let alice = AuthIdentity {
+            sid: Some("s1".into()),
+            sub: Some("sub-alice".into()),
+            user: "alice".into(),
+            email: None,
+            groups: vec!["maintainers".into()],
+            csrf_token: Some("c1".into()),
+            via_cli_token: false,
+        };
+        let bob = AuthIdentity {
+            sid: Some("s2".into()),
+            sub: Some("sub-bob".into()),
+            user: "bob".into(),
+            email: None,
+            groups: vec!["maintainers".into()],
+            csrf_token: Some("c2".into()),
+            via_cli_token: false,
+        };
+
+        let (raw1, t1) = mgr.mint_cli_token(&alice, "a-revoked".into(), 15).unwrap();
+        assert!(mgr.verify_cli_token(&raw1).is_some());
+        assert!(mgr.revoke_cli_token(alice.sub.as_deref(), &alice.user, &t1.id));
+        assert!(mgr.verify_cli_token(&raw1).is_none());
+
+        let (raw2, t2) = mgr.mint_cli_token(&alice, "a-expired-1".into(), 15).unwrap();
+        let (_raw3, t3) = mgr.mint_cli_token(&alice, "a-expired-2".into(), 15).unwrap();
+        let (_raw4, t4) = mgr.mint_cli_token(&bob, "b-expired".into(), 15).unwrap();
+
+        let past = Utc::now().timestamp() - 3600;
+        mgr.with_db(|c| {
+            c.execute("UPDATE cli_tokens SET expires_at = ?1 WHERE id IN (?2, ?3, ?4)", params![past, &t2.id, &t3.id, &t4.id])
+                .map_err(|e| e.to_string())?;
+            Ok(())
+        }).unwrap();
+
+        // Verifying expired token fails without deleting it; purge with retention=0 retains everything
+        assert!(mgr.verify_cli_token(&raw2).is_none());
+        mgr.purge_expired_rows();
+
+        // Active list is empty for both users
+        assert!(mgr.list_cli_tokens(alice.sub.as_deref(), &alice.user).is_empty());
+        assert!(mgr.list_cli_tokens(bob.sub.as_deref(), &bob.user).is_empty());
+
+        // Paginated per-user view for alice (3 ended tokens, 2 per page -> 2 pages)
+        let p1 = mgr.list_expired_cli_tokens(None, &alice.user, 1, 2);
+        assert_eq!(p1.selected_user, "alice");
+        assert_eq!(p1.total, 3);
+        assert_eq!(p1.total_pages, 2);
+        assert_eq!(p1.items.len(), 2);
+        assert!(p1.users.iter().any(|u| u.user == "alice" && u.count == 3));
+        assert!(p1.users.iter().any(|u| u.user == "bob" && u.count == 1));
+        // Most recent ended token is the revoked one (revoked_at = now > past)
+        assert_eq!(p1.items[0].status, "revoked");
+        assert!(p1.items[0].last_used_at.is_some());
+
+        let p2 = mgr.list_expired_cli_tokens(Some("alice"), &alice.user, 2, 2);
+        assert_eq!(p2.items.len(), 1);
+        assert_eq!(p2.items[0].status, "expired");
+
+        // Switching to bob shows bob's expired token
+        let pb = mgr.list_expired_cli_tokens(Some("bob"), &alice.user, 1, 10);
+        assert_eq!(pb.total, 1);
+        assert_eq!(pb.items[0].label, "b-expired");
+    }
+
+    #[test]
+    fn cli_token_retention_cleanup_purges_old_entries_when_enabled() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = AuthManager::new(
+            OidcConfig {
+                issuer_url: "https://auth.example.com/o/packsync".into(),
+                client_id: "cid".into(),
+                client_secret: None,
+                required_group: "maintainers".into(),
+                groups_claim: "groups".into(),
+                public_base_url: "https://packs.example.com".into(),
+                session_key: [6u8; 32],
+                insecure_dev: false,
+                key_bindings: HashMap::new(),
+                cli_token_retention_days: 30,
+            },
+            &dir.path().join(".packsync.db"),
+        )
+        .unwrap();
+
+        let alice = AuthIdentity {
+            sid: Some("s1".into()),
+            sub: Some("sub-alice".into()),
+            user: "alice".into(),
+            email: None,
+            groups: vec!["maintainers".into()],
+            csrf_token: Some("c1".into()),
+            via_cli_token: false,
+        };
+        let (_r1, old_tok) = mgr.mint_cli_token(&alice, "very-old".into(), 15).unwrap();
+        let (_r2, recent_tok) = mgr.mint_cli_token(&alice, "recent-exp".into(), 15).unwrap();
+        let (_r3, _active_tok) = mgr.mint_cli_token(&alice, "still-active".into(), 60).unwrap();
+
+        let now = Utc::now().timestamp();
+        mgr.with_db(|c| {
+            c.execute("UPDATE cli_tokens SET expires_at = ?1 WHERE id = ?2", params![now - 40 * 86_400, &old_tok.id])
+                .map_err(|e| e.to_string())?;
+            c.execute("UPDATE cli_tokens SET expires_at = ?1 WHERE id = ?2", params![now - 5 * 86_400, &recent_tok.id])
+                .map_err(|e| e.to_string())?;
+            Ok(())
+        }).unwrap();
+
+        mgr.purge_expired_rows();
+
+        assert_eq!(mgr.list_cli_tokens(alice.sub.as_deref(), &alice.user).len(), 1);
+        let hist = mgr.list_expired_cli_tokens(Some("alice"), &alice.user, 1, 10);
+        assert_eq!(hist.total, 1);
+        assert_eq!(hist.items[0].label, "recent-exp");
     }
 }

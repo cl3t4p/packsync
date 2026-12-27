@@ -44,9 +44,17 @@
     font-size: 0.72rem; font-weight: 600; padding: 0.18rem 0.55rem; border-radius: 999px;
     border: 1px solid var(--border); color: var(--muted); background: var(--surface);
   }
-  .pill.pq { color: var(--green); border-color: rgba(16,185,129,0.35); background: var(--green-dim); }
+  .pill.pq { color: var(--green); border-color: rgba(16,185,129,0.35); background: var(--green-dim); white-space: nowrap; }
   .pill.accent { color: var(--accent); border-color: rgba(56,189,248,0.35); background: var(--accent-dim); }
   .pill.warn { color: var(--amber); border-color: rgba(245,158,11,0.35); background: var(--amber-dim); }
+  .pill.err { color: #fda4af; border-color: rgba(244,63,94,0.4); background: var(--red-dim); }
+  .pill.nowrap { white-space: nowrap; }
+  .live-dot {
+    display: inline-block; width: 7px; height: 7px; border-radius: 50%;
+    background: var(--muted); margin-right: 0.35rem; vertical-align: middle; transition: background 0.2s, box-shadow 0.2s;
+  }
+  .live-dot.ok { background: var(--green); box-shadow: 0 0 6px rgba(16,185,129,0.7); }
+  .live-dot.warn { background: var(--amber); }
   .user-box { display: flex; align-items: center; gap: 0.6rem; font-size: 0.88rem; }
   nav {
     max-width: 1180px; margin: 0 auto; padding: 0 1.25rem;
@@ -59,8 +67,30 @@
   .tab:hover { color: var(--text); }
   .tab.active { color: var(--accent); border-bottom-color: var(--accent); }
   main { max-width: 1180px; margin: 1.5rem auto 3rem; padding: 0 1.25rem; }
-  .panel { display: none; }
-  .panel.active { display: block; }
+  .panel {
+    display: none;
+    opacity: 0;
+    transform: translateY(5px);
+    transition: opacity 150ms ease, transform 150ms ease;
+  }
+  .panel.active {
+    display: block;
+    opacity: 1;
+    transform: translateY(0);
+  }
+  .panel.active.fading-out,
+  .panel.active.fading-in {
+    opacity: 0;
+    transform: translateY(5px);
+  }
+  .fade-swap {
+    transition: opacity 130ms ease, transform 130ms ease;
+  }
+  .fade-swap.fading {
+    opacity: 0;
+    transform: translateY(3px);
+  }
+  .table-wrap { width: 100%; max-width: 100%; overflow-x: auto; }
   .stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(175px, 1fr)); gap: 0.9rem; margin-bottom: 1.4rem; }
   .stat {
     background: var(--surface); border: 1px solid var(--border); border-radius: 10px; padding: 1rem 1.1rem;
@@ -110,8 +140,13 @@
   .alert.err { background: var(--red-dim); border-color: rgba(244,63,94,0.4); color: #fecdd3; }
   .alert.info { background: var(--accent-dim); border-color: rgba(56,189,248,0.35); color: #bae6fd; }
   .diff-add { color: var(--green); font-family: var(--mono); font-size: 0.8rem; }
+  .diff-rep { color: #c084fc; font-family: var(--mono); font-size: 0.8rem; }
   .diff-upd { color: var(--amber); font-family: var(--mono); font-size: 0.8rem; }
   .diff-rem { color: var(--red); font-family: var(--mono); font-size: 0.8rem; }
+  .diff-list { display: flex; flex-direction: column; gap: 0.22rem; margin-top: 0.35rem; }
+  .diff-old { color: var(--red); text-decoration: line-through; opacity: 0.88; }
+  .diff-arrow { color: var(--muted); margin: 0 0.3rem; }
+  .diff-new { color: var(--green); }
   .row-inline { display: flex; gap: 0.65rem; align-items: center; flex-wrap: wrap; }
   input[type=text], input[type=number] {
     background: #0a0e16; border: 1px solid var(--border); color: var(--text);
@@ -127,10 +162,36 @@
     word-break: normal;
   }
   .key-chip:hover { border-color: var(--accent); color: var(--accent); }
-  .audit-summary { display: flex; flex-direction: column; gap: 0.35rem; font-size: 0.84rem; }
+  .audit-summary { display: flex; flex-direction: column; gap: 0.35rem; font-size: 0.84rem; min-width: 0; }
   .audit-line { display: flex; flex-wrap: wrap; align-items: center; gap: 0.4rem; }
-  .audit-raw { display: none; margin-top: 0.45rem; max-width: 520px; max-height: 260px; overflow: auto; }
-  .audit-raw.open { display: block; }
+  .audit-raw-row { display: none; }
+  .audit-raw-row.open { display: table-row; }
+  .audit-raw-cell { padding: 0.55rem 0.75rem 0.8rem !important; background: rgba(10, 14, 22, 0.5); }
+  .audit-raw-box {
+    display: grid; grid-template-columns: minmax(0, 1fr); gap: 0.45rem;
+    width: 100%; max-width: 100%;
+    opacity: 0; transform: translateY(-4px);
+    transition: opacity 150ms ease, transform 150ms ease;
+  }
+  .audit-raw-row.open.visible .audit-raw-box { opacity: 1; transform: translateY(0); }
+  .audit-raw-head { display: flex; align-items: center; justify-content: space-between; gap: 0.5rem; }
+  .audit-raw-pre {
+    margin: 0; width: 100%; max-width: 100%; max-height: 320px;
+    overflow: auto; box-sizing: border-box;
+  }
+  .audit-kv-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 0.6rem; margin-bottom: 0.85rem; }
+  .audit-kv {
+    background: #0a0e16; border: 1px solid var(--border); border-radius: 8px;
+    padding: 0.55rem 0.75rem; min-width: 0;
+  }
+  .audit-kv .k { font-size: 0.72rem; text-transform: uppercase; letter-spacing: 0.04em; color: var(--muted); margin-bottom: 0.15rem; }
+  .audit-kv .v { font-size: 0.85rem; word-break: break-word; }
+  .audit-section { margin-top: 0.9rem; }
+  .audit-section h3 { margin: 0 0 0.5rem; font-size: 0.92rem; }
+  .pager {
+    display: flex; align-items: center; justify-content: space-between; gap: 0.75rem; flex-wrap: wrap;
+    margin-top: 0.85rem; padding-top: 0.75rem; border-top: 1px solid var(--border); font-size: 0.84rem;
+  }
   select {
     background: #0a0e16; border: 1px solid var(--border); color: var(--text);
     border-radius: 8px; padding: 0.45rem 0.7rem; font: inherit; font-size: 0.88rem;
@@ -193,20 +254,33 @@
     background: var(--red-dim); border-color: rgba(244,63,94,0.45); color: #fda4af; text-decoration: line-through;
   }
   .modal-bg {
-    position: fixed; inset: 0; background: rgba(0,0,0,0.7); display: none;
+    position: fixed; inset: 0; background: rgba(0,0,0,0.7); display: flex;
     align-items: center; justify-content: center; padding: 1rem; z-index: 50;
+    opacity: 0; visibility: hidden; pointer-events: none;
+    transition: opacity 170ms ease, visibility 170ms ease;
   }
-  .modal-bg.open { display: flex; }
+  .modal-bg.open { opacity: 1; visibility: visible; pointer-events: auto; }
   .modal {
     background: var(--surface); border: 1px solid var(--border); border-radius: 12px;
     max-width: 880px; width: 100%; max-height: 85vh; overflow: auto; padding: 1.25rem;
+    opacity: 0; transform: translateY(8px) scale(0.985);
+    transition: opacity 170ms ease, transform 170ms ease;
   }
+  .modal-bg.open .modal { opacity: 1; transform: translateY(0) scale(1); }
   .toast {
     position: fixed; bottom: 1.2rem; right: 1.2rem; background: var(--surface-2);
     border: 1px solid var(--accent); color: var(--text); padding: 0.7rem 1.05rem;
     border-radius: 9px; font-size: 0.87rem; font-weight: 600;
     box-shadow: 0 10px 28px rgba(0, 0, 0, 0.45);
-    display: none; z-index: 60; max-width: 420px;
+    display: block; z-index: 60; max-width: 420px;
+    opacity: 0; visibility: hidden; pointer-events: none; transform: translateY(10px);
+    transition: opacity 170ms ease, transform 170ms ease, visibility 170ms ease;
+  }
+  .toast.show { opacity: 1; visibility: visible; pointer-events: auto; transform: translateY(0); }
+  @media (prefers-reduced-motion: reduce) {
+    .panel, .fade-swap, .modal-bg, .modal, .toast, .audit-raw-box {
+      transition: none !important; transform: none !important;
+    }
   }
   .prog-card { background: var(--surface-2); border: 1px solid var(--border); border-radius: 10px; padding: 0.9rem 1rem; margin-top: 0.75rem; }
   .prog-steps { display: flex; flex-wrap: wrap; gap: 0.45rem; margin-bottom: 0.65rem; }
@@ -231,6 +305,7 @@
     </div>
     <div class="user-box">
       <a href="/" target="_blank" rel="noopener noreferrer" class="muted">Public catalog &#8599;</a>
+      <span id="livePill" class="pill nowrap" title="Live server-sent updates"><span id="liveDot" class="live-dot"></span><span id="liveText">Connecting…</span></span>
       <span id="userPill" class="pill accent">Loading...</span>
       <span id="keyBindPill" class="pill" style="display:none"></span>
       <button class="btn sm" data-action="logout">Sign out</button>
@@ -258,7 +333,7 @@
       </div>
       <div id="packUnpubBox"></div>
     </div>
-    <div id="packsContainer"></div>
+    <div id="packsContainer" class="fade-swap"></div>
   </section>
 
   <!-- PACK BUILDER -->
@@ -283,6 +358,7 @@
           <button class="btn primary" data-action="export-unsigned">Export Unsigned (.psunsigned)</button>
         </div>
       </div>
+      <div id="builderRemoteNotice"></div>
       <div id="builderExportBox"></div>
     </div>
 
@@ -415,7 +491,30 @@
 
     <div class="card">
       <h3>Your Active CLI Tokens</h3>
-      <div id="tokensTable"></div>
+      <div id="tokensTable" class="fade-swap"></div>
+    </div>
+
+    <div class="card">
+      <div class="card-head">
+        <div>
+          <h3 style="margin:0">Expired &amp; Revoked CLI Tokens</h3>
+          <div class="muted" style="font-size:0.8rem">Historical CLI push tokens retained per maintainer.</div>
+        </div>
+        <div class="row-inline">
+          <label class="muted" style="font-size:0.82rem">User:
+            <select id="expiredTokensUser" style="margin-left:0.3rem"></select>
+          </label>
+          <label class="muted" style="font-size:0.82rem">Per page:
+            <select id="expiredTokensPerPage" style="margin-left:0.3rem">
+              <option value="10" selected>10</option>
+              <option value="25">25</option>
+              <option value="50">50</option>
+            </select>
+          </label>
+        </div>
+      </div>
+      <div id="expiredTokensTable" class="fade-swap"></div>
+      <div id="expiredTokensPager"></div>
     </div>
   </section>
 
@@ -484,7 +583,7 @@ packsync-srv keygen --out ~/packsync-signing.key --pub-out friend-pub.json --lab
         <h2>Audit Log (<code>publish.log</code>)</h2>
         <button class="btn sm" data-action="load-audit">Refresh</button>
       </div>
-      <div id="auditTable"></div>
+      <div id="auditTable" class="fade-swap"></div>
     </div>
   </section>
 </main>
@@ -506,6 +605,20 @@ packsync-srv keygen --out ~/packsync-signing.key --pub-out friend-pub.json --lab
       <button class="btn sm" data-action="close-modal" data-modal="mrModal">Close</button>
     </div>
     <div id="mrModalBody"></div>
+  </div>
+</div>
+
+<div id="auditModal" class="modal-bg" data-modal-bg="auditModal">
+  <div class="modal" style="max-width:860px">
+    <div class="card-head">
+      <h2 id="auditModalTitle" style="margin:0">Audit Entry Details</h2>
+      <div class="row-inline">
+        <button id="auditModalRawBtn" type="button" class="btn sm" data-action="toggle-audit-modal-raw">Show Raw JSON</button>
+        <button id="auditModalCopyBtn" type="button" class="btn sm">Copy JSON</button>
+        <button type="button" class="btn sm" data-action="close-modal" data-modal="auditModal">Close</button>
+      </div>
+    </div>
+    <div id="auditModalBody"></div>
   </div>
 </div>
 

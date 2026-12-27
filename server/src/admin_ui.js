@@ -27,13 +27,42 @@ function fmtBytes(n) {
   if (n >= 1e3) return (n / 1e3).toFixed(1) + ' KB';
   return n + ' B';
 }
+function prefersReducedMotion() {
+  return Boolean(window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches);
+}
+
 function toast(msg, kind = 'ok') {
   const t = document.getElementById('toast');
   t.textContent = msg;
   t.className = 'toast ' + kind;
-  t.style.display = 'block';
+  void t.offsetWidth;
+  t.classList.add('show');
   clearTimeout(window._tTimer);
-  window._tTimer = setTimeout(() => { t.style.display = 'none'; }, kind === 'err' ? 4500 : 2600);
+  window._tTimer = setTimeout(() => { t.classList.remove('show'); }, kind === 'err' ? 4500 : 2600);
+}
+
+function swapContent(el, htmlOrFn, animate = true) {
+  if (!el) return;
+  const apply = () => {
+    if (typeof htmlOrFn === 'function') htmlOrFn(el);
+    else el.innerHTML = htmlOrFn;
+  };
+  if (!animate || prefersReducedMotion() || !el.innerHTML.trim()) {
+    el.classList.remove('fading');
+    apply();
+    return;
+  }
+  const seq = (el._swapSeq || 0) + 1;
+  el._swapSeq = seq;
+  el.classList.add('fade-swap', 'fading');
+  setTimeout(() => {
+    if (el._swapSeq !== seq) return;
+    apply();
+    requestAnimationFrame(() => {
+      if (el._swapSeq !== seq) return;
+      el.classList.remove('fading');
+    });
+  }, 115);
 }
 
 async function copyText(txt, label = 'Copied to clipboard', btn = null) {
@@ -105,15 +134,56 @@ async function api(path, opts = {}) {
 }
 
 const VALID_TABS = new Set(['packs', 'builder', 'publish', 'tokens', 'keys', 'storage']);
+let ACTIVE_TAB = null;
+let TAB_TRANSITION_SEQ = 0;
 
 function activateTab(tab, updateHistory = true) {
   if (!VALID_TABS.has(tab)) tab = 'packs';
+  const prevTab = ACTIVE_TAB;
+  ACTIVE_TAB = tab;
   document.querySelectorAll('.tab').forEach(b => b.classList.toggle('active', b.dataset.tab === tab));
-  document.querySelectorAll('.panel').forEach(p => p.classList.toggle('active', p.id === 'tab-' + tab));
   try { localStorage.setItem('packsync_admin_tab', tab); } catch {}
   if (updateHistory && location.hash !== '#' + tab) {
     history.replaceState(null, '', '#' + tab);
   }
+
+  const nextPanel = document.getElementById('tab-' + tab);
+  const curPanel = document.querySelector('.panel.active');
+  const seq = ++TAB_TRANSITION_SEQ;
+
+  const showNext = (withFadeIn) => {
+    document.querySelectorAll('.panel').forEach(p => {
+      if (p !== nextPanel) {
+        p.classList.remove('active', 'fading-out', 'fading-in');
+      }
+    });
+    if (nextPanel) {
+      nextPanel.classList.remove('fading-out');
+      if (withFadeIn && !prefersReducedMotion()) {
+        nextPanel.classList.add('active', 'fading-in');
+        void nextPanel.offsetWidth;
+        requestAnimationFrame(() => {
+          if (TAB_TRANSITION_SEQ !== seq) return;
+          nextPanel.classList.remove('fading-in');
+        });
+      } else {
+        nextPanel.classList.remove('fading-in');
+        nextPanel.classList.add('active');
+      }
+    }
+  };
+
+  if (curPanel && curPanel !== nextPanel && prevTab !== null && !prefersReducedMotion()) {
+    curPanel.classList.remove('fading-in');
+    curPanel.classList.add('fading-out');
+    setTimeout(() => {
+      if (TAB_TRANSITION_SEQ !== seq) return;
+      showNext(true);
+    }, 140);
+  } else {
+    showNext(prevTab === null || curPanel !== nextPanel);
+  }
+
   if (ME) {
     if (tab === 'tokens') loadTokens();
     if (tab === 'storage') loadAudit();
@@ -141,6 +211,7 @@ function initialTab() {
 }
 
 async function logout() {
+  disconnectEvents();
   let endUrl = null;
   try {
     const res = await api('/auth/logout', { method: 'POST' });
@@ -165,6 +236,7 @@ async function loadAll() {
 
   await refreshStatus();
   activateTab(initialTab(), true);
+  initLiveEvents();
 }
 
 async function refreshStatus() {
@@ -178,7 +250,12 @@ async function refreshStatus() {
     <div class="stat"><div class="label">Index Revision</div><div class="val">rev ${STATUS.index_revision}</div></div>
   `;
 
-  renderPacksList(STATUS.packs, null);
+  const packSearchEl = document.getElementById('packSearchInput');
+  if (packSearchEl && packSearchEl.value.trim()) {
+    onPackSearchInput();
+  } else {
+    renderPacksList(STATUS.packs, null);
+  }
   renderTrustedKeys();
 }
 
@@ -255,14 +332,15 @@ async function exportUnpublishPack(name) {
 }
 
 function renderPacksList(packs, hitMap) {
+  const container = document.getElementById('packsContainer');
   if (!packs || packs.length === 0) {
     const msg = hitMap
       ? 'No published packs match your search query.'
       : 'No packs published yet. Go to <b>Pack Builder</b> or <b>Publish Release</b> to create your first pack.';
-    document.getElementById('packsContainer').innerHTML = `<div class="card"><p class="muted">${msg}</p></div>`;
+    swapContent(container, `<div class="card"><p class="muted">${msg}</p></div>`, Boolean(hitMap));
     return;
   }
-  document.getElementById('packsContainer').innerHTML = packs.map(p => {
+  const html = packs.map(p => {
     const hit = hitMap ? hitMap.get(p.name) : null;
     const matchedFilesHtml = (hit && hit.matched_files && hit.matched_files.length)
       ? `<div class="chip-wrap" style="margin-bottom:0.55rem"><span class="muted">Matched files:</span> ${hit.matched_files.map(f => `<span class="pill accent">${esc(f)}</span>`).join('')}</div>`
@@ -303,6 +381,7 @@ function renderPacksList(packs, hitMap) {
       </div>
     `;
   }).join('');
+  swapContent(container, html, Boolean(hitMap));
 }
 
 function renderTrustedKeys() {
@@ -316,21 +395,23 @@ function renderTrustedKeys() {
     return;
   }
   document.getElementById('keysTable').innerHTML = roBanner + `
-    <table>
-      <thead><tr><th>Label</th><th>Key ID</th><th>Algorithm</th><th>Bound User(s)</th><th></th></tr></thead>
-      <tbody>
-        ${STATUS.trusted_keys.map(k => {
-          const users = Object.entries(bindings).filter(([, kid]) => kid === k.key_id).map(([u]) => u);
-          return `<tr>
-            <td><b>${esc(k.label || '(unlabeled)')}</b></td>
-            <td class="nowrap"><button type="button" class="key-chip" title="${esc(k.key_id)} (click to copy)" data-copy="${esc(k.key_id)}" data-copy-label="Copied Key ID">${esc(k.key_id)}</button></td>
-            <td><span class="pill pq">ed25519+ml-dsa-87</span></td>
-            <td>${users.length ? users.map(u => `<span class="pill accent">${esc(u)}</span>`).join(' ') : '<span class="muted">Any group member</span>'}</td>
-            <td>${canManage ? (STATUS.trusted_keys.length > 1 ? `<button class="btn sm danger" data-action="remove-public-key" data-key-id="${esc(k.key_id)}">Remove</button>` : '<span class="muted">Last key</span>') : '<span class="muted">Read-only</span>'}</td>
-          </tr>`;
-        }).join('')}
-      </tbody>
-    </table>
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th>Label</th><th>Key ID</th><th>Algorithm</th><th>Bound User(s)</th>${canManage ? '<th></th>' : ''}</tr></thead>
+        <tbody>
+          ${STATUS.trusted_keys.map(k => {
+            const users = Object.entries(bindings).filter(([, kid]) => kid === k.key_id).map(([u]) => u);
+            return `<tr>
+              <td class="nowrap"><b>${esc(k.label || '(unlabeled)')}</b></td>
+              <td class="nowrap"><button type="button" class="key-chip" title="${esc(k.key_id)} (click to copy)" data-copy="${esc(k.key_id)}" data-copy-label="Copied Key ID">${esc(k.key_id)}</button></td>
+              <td class="nowrap"><span class="pill pq">ed25519+ml-dsa-87</span></td>
+              <td>${users.length ? users.map(u => `<span class="pill accent nowrap">${esc(u)}</span>`).join(' ') : '<span class="muted">Any group member</span>'}</td>
+              ${canManage ? `<td class="nowrap">${STATUS.trusted_keys.length > 1 ? `<button class="btn sm danger" data-action="remove-public-key" data-key-id="${esc(k.key_id)}">Remove</button>` : '<span class="muted">Last key</span>'}</td>` : ''}
+            </tr>`;
+          }).join('')}
+        </tbody>
+      </table>
+    </div>
   `;
 }
 
@@ -402,10 +483,7 @@ async function handleBundleFile(file) {
             <b>${esc(v.pack)} / ${esc(v.variant)}</b>
             <span>rev ${v.old_revision} &rarr; <b>rev ${v.new_revision}</b> · ${v.file_count} files (${fmtBytes(v.total_bytes)})</span>
           </div>
-          ${v.added.map(x => `<div class="diff-add">+ ${esc(x)}</div>`).join('')}
-          ${v.updated.map(x => `<div class="diff-upd">~ ${esc(x)}</div>`).join('')}
-          ${v.removed.map(x => `<div class="diff-rem">- ${esc(x)}</div>`).join('')}
-          ${(!v.added.length && !v.updated.length && !v.removed.length) ? '<div class="muted">No file changes (metadata/revision bump only)</div>' : ''}
+          ${renderDiffFileList(classifyVariantDiff(v.added, v.updated, v.removed), 'No file changes (metadata/revision bump only)')}
         </div>
       `).join('')}
       ${p.removed_variants.length ? `<div class="alert err">Will remove variants: ${p.removed_variants.map(x => esc(x[0]+'/'+x[1])).join(', ')}</div>` : ''}
@@ -446,29 +524,149 @@ async function applyPendingBundle() {
   }
 }
 
-// CLI Tokens
-async function loadTokens() {
-  const list = await api('/api/admin/tokens');
-  if (!list.length) {
-    document.getElementById('tokensTable').innerHTML = '<p class="muted">No active CLI tokens.</p>';
+// CLI Tokens (Active + Paginated Per-User Expired/Revoked History)
+let EXPIRED_TOKENS_STATE = { user: '', page: 1, perPage: 10 };
+
+async function loadTokens(silent = false) {
+  try {
+    const list = await api('/api/admin/tokens');
+    const el = document.getElementById('tokensTable');
+    if (!list.length) {
+      swapContent(el, '<p class="muted">No active CLI tokens.</p>', !silent);
+    } else {
+      swapContent(el, `
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>ID</th><th>Label</th><th>Created</th><th>Expires</th><th>Last Used</th><th></th></tr></thead>
+            <tbody>
+              ${list.map(t => `
+                <tr>
+                  <td class="nowrap"><code>${esc(t.id)}</code></td>
+                  <td>${esc(t.label)}</td>
+                  <td class="muted nowrap" title="${esc(t.created_at)}">${esc(fmtTime(t.created_at))}</td>
+                  <td class="muted nowrap" title="${esc(t.expires_at)}">${esc(fmtTime(t.expires_at))}</td>
+                  <td class="muted nowrap" title="${esc(t.last_used_at || '')}">${t.last_used_at ? esc(fmtTime(t.last_used_at)) : 'Never'}</td>
+                  <td class="nowrap"><button class="btn sm danger" data-action="revoke-token" data-token-id="${esc(t.id)}">Revoke</button></td>
+                </tr>
+              `).join('')}
+            </tbody>
+          </table>
+        </div>
+      `, !silent);
+    }
+  } catch (err) {
+    if (!silent) toast('Failed to load active tokens: ' + err.message, 'err');
+  }
+  await loadExpiredTokens({ silent });
+}
+
+async function loadExpiredTokens(opts = {}) {
+  if (opts.user !== undefined) {
+    EXPIRED_TOKENS_STATE.user = opts.user;
+    EXPIRED_TOKENS_STATE.page = 1;
+  }
+  if (opts.page !== undefined) {
+    EXPIRED_TOKENS_STATE.page = Math.max(1, opts.page);
+  }
+  if (opts.perPage !== undefined) {
+    EXPIRED_TOKENS_STATE.perPage = opts.perPage;
+    EXPIRED_TOKENS_STATE.page = 1;
+  }
+  if (!EXPIRED_TOKENS_STATE.user && ME && ME.user) {
+    EXPIRED_TOKENS_STATE.user = ME.user;
+  }
+  const qs = new URLSearchParams({
+    page: String(EXPIRED_TOKENS_STATE.page),
+    per_page: String(EXPIRED_TOKENS_STATE.perPage),
+  });
+  if (EXPIRED_TOKENS_STATE.user) qs.set('user', EXPIRED_TOKENS_STATE.user);
+
+  let data;
+  try {
+    data = await api('/api/admin/tokens/expired?' + qs.toString());
+  } catch (err) {
+    if (!opts.silent) toast('Failed to load expired tokens: ' + err.message, 'err');
     return;
   }
-  document.getElementById('tokensTable').innerHTML = `
-    <table>
-      <thead><tr><th>ID</th><th>Label</th><th>Created</th><th>Expires</th><th></th></tr></thead>
-      <tbody>
-        ${list.map(t => `
+
+  EXPIRED_TOKENS_STATE.page = data.page;
+  EXPIRED_TOKENS_STATE.user = data.selected_user;
+
+  const userSel = document.getElementById('expiredTokensUser');
+  if (userSel) {
+    const totalAll = (data.users || []).reduce((acc, u) => acc + (u.count || 0), 0);
+    const optsHtml = (data.users || []).map(u => {
+      const isMe = ME && u.user.toLowerCase() === String(ME.user || '').toLowerCase();
+      const label = `${u.user}${isMe ? ' (you)' : ''} (${u.count})`;
+      return `<option value="${esc(u.user)}">${esc(label)}</option>`;
+    }).join('') + `<option value="*">All users (${totalAll})</option>`;
+    userSel.innerHTML = optsHtml;
+    userSel.value = data.selected_user;
+  }
+
+  const showUserCol = data.selected_user === '*';
+  const tblEl = document.getElementById('expiredTokensTable');
+  const pagerEl = document.getElementById('expiredTokensPager');
+  if (!data.items || !data.items.length) {
+    const who = showUserCol ? 'any user' : data.selected_user;
+    swapContent(tblEl, `<p class="muted">No expired or revoked CLI tokens recorded for <b>${esc(who)}</b>.</p>`, !opts.silent);
+    if (pagerEl) pagerEl.innerHTML = '';
+    return;
+  }
+
+  const tableHtml = `
+    <div class="table-wrap">
+      <table>
+        <thead>
           <tr>
-            <td><code>${esc(t.id)}</code></td>
-            <td>${esc(t.label)}</td>
-            <td class="muted">${esc(t.created_at)}</td>
-            <td class="muted">${esc(t.expires_at)}</td>
-            <td><button class="btn sm danger" data-action="revoke-token" data-token-id="${esc(t.id)}">Revoke</button></td>
+            <th>ID</th>
+            ${showUserCol ? '<th>User</th>' : ''}
+            <th>Label</th>
+            <th>Status</th>
+            <th>Created</th>
+            <th>Ended At</th>
+            <th>Last Used</th>
           </tr>
-        `).join('')}
-      </tbody>
-    </table>
+        </thead>
+        <tbody>
+          ${data.items.map(t => {
+            const isRevoked = t.status === 'revoked';
+            const endedIso = isRevoked ? t.revoked_at : t.expires_at;
+            const endedTitle = isRevoked
+              ? `Revoked: ${t.revoked_at} (original expiry: ${t.expires_at})`
+              : `Expired: ${t.expires_at}`;
+            return `
+              <tr>
+                <td class="nowrap"><code>${esc(t.id)}</code></td>
+                ${showUserCol ? `<td class="nowrap"><b>${esc(t.user)}</b></td>` : ''}
+                <td>${esc(t.label)}</td>
+                <td class="nowrap"><span class="pill ${isRevoked ? 'err' : 'warn'} nowrap">${isRevoked ? 'Revoked' : 'Expired'}</span></td>
+                <td class="muted nowrap" title="${esc(t.created_at)}">${esc(fmtTime(t.created_at))}</td>
+                <td class="muted nowrap" title="${esc(endedTitle)}">${esc(fmtTime(endedIso))}</td>
+                <td class="muted nowrap" title="${esc(t.last_used_at || '')}">${t.last_used_at ? esc(fmtTime(t.last_used_at)) : 'Never'}</td>
+              </tr>
+            `;
+          }).join('')}
+        </tbody>
+      </table>
+    </div>
   `;
+  swapContent(tblEl, tableHtml, !opts.silent);
+
+  if (pagerEl) {
+    const startIdx = (data.page - 1) * data.per_page + 1;
+    const endIdx = Math.min(data.total, data.page * data.per_page);
+    pagerEl.innerHTML = `
+      <div class="pager">
+        <span class="muted">Showing <b>${startIdx}–${endIdx}</b> of <b>${data.total}</b></span>
+        <div class="row-inline">
+          <button type="button" class="btn sm" data-action="expired-tokens-page" data-page="${data.page - 1}" ${data.page <= 1 ? 'disabled' : ''}>&larr; Prev</button>
+          <span class="muted">Page <b>${data.page}</b> / <b>${data.total_pages}</b></span>
+          <button type="button" class="btn sm" data-action="expired-tokens-page" data-page="${data.page + 1}" ${data.page >= data.total_pages ? 'disabled' : ''}>Next &rarr;</button>
+        </div>
+      </div>
+    `;
+  }
 }
 
 async function mintToken() {
@@ -555,6 +753,163 @@ function fmtTime(iso) {
   });
 }
 
+let AUDIT_ENTRIES = [];
+let AUDIT_MODAL_RAW_OPEN = false;
+
+function splitFilePath(p) {
+  const s = String(p || '');
+  const slash = s.lastIndexOf('/');
+  const dir = slash >= 0 ? s.slice(0, slash + 1) : '';
+  const name = slash >= 0 ? s.slice(slash + 1) : s;
+  const dot = name.lastIndexOf('.');
+  const base = dot > 0 ? name.slice(0, dot) : name;
+  const ext = dot > 0 ? name.slice(dot).toLowerCase() : '';
+  // Normalize filename stem by removing trailing version / loader / mc version suffixes
+  let stem = base.toLowerCase();
+  stem = stem.replace(/([-_+.\s]+(fabric|neoforge|forge|quilt|mc\d[\d.]*|v?\d[\d.+a-z-]*))+$/i, '');
+  stem = stem.replace(/[-_+.\s]+$/g, '');
+  if (!stem) stem = base.toLowerCase();
+  return { path: s, dir, name, base, ext, stem };
+}
+
+function commonPrefixLen(a, b) {
+  const n = Math.min(a.length, b.length);
+  let i = 0;
+  while (i < n && a[i] === b[i]) i++;
+  return i;
+}
+
+function classifyVariantDiff(addedList, updatedList, removedList) {
+  const added = Array.isArray(addedList) ? [...addedList] : [];
+  const updated = Array.isArray(updatedList) ? [...updatedList] : [];
+  const removed = Array.isArray(removedList) ? [...removedList] : [];
+
+  const remMeta = removed.map((p, i) => ({ idx: i, ...splitFilePath(p), matched: false }));
+  const addMeta = added.map((p, i) => ({ idx: i, ...splitFilePath(p), matched: false }));
+  const replaced = [];
+
+  // Pass 1: match by same directory, same extension, and normalized stem
+  for (const r of remMeta) {
+    let best = null;
+    let bestScore = -1;
+    for (const a of addMeta) {
+      if (a.matched) continue;
+      if (a.dir !== r.dir || a.ext !== r.ext) continue;
+      if (a.stem !== r.stem) continue;
+      const score = commonPrefixLen(r.base.toLowerCase(), a.base.toLowerCase());
+      if (score > bestScore) {
+        bestScore = score;
+        best = a;
+      }
+    }
+    if (best) {
+      r.matched = true;
+      best.matched = true;
+      replaced.push({ from: r.path, to: best.path });
+    }
+  }
+
+  // Pass 2: pure 1-for-1 same-directory/extension swap (e.g. +1 -1 replacing one file with another)
+  const totalRemByDir = new Map();
+  const totalAddByDir = new Map();
+  for (const r of remMeta) {
+    const key = r.dir + '|' + r.ext;
+    totalRemByDir.set(key, (totalRemByDir.get(key) || 0) + 1);
+  }
+  for (const a of addMeta) {
+    const key = a.dir + '|' + a.ext;
+    totalAddByDir.set(key, (totalAddByDir.get(key) || 0) + 1);
+  }
+  for (const r of remMeta) {
+    if (r.matched) continue;
+    const key = r.dir + '|' + r.ext;
+    if (totalRemByDir.get(key) === 1 && totalAddByDir.get(key) === 1) {
+      const a = addMeta.find(x => !x.matched && (x.dir + '|' + x.ext) === key);
+      if (a) {
+        r.matched = true;
+        a.matched = true;
+        replaced.push({ from: r.path, to: a.path });
+      }
+    }
+  }
+
+  replaced.sort((x, y) => x.to.localeCompare(y.to));
+  return {
+    added: addMeta.filter(a => !a.matched).map(a => a.path),
+    replaced,
+    updated,
+    removed: remMeta.filter(r => !r.matched).map(r => r.path),
+  };
+}
+
+function renderDiffSummaryBadges(diff) {
+  const bits = [];
+  if (diff.added.length) {
+    bits.push(`<span class="diff-add" title="${esc(diff.added.join('\n'))}">+${diff.added.length}</span>`);
+  }
+  if (diff.replaced.length) {
+    const tip = diff.replaced.map(r => `${r.from} → ${r.to}`).join('\n');
+    bits.push(`<span class="diff-rep" title="${esc(tip)}">&#8644; ${diff.replaced.length} replaced</span>`);
+  }
+  if (diff.updated.length) {
+    bits.push(`<span class="diff-upd" title="${esc(diff.updated.join('\n'))}">~${diff.updated.length}</span>`);
+  }
+  if (diff.removed.length) {
+    bits.push(`<span class="diff-rem" title="${esc(diff.removed.join('\n'))}">-${diff.removed.length}</span>`);
+  }
+  return bits.length ? bits.join(' ') : '<span class="muted">no file changes</span>';
+}
+
+function formatReplacedLineHtml(pair) {
+  const f = splitFilePath(pair.from);
+  const t = splitFilePath(pair.to);
+  if (f.dir && f.dir === t.dir) {
+    return `<div class="diff-rep">&#8644; <span class="muted">${esc(f.dir)}</span><span class="diff-old">${esc(f.name)}</span><span class="diff-arrow">&rarr;</span><span class="diff-new">${esc(t.name)}</span></div>`;
+  }
+  return `<div class="diff-rep">&#8644; <span class="diff-old">${esc(pair.from)}</span><span class="diff-arrow">&rarr;</span><span class="diff-new">${esc(pair.to)}</span></div>`;
+}
+
+function renderDiffFileList(diff, emptyMsg = 'No file changes') {
+  const items = [];
+  for (const r of diff.replaced) items.push(formatReplacedLineHtml(r));
+  for (const x of diff.added) items.push(`<div class="diff-add">+ ${esc(x)}</div>`);
+  for (const x of diff.updated) items.push(`<div class="diff-upd">~ ${esc(x)}</div>`);
+  for (const x of diff.removed) items.push(`<div class="diff-rem">- ${esc(x)}</div>`);
+  if (!items.length) return `<div class="muted">${esc(emptyMsg)}</div>`;
+  return `<div class="diff-list">${items.join('')}</div>`;
+}
+
+function resolveKeyLabel(kid) {
+  if (!kid || !STATUS || !Array.isArray(STATUS.trusted_keys)) return null;
+  const hit = STATUS.trusted_keys.find(k => k.key_id === kid);
+  return hit && hit.label ? hit.label : null;
+}
+
+function auditActionTitle(action) {
+  const map = {
+    'publish': 'Local Publish',
+    'remote-publish': 'Release Published (Bundle)',
+    'remote-unpublish': 'Pack Unpublished (Bundle)',
+    'push-publish': 'Release Published (CLI Push)',
+    'push-unpublish': 'Pack Unpublished (CLI Push)',
+    'unpublish': 'Pack Unpublished',
+    'resign': 'Manifests Re-signed',
+    'draft-import-mrpack': 'Imported .mrpack Draft',
+    'gc': 'Garbage Collection',
+    'token-mint': 'CLI Push Token Minted',
+    'token-revoke': 'CLI Push Token Revoked',
+    'key-add': 'Trusted Key Added',
+    'key-remove': 'Trusted Key Removed',
+    'auth-login': 'Admin Sign-In',
+    'auth-logout': 'Admin Sign-Out',
+    'auth-denied': 'Authentication Denied',
+    'bundle-preview-rejected': 'Bundle Preview Rejected',
+    'bundle-apply-rejected': 'Bundle Apply Rejected',
+    'publish-rejected': 'CLI Publish Rejected',
+  };
+  return map[action] || action;
+}
+
 function renderAuditDetails(e, idx) {
   const d = e.details || {};
   const lines = [];
@@ -572,18 +927,13 @@ function renderAuditDetails(e, idx) {
   }
   if (metaPills.length) lines.push(`<div class="audit-line">${metaPills.join('')}</div>`);
 
-  // Local publish format: details.packs = { packName: { variants: { varName: { revision, files, added, updated, removed } }, removed_variants: [] } }
+  // Local publish format
   if (d.packs && typeof d.packs === 'object' && !Array.isArray(d.packs)) {
     for (const [pname, pinfo] of Object.entries(d.packs)) {
       const vars = pinfo.variants || {};
       for (const [vname, v] of Object.entries(vars)) {
-        const a = (v.added || []).length, u = (v.updated || []).length, r = (v.removed || []).length;
-        const diffBits = [];
-        if (a) diffBits.push(`<span class="diff-add">+${a}</span>`);
-        if (u) diffBits.push(`<span class="diff-upd">~${u}</span>`);
-        if (r) diffBits.push(`<span class="diff-rem">-${r}</span>`);
-        const diffHtml = diffBits.length ? diffBits.join(' ') : '<span class="muted">no file changes</span>';
-        lines.push(`<div class="audit-line"><b>${esc(pname)}/${esc(vname)}</b> <span class="muted">rev ${esc(v.revision)} · ${esc(v.files)} files</span> · ${diffHtml}</div>`);
+        const diff = classifyVariantDiff(v.added, v.updated, v.removed);
+        lines.push(`<div class="audit-line"><b>${esc(pname)}/${esc(vname)}</b> <span class="muted">rev ${esc(v.revision)} · ${esc(v.files)} files</span> · ${renderDiffSummaryBadges(diff)}</div>`);
       }
       if ((pinfo.removed_variants || []).length) {
         lines.push(`<div class="audit-line diff-rem">Removed variants: ${pinfo.removed_variants.map(v => esc(pname + '/' + v)).join(', ')}</div>`);
@@ -591,16 +941,11 @@ function renderAuditDetails(e, idx) {
     }
   }
 
-  // Remote/push publish format: details.variants = [ { pack, variant, old_revision, new_revision, file_count, added, updated, removed } ]
+  // Remote/push publish format
   if (Array.isArray(d.variants) && d.variants.length) {
     for (const v of d.variants) {
-      const a = (v.added || []).length, u = (v.updated || []).length, r = (v.removed || []).length;
-      const diffBits = [];
-      if (a) diffBits.push(`<span class="diff-add">+${a}</span>`);
-      if (u) diffBits.push(`<span class="diff-upd">~${u}</span>`);
-      if (r) diffBits.push(`<span class="diff-rem">-${r}</span>`);
-      const diffHtml = diffBits.length ? diffBits.join(' ') : '<span class="muted">no file changes</span>';
-      lines.push(`<div class="audit-line"><b>${esc(v.pack)}/${esc(v.variant)}</b> <span class="muted">rev ${esc(v.old_revision)} &rarr; ${esc(v.new_revision)} · ${esc(v.file_count)} files</span> · ${diffHtml}</div>`);
+      const diff = classifyVariantDiff(v.added, v.updated, v.removed);
+      lines.push(`<div class="audit-line"><b>${esc(v.pack)}/${esc(v.variant)}</b> <span class="muted">rev ${esc(v.old_revision)} &rarr; ${esc(v.new_revision)} · ${esc(v.file_count)} files</span> · ${renderDiffSummaryBadges(diff)}</div>`);
     }
   }
 
@@ -610,30 +955,287 @@ function renderAuditDetails(e, idx) {
   if (Array.isArray(d.removed_packs) && d.removed_packs.length) {
     lines.push(`<div class="audit-line diff-rem">Unpublished packs: ${d.removed_packs.map(esc).join(', ')}</div>`);
   }
-  if (d.pack && !d.removed_packs) {
+  if (e.action === 'draft-import-mrpack' && d.pack) {
+    lines.push(`<div class="audit-line">Imported <b>${esc(d.pack)}</b> <span class="muted">(${esc(d.modrinth_files ?? 0)} Modrinth · ${esc(d.override_files ?? 0)} overrides · ${esc(d.skipped_files ?? 0)} skipped)</span></div>`);
+  } else if (d.pack && !d.removed_packs) {
     lines.push(`<div class="audit-line diff-rem">Unpublished pack: <b>${esc(d.pack)}</b></div>`);
+  }
+  if (Array.isArray(d.added_keys) && d.added_keys.length) {
+    lines.push(`<div class="audit-line diff-add">Added ${d.added_keys.length} key(s): ${d.added_keys.map(k => `<code>${esc(String(k).slice(0, 12))}…</code>`).join(' ')}</div>`);
+  }
+  if (d.removed_key) {
+    lines.push(`<div class="audit-line diff-rem">Removed key: <code>${esc(String(d.removed_key).slice(0, 12))}…</code></div>`);
   }
   if (d.reason) {
     lines.push(`<div class="audit-line diff-rem">${esc(d.reason)}</div>`);
   }
 
-  const rawJson = JSON.stringify(e, null, 2);
   return `
     <div class="audit-summary">
       ${lines.join('') || '<span class="muted">No additional details</span>'}
       <div class="audit-line" style="margin-top:0.2rem">
+        <button type="button" class="btn sm primary" data-action="view-audit-entry" data-idx="${idx}">View</button>
         <button type="button" class="btn sm" data-action="toggle-audit-raw" data-idx="${idx}">View raw</button>
       </div>
-      <pre id="audit-raw-${idx}" class="audit-raw">${esc(rawJson)}</pre>
     </div>
   `;
 }
 
 function toggleAuditRaw(idx, btn) {
-  const el = document.getElementById('audit-raw-' + idx);
-  if (!el) return;
-  const open = el.classList.toggle('open');
-  btn.textContent = open ? 'Hide raw' : 'View raw';
+  const row = document.getElementById('audit-raw-row-' + idx);
+  if (!row) return;
+  const isOpen = row.classList.contains('open');
+  if (isOpen) {
+    row.classList.remove('visible');
+    if (btn) btn.textContent = 'View raw';
+    setTimeout(() => {
+      if (!row.classList.contains('visible')) row.classList.remove('open');
+    }, prefersReducedMotion() ? 0 : 155);
+  } else {
+    row.classList.add('open');
+    if (btn) btn.textContent = 'Hide raw';
+    requestAnimationFrame(() => row.classList.add('visible'));
+  }
+}
+
+function formatAnyValueHtml(val) {
+  if (val === null || val === undefined) return '<span class="muted">—</span>';
+  if (typeof val === 'boolean') return `<span class="pill ${val ? 'accent' : ''}">${val ? 'Yes' : 'No'}</span>`;
+  if (typeof val === 'number') return `<code>${esc(val)}</code>`;
+  if (typeof val === 'string') return esc(val);
+  if (Array.isArray(val)) {
+    if (!val.length) return '<span class="muted">(empty)</span>';
+    if (val.every(x => typeof x !== 'object' || x === null)) {
+      return `<div class="chip-wrap">${val.map(x => `<code>${esc(x)}</code>`).join(' ')}</div>`;
+    }
+    return `<pre class="audit-raw-pre" style="max-height:180px">${esc(JSON.stringify(val, null, 2))}</pre>`;
+  }
+  return `<pre class="audit-raw-pre" style="max-height:180px">${esc(JSON.stringify(val, null, 2))}</pre>`;
+}
+
+function humanizeKey(k) {
+  return String(k).replace(/_/g, ' ').replace(/\w/g, c => c.toUpperCase());
+}
+
+function openAuditModal(idx) {
+  const e = AUDIT_ENTRIES[idx];
+  if (!e) return;
+  AUDIT_MODAL_RAW_OPEN = false;
+  const rawJson = JSON.stringify(e, null, 2);
+
+  document.getElementById('auditModalTitle').textContent = `${auditActionTitle(e.action)} — ${e.user || 'unknown'}`;
+  const rawBtn = document.getElementById('auditModalRawBtn');
+  if (rawBtn) rawBtn.textContent = 'Show Raw JSON';
+  const copyBtn = document.getElementById('auditModalCopyBtn');
+  if (copyBtn) {
+    copyBtn.dataset.copy = rawJson;
+    copyBtn.dataset.copyLabel = 'Copied audit entry JSON';
+  }
+
+  const d = (e.details && typeof e.details === 'object' && !Array.isArray(e.details)) ? e.details : {};
+  const consumedDetailKeys = new Set();
+  const consumedRootKeys = new Set(['timestamp', 'user', 'action', 'key_ids', 'details']);
+
+  // Top-level summary grid
+  const topKvs = [
+    { k: 'Timestamp', v: `<div>${esc(fmtTime(e.timestamp))}</div><div class="muted" style="font-size:0.75rem;font-family:var(--mono)">${esc(e.timestamp || '—')}</div>` },
+    { k: 'User', v: `<b>${esc(e.user || '—')}</b>` },
+    { k: 'Action', v: `<span class="pill accent">${esc(e.action)}</span>` },
+  ];
+  if (Array.isArray(e.key_ids) && e.key_ids.length) {
+    topKvs.push({
+      k: 'Signing Key(s)',
+      v: e.key_ids.map(kid => {
+        const lbl = resolveKeyLabel(kid);
+        return `<div style="margin-bottom:0.2rem">${lbl ? `<b>${esc(lbl)}</b> ` : ''}<button type="button" class="key-chip" title="${esc(kid)} (click to copy)" data-copy="${esc(kid)}" data-copy-label="Copied full Key ID">${esc(kid)}</button></div>`;
+      }).join(''),
+    });
+  }
+
+  // Known detail metadata fields
+  const detailFields = [
+    ['index_revision', 'Index Revision', v => `<span class="pill accent">rev ${esc(v)}</span>`],
+    ['auth_via', 'Authenticated Via', v => `<span class="pill">${esc(v)}</span>`],
+    ['ip', 'Client IP', v => `<code>${esc(v)}</code>`],
+    ['sub', 'OIDC Subject (sub)', v => `<code>${esc(v)}</code>`],
+    ['token_id', 'Token ID', v => `<code>${esc(v)}</code>`],
+    ['label', 'Label', v => esc(v)],
+    ['expires_at', 'Expires At', v => `${esc(fmtTime(v))} <span class="muted" style="font-size:0.75rem">(${esc(v)})</span>`],
+    ['expires_days', 'Expiry Days', v => `<span class="pill warn">${esc(v)} day(s)</span>`],
+    ['dry_run', 'Mode', v => `<span class="pill ${v ? 'warn' : 'pq'}">${v ? 'Dry Run' : 'Live Execution'}</span>`],
+    ['grace_secs', 'GC Grace Period', v => `${esc(v)} seconds`],
+    ['deleted_count', 'Deleted Blobs', v => `<b>${esc(v)}</b>`],
+    ['freed_bytes', 'Freed Storage', v => `<b>${esc(fmtBytes(Number(v) || 0))}</b> <span class="muted">(${esc(v)} B)</span>`],
+    ['manifests', 'Manifests Re-signed', v => `<b>${esc(v)}</b>`],
+    ['forbidden', 'Access Forbidden', v => `<span class="pill ${v ? 'err' : 'warn'}">${v ? '403 Forbidden' : '401 Unauthorized'}</span>`],
+    ['pack', e.action === 'draft-import-mrpack' ? 'Imported Pack' : 'Pack', v => `<b>${esc(v)}</b>`],
+    ['modrinth_files', 'Modrinth CDN Files', v => `<b>${esc(v)}</b>`],
+    ['override_files', 'Override Files', v => `<b>${esc(v)}</b>`],
+    ['skipped_files', 'Skipped Files', v => `<b>${esc(v)}</b>`],
+    ['removed_key', 'Removed Key ID', v => `<button type="button" class="key-chip" data-copy="${esc(v)}" data-copy-label="Copied Key ID">${esc(v)}</button>`],
+  ];
+  for (const [key, label, fmt] of detailFields) {
+    if (d[key] !== undefined && d[key] !== null) {
+      consumedDetailKeys.add(key);
+      topKvs.push({ k: label, v: fmt(d[key]) });
+    }
+  }
+
+  let sectionsHtml = '';
+
+  if (d.reason !== undefined && d.reason !== null) {
+    consumedDetailKeys.add('reason');
+    sectionsHtml += `<div class="alert err"><b>Reason:</b> ${esc(d.reason)}</div>`;
+  }
+
+  if (Array.isArray(d.added_keys) && d.added_keys.length) {
+    consumedDetailKeys.add('added_keys');
+    sectionsHtml += `
+      <div class="audit-section">
+        <h3>Added Trusted Key(s)</h3>
+        <div class="chip-wrap">${d.added_keys.map(k => `<button type="button" class="key-chip" data-copy="${esc(k)}" data-copy-label="Copied Key ID">${esc(k)}</button>`).join(' ')}</div>
+      </div>
+    `;
+  }
+
+  // Variant diffs: remote / push format
+  if (Array.isArray(d.variants)) {
+    consumedDetailKeys.add('variants');
+    if (d.variants.length) {
+      sectionsHtml += `
+        <div class="audit-section">
+          <h3>Updated Variants (${d.variants.length})</h3>
+          ${d.variants.map(v => {
+            const diff = classifyVariantDiff(v.added, v.updated, v.removed);
+            const signerName = v.signer_label || resolveKeyLabel(v.signer_key_id);
+            const metaBits = [
+              `rev ${esc(v.old_revision)} &rarr; <b>rev ${esc(v.new_revision)}</b>`,
+              v.file_count != null ? `${esc(v.file_count)} files` : null,
+              v.total_bytes != null ? fmtBytes(Number(v.total_bytes)) : null,
+              v.expires ? `expires ${esc(fmtTime(v.expires))}` : null,
+            ].filter(Boolean).join(' · ');
+            return `
+              <div class="card" style="background:var(--surface-2);margin:0.55rem 0;padding:0.9rem 1rem">
+                <div class="card-head" style="margin-bottom:0.45rem">
+                  <div>
+                    <b>${esc(v.pack)} / ${esc(v.variant)}</b>
+                    <div class="muted" style="font-size:0.8rem">${metaBits}</div>
+                    ${v.signer_key_id ? `<div class="muted" style="font-size:0.78rem;margin-top:0.2rem">Signed by ${signerName ? `<b>${esc(signerName)}</b> ` : ''}<button type="button" class="key-chip" data-copy="${esc(v.signer_key_id)}" data-copy-label="Copied Key ID">${esc(v.signer_key_id.slice(0, 12))}…</button></div>` : ''}
+                  </div>
+                  <div>${renderDiffSummaryBadges(diff)}</div>
+                </div>
+                ${renderDiffFileList(diff, 'No file changes (metadata/revision bump only)')}
+              </div>
+            `;
+          }).join('')}
+        </div>
+      `;
+    }
+  }
+
+  // Variant diffs: local CLI publish format
+  if (d.packs && typeof d.packs === 'object' && !Array.isArray(d.packs)) {
+    consumedDetailKeys.add('packs');
+    const packCards = [];
+    for (const [pname, pinfo] of Object.entries(d.packs)) {
+      const vars = (pinfo && pinfo.variants) || {};
+      for (const [vname, v] of Object.entries(vars)) {
+        const diff = classifyVariantDiff(v.added, v.updated, v.removed);
+        packCards.push(`
+          <div class="card" style="background:var(--surface-2);margin:0.55rem 0;padding:0.9rem 1rem">
+            <div class="card-head" style="margin-bottom:0.45rem">
+              <div>
+                <b>${esc(pname)} / ${esc(vname)}</b>
+                <span class="muted" style="margin-left:0.45rem;font-size:0.82rem">rev ${esc(v.revision)} · ${esc(v.files)} files</span>
+              </div>
+              <div>${renderDiffSummaryBadges(diff)}</div>
+            </div>
+            ${renderDiffFileList(diff, 'No file changes (metadata/revision bump only)')}
+          </div>
+        `);
+      }
+      if (pinfo && Array.isArray(pinfo.removed_variants) && pinfo.removed_variants.length) {
+        packCards.push(`<div class="alert err"><b>Removed variants from ${esc(pname)}:</b> ${pinfo.removed_variants.map(vn => `<code>${esc(pname + '/' + vn)}</code>`).join(', ')}</div>`);
+      }
+    }
+    if (packCards.length) {
+      sectionsHtml += `<div class="audit-section"><h3>Published Packs &amp; Variants</h3>${packCards.join('')}</div>`;
+    }
+  }
+
+  if (Array.isArray(d.removed_variants)) {
+    consumedDetailKeys.add('removed_variants');
+    if (d.removed_variants.length) {
+      sectionsHtml += `<div class="alert err"><b>Removed Variants:</b> ${d.removed_variants.map(x => `<code>${esc(x[0] + '/' + x[1])}</code>`).join(', ')}</div>`;
+    }
+  }
+  if (Array.isArray(d.removed_packs)) {
+    consumedDetailKeys.add('removed_packs');
+    if (d.removed_packs.length) {
+      sectionsHtml += `<div class="alert err"><b>Unpublished Packs:</b> ${d.removed_packs.map(x => `<code>${esc(x)}</code>`).join(', ')}</div>`;
+    }
+  }
+
+  // Catch-all for any remaining/unrecognized keys so 100% of JSON is always represented
+  const extraKvs = [];
+  for (const [k, v] of Object.entries(d)) {
+    if (consumedDetailKeys.has(k)) continue;
+    extraKvs.push({ k: humanizeKey(k), v: formatAnyValueHtml(v) });
+  }
+  for (const [k, v] of Object.entries(e)) {
+    if (consumedRootKeys.has(k)) continue;
+    extraKvs.push({ k: humanizeKey(k), v: formatAnyValueHtml(v) });
+  }
+  if (e.details !== undefined && (typeof e.details !== 'object' || e.details === null || Array.isArray(e.details))) {
+    extraKvs.push({ k: 'Details', v: formatAnyValueHtml(e.details) });
+  }
+  if (extraKvs.length) {
+    sectionsHtml += `
+      <div class="audit-section">
+        <h3>Additional Details</h3>
+        <div class="audit-kv-grid">
+          ${extraKvs.map(item => `<div class="audit-kv"><div class="k">${esc(item.k)}</div><div class="v">${item.v}</div></div>`).join('')}
+        </div>
+      </div>
+    `;
+  }
+
+  document.getElementById('auditModalBody').innerHTML = `
+    <div id="auditModalHuman" class="fade-swap">
+      <div class="audit-kv-grid">
+        ${topKvs.map(item => `<div class="audit-kv"><div class="k">${esc(item.k)}</div><div class="v">${item.v}</div></div>`).join('')}
+      </div>
+      ${sectionsHtml}
+    </div>
+    <div id="auditModalRawWrap" class="fade-swap" style="display:none">
+      <pre class="audit-raw-pre" style="max-height:60vh">${esc(rawJson)}</pre>
+    </div>
+  `;
+  document.getElementById('auditModal').classList.add('open');
+}
+
+function toggleAuditModalRaw() {
+  const human = document.getElementById('auditModalHuman');
+  const raw = document.getElementById('auditModalRawWrap');
+  const btn = document.getElementById('auditModalRawBtn');
+  if (!human || !raw) return;
+  AUDIT_MODAL_RAW_OPEN = !AUDIT_MODAL_RAW_OPEN;
+  if (btn) btn.textContent = AUDIT_MODAL_RAW_OPEN ? 'Show Readable View' : 'Show Raw JSON';
+  const outgoing = AUDIT_MODAL_RAW_OPEN ? human : raw;
+  const incoming = AUDIT_MODAL_RAW_OPEN ? raw : human;
+  if (prefersReducedMotion()) {
+    outgoing.style.display = 'none';
+    incoming.style.display = 'block';
+    return;
+  }
+  outgoing.classList.add('fading');
+  setTimeout(() => {
+    outgoing.style.display = 'none';
+    outgoing.classList.remove('fading');
+    incoming.classList.add('fading');
+    incoming.style.display = 'block';
+    requestAnimationFrame(() => incoming.classList.remove('fading'));
+  }, 115);
 }
 
 
@@ -675,36 +1277,67 @@ async function removePublicKey(keyId) {
   }
 }
 
-async function loadAudit() {
+function auditEntryKey(e) {
+  return `${e.timestamp || ''}|${e.user || ''}|${e.action || ''}`;
+}
+
+async function loadAudit(silent = false) {
   let entries;
   try {
     entries = await api('/api/admin/audit');
   } catch (err) {
-    toast('Failed to load audit log: ' + err.message, 'err');
+    if (!silent) toast('Failed to load audit log: ' + err.message, 'err');
     return;
   }
+  // Remember which raw JSON rows are currently expanded so live SSE refreshes don't close them
+  const openKeys = new Set();
+  document.querySelectorAll('.audit-raw-row.open').forEach(r => {
+    if (r.dataset.entryKey) openKeys.add(r.dataset.entryKey);
+  });
+
+  AUDIT_ENTRIES = entries;
+  const target = document.getElementById('auditTable');
   if (!entries.length) {
-    document.getElementById('auditTable').innerHTML = '<p class="muted">No audit entries yet.</p>';
+    swapContent(target, '<p class="muted">No audit entries yet.</p>', !silent);
     return;
   }
-  document.getElementById('auditTable').innerHTML = `
-    <table>
-      <thead><tr><th>Time</th><th>User</th><th>Action</th><th>Key ID(s)</th><th>Details</th></tr></thead>
-      <tbody>
-        ${entries.map((e, idx) => `
-          <tr>
-            <td class="muted nowrap" title="${esc(e.timestamp)}">${esc(fmtTime(e.timestamp))}</td>
-            <td class="nowrap"><b>${esc(e.user)}</b></td>
-            <td class="nowrap"><span class="pill accent">${esc(e.action)}</span></td>
-            <td class="nowrap">${(e.key_ids || []).map(k =>
-              `<button type="button" class="key-chip" title="${esc(k)} (click to copy)" data-copy="${esc(k)}" data-copy-label="Copied full Key ID">${esc(k.slice(0,12))}…</button>`
-            ).join(' ')}</td>
-            <td>${renderAuditDetails(e, idx)}</td>
-          </tr>
-        `).join('')}
-      </tbody>
-    </table>
+  const html = `
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th>Time</th><th>User</th><th>Action</th><th>Key ID(s)</th><th>Details</th></tr></thead>
+        <tbody>
+          ${entries.map((e, idx) => {
+            const rawJson = JSON.stringify(e, null, 2);
+            const ekey = auditEntryKey(e);
+            const isOpen = openKeys.has(ekey);
+            return `
+              <tr>
+                <td class="muted nowrap" title="${esc(e.timestamp)}">${esc(fmtTime(e.timestamp))}</td>
+                <td class="nowrap"><b>${esc(e.user)}</b></td>
+                <td class="nowrap"><span class="pill accent nowrap">${esc(e.action)}</span></td>
+                <td class="nowrap">${(e.key_ids || []).map(k =>
+                  `<button type="button" class="key-chip" title="${esc(k)} (click to copy)" data-copy="${esc(k)}" data-copy-label="Copied full Key ID">${esc(k.slice(0,12))}…</button>`
+                ).join(' ')}</td>
+                <td>${renderAuditDetails(e, idx).replace('>View raw<', isOpen ? '>Hide raw<' : '>View raw<')}</td>
+              </tr>
+              <tr id="audit-raw-row-${idx}" class="audit-raw-row${isOpen ? ' open visible' : ''}" data-entry-key="${esc(ekey)}">
+                <td colspan="5" class="audit-raw-cell">
+                  <div class="audit-raw-box">
+                    <div class="audit-raw-head">
+                      <span class="muted" style="font-size:0.78rem">Raw Audit JSON — <b>${esc(e.action)}</b> (${esc(e.timestamp)})</span>
+                      <button type="button" class="btn sm" data-copy="${esc(rawJson)}" data-copy-label="Copied raw audit JSON">Copy JSON</button>
+                    </div>
+                    <pre class="audit-raw-pre">${esc(rawJson)}</pre>
+                  </div>
+                </td>
+              </tr>
+            `;
+          }).join('')}
+        </tbody>
+      </table>
+    </div>
   `;
+  swapContent(target, html, !silent);
 }
 
 
@@ -760,6 +1393,7 @@ function newDraft() {
   DRAFT = emptyDraft('my-pack');
   document.getElementById('draftSelect').value = '';
   document.getElementById('builderExportBox').innerHTML = '';
+  const rn = document.getElementById('builderRemoteNotice'); if (rn) rn.innerHTML = '';
   renderDraft();
   toast('Started new pack draft', 'ok');
 }
@@ -772,6 +1406,7 @@ async function loadDraft(name) {
     }
     document.getElementById('draftSelect').value = DRAFT.name;
     document.getElementById('builderExportBox').innerHTML = '';
+  const rn = document.getElementById('builderRemoteNotice'); if (rn) rn.innerHTML = '';
     renderDraft();
   } catch (err) {
     toast('Failed to load draft: ' + err.message, 'err');
@@ -2017,6 +2652,174 @@ async function exportUnsigned() {
   }
 }
 
+
+// =============================================================================
+// Live Updates via Server-Sent Events (SSE)
+// =============================================================================
+
+let SSE_SOURCE = null;
+let SSE_HIDE_TIMER = null;
+let SSE_REFRESH_TIMERS = {};
+let SSE_PROBE_IN_FLIGHT = false;
+
+function setLiveIndicator(state, text) {
+  const dot = document.getElementById('liveDot');
+  const lbl = document.getElementById('liveText');
+  if (dot) {
+    dot.classList.remove('ok', 'warn');
+    if (state === 'ok') dot.classList.add('ok');
+    else if (state === 'warn') dot.classList.add('warn');
+  }
+  if (lbl) lbl.textContent = text;
+}
+
+function disconnectEvents() {
+  clearTimeout(SSE_HIDE_TIMER);
+  if (SSE_SOURCE) {
+    try { SSE_SOURCE.close(); } catch {}
+    SSE_SOURCE = null;
+  }
+}
+
+function scheduleDebounced(key, fn, delayMs = 250) {
+  clearTimeout(SSE_REFRESH_TIMERS[key]);
+  SSE_REFRESH_TIMERS[key] = setTimeout(() => {
+    delete SSE_REFRESH_TIMERS[key];
+    fn();
+  }, delayMs);
+}
+
+async function refreshDraftSelectorOnly() {
+  try {
+    const drafts = await api('/api/admin/drafts');
+    const sel = document.getElementById('draftSelect');
+    if (!sel) return;
+    const cur = DRAFT ? DRAFT.name : sel.value;
+    sel.innerHTML = '<option value="">— Select saved draft —</option>' +
+      drafts.map(d => `<option value="${esc(d.name)}">${esc(d.name)} (${d.files} files · ${d.variants} var)</option>`).join('');
+    if (cur && drafts.some(d => d.name === cur)) sel.value = cur;
+  } catch {}
+}
+
+function handleLiveEvent(ev) {
+  if (!ev || typeof ev !== 'object') return;
+  const fromOther = Boolean(ev.actor && ME && ev.actor !== ME.user);
+  if (fromOther && ev.summary) {
+    toast(`${ev.actor}: ${ev.summary}`, 'ok');
+  }
+
+  switch (ev.kind) {
+    case 'packs':
+    case 'storage':
+    case 'keys':
+    case 'resync':
+      scheduleDebounced('status', () => refreshStatus().catch(() => {}));
+      if (ACTIVE_TAB === 'storage') {
+        scheduleDebounced('audit', () => loadAudit(true));
+      }
+      if (ACTIVE_TAB === 'builder') {
+        scheduleDebounced('drafts', () => refreshDraftSelectorOnly());
+      }
+      if (ev.kind === 'resync' && ACTIVE_TAB === 'tokens') {
+        scheduleDebounced('tokens', () => loadTokens(true));
+      }
+      break;
+    case 'audit':
+      if (ACTIVE_TAB === 'storage') {
+        scheduleDebounced('audit', () => loadAudit(true));
+      }
+      break;
+    case 'tokens':
+      if (ACTIVE_TAB === 'tokens') {
+        scheduleDebounced('tokens', () => loadTokens(true));
+      }
+      if (ACTIVE_TAB === 'storage') {
+        scheduleDebounced('audit', () => loadAudit(true));
+      }
+      break;
+    case 'drafts':
+      if (ACTIVE_TAB === 'builder') {
+        scheduleDebounced('drafts', () => refreshDraftSelectorOnly());
+        if (fromOther && DRAFT && ev.target && ev.target === DRAFT.name) {
+          const box = document.getElementById('builderRemoteNotice');
+          if (box) {
+            const deleted = ev.action === 'draft-delete';
+            box.innerHTML = `
+              <div class="alert ${deleted ? 'err' : 'info'}" style="margin-top:0.75rem;margin-bottom:0">
+                <b>${esc(ev.actor)}</b> ${deleted ? 'deleted' : 'updated'} draft <code>${esc(ev.target)}</code> on the server.
+                Your local unsaved edits were preserved.
+                <div class="row-inline" style="margin-top:0.45rem">
+                  ${deleted ? '' : `<button type="button" class="btn sm primary" data-action="reload-remote-draft" data-draft="${esc(ev.target)}">Reload from server</button>`}
+                  <button type="button" class="btn sm" data-action="clear-el" data-target="builderRemoteNotice">Dismiss</button>
+                </div>
+              </div>
+            `;
+          }
+        }
+      }
+      break;
+  }
+}
+
+function connectEvents() {
+  if (SSE_SOURCE || typeof EventSource === 'undefined') return;
+  setLiveIndicator('warn', 'Connecting…');
+  const es = new EventSource('/api/admin/events');
+  SSE_SOURCE = es;
+
+  es.addEventListener('ready', () => {
+    setLiveIndicator('ok', 'Live');
+  });
+  es.addEventListener('open', () => {
+    setLiveIndicator('ok', 'Live');
+  });
+  es.addEventListener('update', (msg) => {
+    try {
+      const ev = JSON.parse(msg.data);
+      handleLiveEvent(ev);
+    } catch {}
+  });
+  es.onerror = () => {
+    setLiveIndicator('warn', 'Reconnecting…');
+    if (SSE_PROBE_IN_FLIGHT) return;
+    SSE_PROBE_IN_FLIGHT = true;
+    fetch('/api/admin/me', { cache: 'no-store' })
+      .then(r => {
+        if (r.status === 401) {
+          disconnectEvents();
+          location.href = '/auth/login';
+        }
+      })
+      .catch(() => {})
+      .finally(() => { SSE_PROBE_IN_FLIGHT = false; });
+  };
+}
+
+function initLiveEvents() {
+  connectEvents();
+  window.addEventListener('beforeunload', disconnectEvents);
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) {
+      clearTimeout(SSE_HIDE_TIMER);
+      // Pause SSE after 30s in a background tab so multiple background tabs don't hold HTTP/1.1 sockets
+      SSE_HIDE_TIMER = setTimeout(() => {
+        if (document.hidden) {
+          disconnectEvents();
+          setLiveIndicator('', 'Paused');
+        }
+      }, 30000);
+    } else {
+      clearTimeout(SSE_HIDE_TIMER);
+      if (!SSE_SOURCE) {
+        connectEvents();
+        refreshStatus().catch(() => {});
+        if (ACTIVE_TAB === 'storage') loadAudit(true);
+        if (ACTIVE_TAB === 'tokens') loadTokens(true);
+      }
+    }
+  });
+}
+
 loadAll().catch(err => {
   document.body.innerHTML = `<main><div class="alert err">Failed to load Admin UI: ${esc(err.message)}</div></main>`;
 });
@@ -2072,7 +2875,11 @@ document.addEventListener('click', (e) => {
       bi.value = '';
       break;
     case 'revoke-token': revokeToken(el.dataset.tokenId); break;
+    case 'view-audit-entry': openAuditModal(parseInt(el.dataset.idx, 10)); break;
     case 'toggle-audit-raw': toggleAuditRaw(parseInt(el.dataset.idx, 10), el); break;
+    case 'toggle-audit-modal-raw': toggleAuditModalRaw(); break;
+    case 'expired-tokens-page': loadExpiredTokens({ page: parseInt(el.dataset.page, 10) || 1 }); break;
+    case 'reload-remote-draft': loadDraft(el.dataset.draft); break;
     case 'remove-draft-file': removeDraftFile(parseInt(el.dataset.idx, 10)); break;
     case 'remove-draft-variant': removeDraftVariant(el.dataset.variant); break;
     case 'toggle-variant-exclude': toggleVariantExclude(el.dataset.variant, el.dataset.path); break;
@@ -2091,6 +2898,8 @@ document.addEventListener('change', (e) => {
   const el = e.target;
   if (!el) return;
   if (el.id === 'draftSelect') { if (el.value) loadDraft(el.value); return; }
+  if (el.id === 'expiredTokensUser') { loadExpiredTokens({ user: el.value, page: 1 }); return; }
+  if (el.id === 'expiredTokensPerPage') { loadExpiredTokens({ perPage: parseInt(el.value, 10) || 10, page: 1 }); return; }
   if (el.id === 'bMc' || el.id === 'bLoaderKind') { onMcOrLoaderChanged(); return; }
   if (el.id === 'newKeyFile') { loadKeyFileIntoTextarea(el); return; }
   if (el.id === 'mrpackImportInput') { importMrpackFile(el); return; }
@@ -2117,3 +2926,9 @@ document.addEventListener('error', (e) => {
     e.target.style.visibility = 'hidden';
   }
 }, true);
+
+document.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape') {
+    document.querySelectorAll('.modal-bg.open').forEach(m => m.classList.remove('open'));
+  }
+});

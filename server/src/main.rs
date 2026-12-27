@@ -599,6 +599,9 @@ enum Commands {
         /// Per-IP requests/min limit for /api/admin/* and /auth/logout (0 disables in-app limiting)
         #[arg(long, env = "PACKSYNC_ADMIN_RATE_LIMIT", default_value_t = http::DEFAULT_ADMIN_RATE_LIMIT_PER_MIN)]
         admin_rate_limit: u32,
+        /// Retention period in days for expired/revoked CLI push tokens (0 = keep indefinitely)
+        #[arg(long, env = "PACKSYNC_CLI_TOKEN_RETENTION_DAYS", default_value_t = 0)]
+        cli_token_retention_days: u64,
         #[arg(long, env = "PACKSYNC_INSECURE_DEV")]
         insecure_dev: bool,
     },
@@ -640,6 +643,7 @@ fn open_local_db(data_dir: &Path) -> Result<Connection, String> {
             let _ = fs::set_permissions(sp, fs::Permissions::from_mode(0o600));
         }
     }
+    oidc::ensure_cli_tokens_migrations(&conn)?;
     init_drafts_table(&conn)?;
     search::init_fts_tables(&conn)?;
     Ok(conn)
@@ -1253,7 +1257,7 @@ fn run() -> Result<(), String> {
                 let conn = open_local_db(&data)?;
                 let now = chrono::Utc::now().timestamp();
                 let mut stmt = conn
-                    .prepare("SELECT id, sub, user, label, expires_at FROM cli_tokens WHERE expires_at > ?1 ORDER BY created_at DESC")
+                    .prepare("SELECT id, sub, user, label, expires_at FROM cli_tokens WHERE expires_at > ?1 AND revoked_at IS NULL ORDER BY created_at DESC")
                     .map_err(|e| format!("query cli_tokens: {e}"))?;
                 let rows = stmt
                     .query_map(params![now], |r| {
@@ -1292,27 +1296,37 @@ fn run() -> Result<(), String> {
             }
             TokensCmd::Revoke { id, user, sub: sub_filter, data } => {
                 let conn = open_local_db(&data)?;
+                let now = chrono::Utc::now().timestamp();
                 if let Some(s) = sub_filter {
                     let n = conn
-                        .execute("DELETE FROM cli_tokens WHERE sub = ?1", params![s])
+                        .execute(
+                            "UPDATE cli_tokens SET revoked_at = ?1 WHERE sub = ?2 AND revoked_at IS NULL AND expires_at > ?1",
+                            params![now, s],
+                        )
                         .map_err(|e| format!("revoke tokens for sub '{s}': {e}"))?;
                     println!("Revoked {n} active CLI token(s) for sub '{s}'");
                     Ok(())
                 } else if let Some(u) = user {
                     let n = conn
-                        .execute("DELETE FROM cli_tokens WHERE user = ?1 COLLATE NOCASE", params![u])
+                        .execute(
+                            "UPDATE cli_tokens SET revoked_at = ?1 WHERE user = ?2 COLLATE NOCASE AND revoked_at IS NULL AND expires_at > ?1",
+                            params![now, u],
+                        )
                         .map_err(|e| format!("revoke tokens for user '{u}': {e}"))?;
                     println!("Revoked {n} active CLI token(s) for user '{u}'");
                     Ok(())
                 } else if let Some(tid) = id {
                     let n = conn
-                        .execute("DELETE FROM cli_tokens WHERE id = ?1", params![tid])
+                        .execute(
+                            "UPDATE cli_tokens SET revoked_at = ?1 WHERE id = ?2 AND revoked_at IS NULL AND expires_at > ?1",
+                            params![now, tid],
+                        )
                         .map_err(|e| format!("revoke token: {e}"))?;
                     if n > 0 {
                         println!("Revoked CLI token {tid}");
                         Ok(())
                     } else {
-                        Err(format!("token '{tid}' not found"))
+                        Err(format!("active token '{tid}' not found"))
                     }
                 } else {
                     Err("specify a token ID, --user <username>, or --sub <subject>".into())
@@ -1363,13 +1377,17 @@ fn run() -> Result<(), String> {
             }
             SessionsCmd::Revoke { sid, user, sub: sub_filter, with_tokens, data } => {
                 let conn = open_local_db(&data)?;
+                let now = chrono::Utc::now().timestamp();
                 if let Some(s) = sub_filter {
                     let n = conn
                         .execute("DELETE FROM sessions WHERE sub = ?1", params![s])
                         .map_err(|e| format!("revoke sessions for sub '{s}': {e}"))?;
                     if with_tokens {
                         let nt = conn
-                            .execute("DELETE FROM cli_tokens WHERE sub = ?1", params![s])
+                            .execute(
+                                "UPDATE cli_tokens SET revoked_at = ?1 WHERE sub = ?2 AND revoked_at IS NULL AND expires_at > ?1",
+                                params![now, s],
+                            )
                             .map_err(|e| format!("revoke CLI tokens for sub '{s}': {e}"))?;
                         println!("Revoked {n} active web session(s) and {nt} CLI token(s) for sub '{s}'");
                     } else {
@@ -1382,7 +1400,10 @@ fn run() -> Result<(), String> {
                         .map_err(|e| format!("revoke sessions for user '{u}': {e}"))?;
                     if with_tokens {
                         let nt = conn
-                            .execute("DELETE FROM cli_tokens WHERE user = ?1 COLLATE NOCASE", params![u])
+                            .execute(
+                                "UPDATE cli_tokens SET revoked_at = ?1 WHERE user = ?2 COLLATE NOCASE AND revoked_at IS NULL AND expires_at > ?1",
+                                params![now, u],
+                            )
                             .map_err(|e| format!("revoke CLI tokens for user '{u}': {e}"))?;
                         println!("Revoked {n} active web session(s) and {nt} CLI token(s) for user '{u}'");
                     } else {
@@ -1558,6 +1579,7 @@ fn run() -> Result<(), String> {
             trusted_proxies,
             auth_rate_limit,
             admin_rate_limit,
+            cli_token_retention_days,
             insecure_dev,
         } => {
             let parsed_trusted_proxies = http::parse_trusted_proxies(trusted_proxies.as_deref())?;
@@ -1651,6 +1673,7 @@ fn run() -> Result<(), String> {
                         session_key,
                         insecure_dev,
                         key_bindings: bindings,
+                        cli_token_retention_days,
                     },
                     &data.join(".packsync.db"),
                 )?)
