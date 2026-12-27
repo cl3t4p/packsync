@@ -222,11 +222,14 @@ async function logout() {
 
 async function loadAll() {
   ME = await api('/api/admin/me');
-  document.getElementById('userPill').textContent = ME.user + ' · ' + ME.required_group;
+  document.getElementById('userPill').textContent = ME.user;
   if (ME.bound_key_id) {
     const bp = document.getElementById('keyBindPill');
-    bp.style.display = 'inline-block';
+    bp.style.display = 'inline-flex';
     bp.textContent = 'Bound key: ' + ME.bound_key_id.slice(0, 12) + '…';
+    bp.title = ME.bound_key_id + ' (click to copy)';
+    bp.dataset.copy = ME.bound_key_id;
+    bp.dataset.copyLabel = 'Copied Bound Key ID ' + ME.bound_key_id.slice(0, 12) + '…';
   }
   const base = ME.public_base_url || location.origin;
   document.getElementById('cmdBundle').textContent =
@@ -1014,7 +1017,7 @@ function formatAnyValueHtml(val) {
 }
 
 function humanizeKey(k) {
-  return String(k).replace(/_/g, ' ').replace(/\w/g, c => c.toUpperCase());
+  return String(k).replace(/_/g, ' ').replace(/(^|\s)\w/g, c => c.toUpperCase());
 }
 
 function openAuditModal(idx) {
@@ -1045,9 +1048,10 @@ function openAuditModal(idx) {
   if (Array.isArray(e.key_ids) && e.key_ids.length) {
     topKvs.push({
       k: 'Signing Key(s)',
+      wide: true,
       v: e.key_ids.map(kid => {
         const lbl = resolveKeyLabel(kid);
-        return `<div style="margin-bottom:0.2rem">${lbl ? `<b>${esc(lbl)}</b> ` : ''}<button type="button" class="key-chip" title="${esc(kid)} (click to copy)" data-copy="${esc(kid)}" data-copy-label="Copied full Key ID">${esc(kid)}</button></div>`;
+        return `<div class="audit-line" style="margin-bottom:0.2rem">${lbl ? `<b>${esc(lbl)}</b>` : ''}<button type="button" class="key-chip" title="${esc(kid)} (click to copy)" data-copy="${esc(kid)}" data-copy-label="Copied full Key ID">${esc(kid)}</button></div>`;
       }).join(''),
     });
   }
@@ -1072,12 +1076,12 @@ function openAuditModal(idx) {
     ['modrinth_files', 'Modrinth CDN Files', v => `<b>${esc(v)}</b>`],
     ['override_files', 'Override Files', v => `<b>${esc(v)}</b>`],
     ['skipped_files', 'Skipped Files', v => `<b>${esc(v)}</b>`],
-    ['removed_key', 'Removed Key ID', v => `<button type="button" class="key-chip" data-copy="${esc(v)}" data-copy-label="Copied Key ID">${esc(v)}</button>`],
+    ['removed_key', 'Removed Key ID', v => `<button type="button" class="key-chip" title="${esc(v)} (click to copy)" data-copy="${esc(v)}" data-copy-label="Copied Key ID">${esc(v)}</button>`, true],
   ];
-  for (const [key, label, fmt] of detailFields) {
+  for (const [key, label, fmt, wide] of detailFields) {
     if (d[key] !== undefined && d[key] !== null) {
       consumedDetailKeys.add(key);
-      topKvs.push({ k: label, v: fmt(d[key]) });
+      topKvs.push({ k: label, v: fmt(d[key]), wide: Boolean(wide) });
     }
   }
 
@@ -1203,7 +1207,7 @@ function openAuditModal(idx) {
   document.getElementById('auditModalBody').innerHTML = `
     <div id="auditModalHuman" class="fade-swap">
       <div class="audit-kv-grid">
-        ${topKvs.map(item => `<div class="audit-kv"><div class="k">${esc(item.k)}</div><div class="v">${item.v}</div></div>`).join('')}
+        ${topKvs.map(item => `<div class="audit-kv${item.wide ? ' wide' : ''}"><div class="k">${esc(item.k)}</div><div class="v">${item.v}</div></div>`).join('')}
       </div>
       ${sectionsHtml}
     </div>

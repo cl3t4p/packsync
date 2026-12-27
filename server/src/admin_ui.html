@@ -182,10 +182,12 @@
   .audit-kv-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 0.6rem; margin-bottom: 0.85rem; }
   .audit-kv {
     background: #0a0e16; border: 1px solid var(--border); border-radius: 8px;
-    padding: 0.55rem 0.75rem; min-width: 0;
+    padding: 0.55rem 0.75rem; min-width: 0; overflow: hidden;
   }
+  .audit-kv.wide { grid-column: 1 / -1; }
   .audit-kv .k { font-size: 0.72rem; text-transform: uppercase; letter-spacing: 0.04em; color: var(--muted); margin-bottom: 0.15rem; }
-  .audit-kv .v { font-size: 0.85rem; word-break: break-word; }
+  .audit-kv .v { font-size: 0.85rem; word-break: break-word; min-width: 0; }
+  .audit-kv .key-chip { max-width: 100%; overflow: hidden; text-overflow: ellipsis; vertical-align: middle; }
   .audit-section { margin-top: 0.9rem; }
   .audit-section h3 { margin: 0 0 0.5rem; font-size: 0.92rem; }
   .pager {
@@ -307,7 +309,7 @@
       <a href="/" target="_blank" rel="noopener noreferrer" class="muted">Public catalog &#8599;</a>
       <span id="livePill" class="pill nowrap" title="Live server-sent updates"><span id="liveDot" class="live-dot"></span><span id="liveText">Connecting…</span></span>
       <span id="userPill" class="pill accent">Loading...</span>
-      <span id="keyBindPill" class="pill" style="display:none"></span>
+      <button type="button" id="keyBindPill" class="key-chip" style="display:none"></button>
       <button class="btn sm" data-action="logout">Sign out</button>
     </div>
   </div>
