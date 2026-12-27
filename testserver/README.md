@@ -113,4 +113,7 @@ arguments), `mmc-pack.json` (Minecraft + loader), and `minecraft/packsync.jar`. 
 `serve` listens on all interfaces (`0.0.0.0`) by default. Behind Caddy, use `--host 127.0.0.1` so the plain-HTTP
 port can't be reached from outside.
 
+Sealed packs: put `manifest.sealed` in `data/modpacks/<pack>/` and the files it doesn't link elsewhere in
+`data/modpacks/<pack>/files/`. They are served at `/modpacks/<pack>` and `/modpacks/<pack>/files/<path>`.
+
 Layout of `data/`: `blobs/<sha256>` (every file, stored once), `packs/<name>/<variant>/manifest.json`, `packs/index.json`.

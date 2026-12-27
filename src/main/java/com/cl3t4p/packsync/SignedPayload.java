@@ -1,4 +1,4 @@
-package packsync;
+package com.cl3t4p.packsync;
 
 import org.bouncycastle.crypto.params.ParametersWithContext;
 import org.bouncycastle.crypto.params.MLDSAParameters;

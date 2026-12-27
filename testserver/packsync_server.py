@@ -568,6 +568,14 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_file(self.data / "packs" / parts[1] / parts[2] / "prism.zip",
                                   "application/zip", "no-cache", head,
                                   filename=f"{parts[1]}-{parts[2]}-prism.zip")
+        if len(parts) == 2 and parts[0] == "modpacks" and PACK_RE.match(parts[1]):
+            return self.send_file(self.data / "modpacks" / parts[1] / "manifest.sealed",
+                                  "application/json; charset=utf-8", "no-cache", head)
+        if len(parts) > 3 and parts[0] == "modpacks" and PACK_RE.match(parts[1]) and parts[2] == "files":
+            rel = urllib.parse.unquote("/".join(parts[3:]))
+            if check_path(rel) is None:
+                return self.send_file(self.data / "modpacks" / parts[1] / "files" / rel,
+                                      "application/octet-stream", "no-cache", head)
         self.send_error(404)
 
     def send_file(self, f, ctype, cache, head, filename=None):
@@ -679,8 +687,8 @@ def main():
     p.add_argument("sources", nargs="+")
     p.add_argument("--data", default="data")
     p.add_argument("--public-url", default="http://127.0.0.1:8080")
-    p.add_argument("--client-jar", default=str(Path(__file__).resolve().parent.parent / "packsync.jar"),
-                   help="packsync.jar to put inside the .mrpack / Prism files (default: ../packsync.jar)")
+    p.add_argument("--client-jar", default=str(Path(__file__).resolve().parent.parent / "build" / "libs" / "packsync.jar"),
+                   help="packsync.jar to put inside the .mrpack / Prism files (default: ../build/libs/packsync.jar)")
     s = sub.add_parser("serve", help="serve the data folder over HTTP")
     s.add_argument("--data", default="data")
     s.add_argument("--host", default="0.0.0.0")

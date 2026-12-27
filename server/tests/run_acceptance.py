@@ -600,7 +600,7 @@ def main():
              str(data / "packs/index.json")])
         # Exercise Installer.loadIndex via `install --no-sync` dry check or direct Java call
         check_idx_code = (
-            "import packsync.*; "
+            "import com.cl3t4p.packsync.*; "
             "public class CheckIdx { public static void main(String[] a) throws Exception { "
             "var packs = Installer.loadIndex(a[0]); "
             "if (packs.isEmpty()) throw new AssertionError(\"empty packs\"); "

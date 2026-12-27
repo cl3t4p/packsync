@@ -1,16 +1,12 @@
-package packsync;
+package com.cl3t4p.packsync;
 
 import java.io.IOException;
 import java.io.InputStream;
 import java.net.URI;
-import java.net.http.HttpClient;
-import java.net.http.HttpRequest;
-import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
-import java.time.Duration;
 import java.time.Instant;
 import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
@@ -88,17 +84,10 @@ public final class Installer {
         public Path zip;
     }
 
-    private static final int MAX_REDIRECTS = 5;
     private static final java.util.Set<String> FABRIC_HOSTS = java.util.Set.of("meta.fabricmc.net");
     private static final java.util.Set<String> QUILT_HOSTS = java.util.Set.of("meta.quiltmc.org");
     private static final java.util.Set<String> FORGE_HOSTS = java.util.Set.of("maven.minecraftforge.net", "files.minecraftforge.net");
     private static final java.util.Set<String> NEOFORGE_HOSTS = java.util.Set.of("maven.neoforged.net");
-
-    private static final HttpClient HTTP = HttpClient.newBuilder()
-            .followRedirects(HttpClient.Redirect.NEVER)
-            .connectTimeout(Duration.ofSeconds(10))
-            .build();
-
     private Installer() {}
 
     // ------------------------------------------------------------------ server index
@@ -127,7 +116,9 @@ public final class Installer {
     public static List<Pack> loadIndex(String server) throws IOException, InterruptedException {
         URI uri = indexUri(server);
         checkSecure(uri);
-        String raw = new String(get(uri), StandardCharsets.UTF_8);
+        Http.Document doc = Http.fetch(uri, Http.MAX_JSON, 120, false, null);
+        checkSecure(doc.uri());
+        String raw = new String(doc.body(), StandardCharsets.UTF_8);
         SignedPayload.Verified verified = SignedPayload.verifyAndParseObject(
                 raw, SignedPayload.CTX_INDEX, SignedPayload.loadTrustedKeys());
         checkIndexRevisionAntiRollback(uri, verified.revision);
@@ -731,7 +722,7 @@ public final class Installer {
     /** Fabric/Quilt: the launcher profile JSON is all that's needed; the launcher downloads the libraries. */
     private static String installProfileJson(Path mc, String url, java.util.Set<String> allowedHosts, Listener l) throws Exception {
         l.log("Downloading " + url);
-        String body = new String(get(URI.create(url), 32 * 1024 * 1024, allowedHosts), StandardCharsets.UTF_8);
+        String body = new String(Http.get(URI.create(url), Http.MAX_JSON, 120, allowedHosts), StandardCharsets.UTF_8);
         Object id = Json.parseObject(body).get("id");
         if (!(id instanceof String s) || !isSafeVersionId(s))
             throw new IOException("Unexpected profile from " + url);
@@ -789,7 +780,7 @@ public final class Installer {
         try {
             Path jar = tmp.resolve("installer.jar");
             l.log("Downloading " + url);
-            byte[] jarBytes = get(URI.create(url), 128 * 1024 * 1024, allowedHosts);
+            byte[] jarBytes = Http.get(URI.create(url), 128L << 20, 1800, allowedHosts);
             verifyMavenChecksum(url, jarBytes, allowedHosts, l);
             Files.write(jar, jarBytes);
             String id = versionIdOf(jar);
@@ -1160,68 +1151,16 @@ public final class Installer {
         }
     }
 
-    static byte[] get(URI uri) throws IOException, InterruptedException {
-        return get(uri, 32 * 1024 * 1024);
+    static byte[] get(URI uri) throws IOException {
+        return Http.get(uri, Http.MAX_JSON, 120, null);
     }
 
-    static byte[] get(URI uri, int maxBytes) throws IOException, InterruptedException {
-        return get(uri, maxBytes, null);
+    static byte[] get(URI uri, int maxBytes) throws IOException {
+        return Http.get(uri, maxBytes, 120, null);
     }
 
-    static byte[] get(URI uri, int maxBytes, java.util.Set<String> allowedHosts) throws IOException, InterruptedException {
-        boolean requireHttps = "https".equalsIgnoreCase(uri.getScheme());
-        URI current = uri;
-        for (int hop = 0; hop <= MAX_REDIRECTS; hop++) {
-            checkSecure(current);
-            if (allowedHosts != null) {
-                String host = current.getHost() == null ? "" : current.getHost().toLowerCase(Locale.ROOT);
-                if (!allowedHosts.contains(host)) {
-                    throw new SecurityViolationException("Refusing unallowlisted host '" + host + "' for " + current);
-                }
-            }
-            HttpRequest req = HttpRequest.newBuilder(current)
-                    .header("User-Agent", "packsync/" + Main.VERSION)
-                    .header("Cache-Control", "no-cache")
-                    .timeout(Duration.ofSeconds(120))
-                    .GET().build();
-            HttpResponse<InputStream> r = HTTP.send(req, HttpResponse.BodyHandlers.ofInputStream());
-            int code = r.statusCode();
-            if (code == 301 || code == 302 || code == 303 || code == 307 || code == 308) {
-                r.body().close();
-                if (hop == MAX_REDIRECTS) {
-                    throw new IOException("Too many redirects for " + uri);
-                }
-                String loc = r.headers().firstValue("Location").orElse(null);
-                if (loc == null || loc.isBlank()) {
-                    throw new IOException("Redirect (" + code + ") without Location header for " + current);
-                }
-                URI next;
-                try {
-                    next = current.resolve(loc);
-                } catch (IllegalArgumentException ex) {
-                    throw new IOException("Invalid redirect Location '" + loc + "' from " + current, ex);
-                }
-                if (requireHttps && !"https".equalsIgnoreCase(next.getScheme())) {
-                    throw new SecurityViolationException(
-                            "Refusing HTTPS-to-non-HTTPS redirect from " + current + " to " + next);
-                }
-                current = next;
-                continue;
-            }
-            if (code != 200) {
-                r.body().close();
-                throw new IOException("HTTP " + code + " for " + current);
-            }
-            var cl = r.headers().firstValueAsLong("Content-Length");
-            if (cl.isPresent() && cl.getAsLong() > maxBytes) {
-                r.body().close();
-                throw new SecurityViolationException("Response exceeds maximum allowed size (" + maxBytes + " bytes): " + current);
-            }
-            try (InputStream in = r.body()) {
-                return Sync.readBounded(in, maxBytes, current.toString());
-            }
-        }
-        throw new IOException("Too many redirects for " + uri);
+    static byte[] get(URI uri, int maxBytes, java.util.Set<String> allowedHosts) throws IOException {
+        return Http.get(uri, maxBytes, 120, allowedHosts);
     }
 
     private static Path createPrivateTempDirectory(String prefix) throws IOException {

@@ -1,6 +1,7 @@
 # packsync server
 
 Production Linux publisher and static hosting setup for **packsync 2.0** (content-addressed blobs + hybrid post-quantum **Ed25519 + ML-DSA-87** signed manifests and pack index).
+`src/main/java/com/cl3t4p/packsync/Sync.java` is the reference for what the client accepts.
 
 Source lives in [`server/`](server/) (`packsync-srv`, Rust) with production web-server and container configs in [`server/deploy/`](server/deploy/).
 
@@ -15,9 +16,17 @@ Source lives in [`server/`](server/) (`packsync-srv`, Rust) with production web-
 | `/files/<sha256>` | Raw file bytes (`^[0-9a-f]{64}$` only) | `public, max-age=31536000, immutable` |
 | `/` | Static read-only HTML pack catalog | `no-cache` |
 
-- **Production MUST be HTTPS-only.** `packsync-srv publish` refuses non-`https://` `PUBLIC_BASE_URL` unless the host is `localhost`/`127.0.0.1` or `--insecure-dev` is explicitly passed. The client enforces the same rule.
-- Public endpoints accept only `GET` and `HEAD` (`405` otherwise), require no authentication, never send `206`, and return `404` for any `/files/*` segment not matching `^[0-9a-f]{64}$` before touching disk.
+- **Production MUST be HTTPS-only.** `packsync-srv publish` refuses non-`https://` `PUBLIC_BASE_URL` unless the host is `localhost`/`127.0.0.1` or `--insecure-dev` is explicitly passed. The client enforces the same rule (literal loopback or `-Dpacksync.insecureDev=true` only).
+- Public endpoints accept only `GET` and `HEAD` (`405` otherwise), require no authentication, answer `200` (never `206`), and return `404` for any `/files/*` segment not matching `^[0-9a-f]{64}$` before touching disk.
+- Redirects are followed up to 5 hops, never downgrading from `https://` to `http://` or redirecting to disallowed hosts.
 - Compression is disabled on `/files/<sha256>` (mod jars are already compressed) and enabled on JSON/HTML.
+
+The client downloads up to 8 files at once, tries each one 3 times, and gives up on:
+
+- a manifest or index over 32 MiB, or that takes more than 2 minutes
+- a file larger than its declared `size`, or that takes more than 30 minutes
+- any download that sends less than 16 KiB in 30 seconds
+- JSON that isn't strictly valid UTF-8, repeats a key, or is nested more than 64 levels deep
 
 ---
 
@@ -72,6 +81,7 @@ Client security invariants:
 - **Anti-rollback:** `revision` auto-increments on every publish per `(pack, variant)`; the client stores the highest verified revision in `.packsync/state.json` and rejects downgrades.
 - **Opt-in anti-freeze (`expires`):** set `"expires_days": 90` in `pack.json` (omitted by default) to emit an ISO-8601 `expires` timestamp; refresh anytime with `packsync-srv resign --expires-days 90`.
 - **Hard size limit:** `files[].size` is required and enforced while streaming downloads before SHA-256 verification.
+- **Path safety:** relative POSIX paths only (no `\`, `:`, `.`, `..`, `.packsync`, top-level `packsync.jar`, Windows reserved/invalid characters, case-insensitive duplicates, or file/folder collisions). Updates are applied transactionally via `.packsync/update/journal.json`.
 
 ---
 

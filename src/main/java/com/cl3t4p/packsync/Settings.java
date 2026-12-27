@@ -1,4 +1,4 @@
-package packsync;
+package com.cl3t4p.packsync;
 
 import java.io.IOException;
 import java.io.InputStream;
@@ -8,7 +8,7 @@ import java.util.Locale;
 import java.util.Properties;
 
 /**
- * Installer defaults baked into the jar at build time from {@code installer.properties} (see build.sh), plus the
+ * Installer defaults baked into the jar at build time from {@code installer.properties} (see build.gradle.kts), plus the
  * pack icon. Every key is optional: a jar built without them behaves like a generic installer.
  */
 final class Settings {

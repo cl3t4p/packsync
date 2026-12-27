@@ -1,17 +1,22 @@
-package packsync;
+package com.cl3t4p.packsync;
 
 import java.lang.instrument.Instrumentation;
+import java.net.ConnectException;
 import java.net.URI;
+import java.net.UnknownHostException;
+import java.net.http.HttpTimeoutException;
+import java.nio.channels.UnresolvedAddressException;
+import java.nio.file.FileSystemException;
 import java.nio.file.Path;
 
 /**
  * Java agent: add to the launcher installation's JVM arguments
  * <pre>  -javaagent:packsync.jar=https://example.com/packs/mypack/full/manifest.json</pre>
  * Runs before the game's main class, verifies the hybrid Ed25519 + ML-DSA-87 manifest signature,
- * syncs the game directory, then lets the game start.
+ * syncs the game directory atomically, then lets the game start.
  *
- * Security violations (bad signature, rollback, scope mismatch, expired manifest, non-HTTPS)
- * ALWAYS abort launch.
+ * Security violations (bad signature, rollback, scope mismatch, expired manifest, non-HTTPS,
+ * symlink traversal) ALWAYS abort launch.
  */
 public final class Agent {
     private Agent() {}
@@ -39,8 +44,14 @@ public final class Agent {
         }
         String url = agentArgs != null && !agentArgs.isBlank() ? agentArgs.trim() : System.getProperty("packsync.url");
         if (url == null || url.isBlank()) {
-            Log.warn("No manifest URL: use -javaagent:packsync.jar=https://your.server/packs/<pack>/<variant>/manifest.json");
-            return;
+            String problem = "No manifest URL: use -javaagent:packsync.jar=https://your.server/packs/<pack>/<variant>/manifest.json";
+            Log.warn(problem);
+            if (!required) return;
+            try (ProgressUi ui = new ProgressUi("Updating mods")) {
+                ui.showError(problem + "\n\nThis pack requires an up-to-date sync to start.");
+            }
+            Log.warn("Launch cancelled (packsync.required=true)");
+            System.exit(1);
         }
         Log.info("packsync " + Main.VERSION + ", game dir " + gameDir);
 
@@ -50,17 +61,14 @@ public final class Agent {
             try {
                 Sync.Result r = new Sync(URI.create(url), gameDir, ui).run();
                 if (r.failures.isEmpty()) return;
-                StringBuilder b = new StringBuilder(r.failures.size() + " file(s) could not be downloaded:");
-                r.failures.stream().limit(8).forEach(f -> b.append("\n- ").append(f));
-                if (r.failures.size() > 8) b.append("\n...");
-                problem = b.toString();
+                problem = url + "\nfailed because " + r.failures.size() + " file(s) could not be downloaded or installed.";
             } catch (SecurityViolationException e) {
                 Log.error("SECURITY FAILURE", e);
                 securityFailure = true;
                 problem = "SECURITY CHECK FAILED — launch aborted:\n\n" + e.getMessage();
             } catch (Exception e) {
                 Log.error("Sync failed", e);
-                problem = "Could not sync mods: " + e.getMessage();
+                problem = url + "\nfailed because " + reason(e) + ".";
             }
             if (securityFailure) {
                 ui.showError(problem);
@@ -79,6 +87,24 @@ public final class Agent {
         }
     }
 
+    /** One of a few fixed texts: the exception's own message can quote what the server sent, so it only goes to the log. */
+    static String reason(Throwable e) {
+        for (Throwable t = e; t != null; t = t.getCause()) {
+            if (t instanceof SecurityViolationException) {
+                return "a security check failed (" + t.getMessage() + ")";
+            }
+        }
+        String m = String.valueOf(e.getMessage());
+        if (m.matches("(?s)HTTP \\d{3} .*")) return "the server answered with error " + m.substring(5, 8);
+        for (Throwable t = e; t != null; t = t.getCause()) {
+            if (t instanceof ConnectException || t instanceof HttpTimeoutException || t instanceof UnknownHostException
+                    || t instanceof UnresolvedAddressException) return "the server can't be reached";
+            if (t instanceof FileSystemException) return "a file could not be read or written";
+        }
+        return "the pack's file list could not be downloaded or is not valid";
+    }
+
+    /** --gameDir from the game's command line; the launcher also uses it as the working directory. */
     private static Path gameDir() {
         String override = System.getProperty("packsync.gameDir");
         if (override != null && !override.isBlank()) return Path.of(override).toAbsolutePath().normalize();
@@ -91,6 +117,7 @@ public final class Agent {
         return Path.of("").toAbsolutePath().normalize();
     }
 
+    /** Takes the text after "--gameDir " up to the next " --option", so paths with spaces survive. */
     static String gameDirFromCommand(String cmd) {
         int i = cmd.indexOf(" --gameDir ");
         if (i < 0) return null;
