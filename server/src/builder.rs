@@ -1658,8 +1658,8 @@ pub fn export_unsigned_from_draft_with_mode(
             expires: expires.clone(),
             files: entries,
             clean: rv.clean.clone(),
-            min_keys_revision: None,
-            min_client_revision: None,
+            min_keys_revision: old_mf.as_ref().and_then(|m| m.min_keys_revision).filter(|&v| v >= 1),
+            min_client_revision: old_mf.as_ref().and_then(|m| m.min_client_revision).filter(|&v| v >= 1),
         };
 
         let payload_bytes = serde_json::to_vec_pretty(&payload)
@@ -1778,7 +1778,7 @@ pub struct SignProposalOptions<'a> {
     pub server_override: Option<String>,
     pub token: Option<String>,
     pub signers: Vec<&'a HybridKeyPair>,
-    pub trusted_keys: Vec<HybridPublicKey>,
+    pub trusted_policy: Option<crate::remote::OwnedTrustPolicy>,
     pub client_jar: Option<PathBuf>,
     pub yes: bool,
     pub allow_index_changes: bool,
@@ -1983,15 +1983,29 @@ pub fn run_sign_proposal(opts: SignProposalOptions<'_>) -> Result<(), String> {
         }
     }
 
-    // Build verification keyset (explicit --pub keys + local signer public keys)
-    let mut verify_keys = opts.trusted_keys.clone();
+    // Build fallback verification keys (used only when no dynamic VerifiedKeyset or --pub policy was loaded)
+    let mut fallback_verify_keys: Vec<HybridPublicKey> = Vec::new();
     for s in &opts.signers {
         if let Ok(pk) = s.to_public()
-            && !verify_keys.iter().any(|k| k.key_id == pk.key_id)
+            && !fallback_verify_keys.iter().any(|k| k.key_id == pk.key_id)
         {
-            verify_keys.push(pk);
+            fallback_verify_keys.push(pk);
         }
     }
+    let verify_live_index = |env: &crate::crypto::SignedEnvelope| -> Result<(Vec<u8>, String), String> {
+        if let Some(ref policy) = opts.trusted_policy {
+            policy.verify_index(env)
+        } else {
+            verify_envelope(env, CTX_INDEX, &fallback_verify_keys)
+        }
+    };
+    let verify_live_manifest = |env: &crate::crypto::SignedEnvelope, pack_name: &str| -> Result<(Vec<u8>, String), String> {
+        if let Some(ref policy) = opts.trusted_policy {
+            policy.verify_manifest(env, pack_name)
+        } else {
+            verify_envelope(env, CTX_MANIFEST, &fallback_verify_keys)
+        }
+    };
 
     // Only contact an explicitly user-provided --server (never auto-beacon to untrusted prop.base_url!)
     let agent = ureq::Agent::new_with_config(
@@ -2012,7 +2026,7 @@ pub fn run_sign_proposal(opts: SignProposalOptions<'_>) -> Result<(), String> {
         match agent.get(&idx_url).call() {
             Ok(mut r) if r.status().as_u16() == 200 => {
                 match r.body_mut().read_json::<crate::crypto::SignedEnvelope>() {
-                    Ok(env) => match verify_envelope(&env, CTX_INDEX, &verify_keys) {
+                    Ok(env) => match verify_live_index(&env) {
                         Ok((bytes, _kid)) => match serde_json::from_slice::<IndexPayload>(&bytes) {
                             Ok(parsed) => match check_known_index_revision(srv, parsed.revision) {
                                 Ok(()) => {
@@ -2436,7 +2450,7 @@ pub fn run_sign_proposal(opts: SignProposalOptions<'_>) -> Result<(), String> {
             match agent.get(&live_url).call() {
                 Ok(mut r) if r.status().as_u16() == 200 => {
                     match r.body_mut().read_json::<crate::crypto::SignedEnvelope>() {
-                        Ok(env) => match verify_envelope(&env, CTX_MANIFEST, &verify_keys) {
+                        Ok(env) => match verify_live_manifest(&env, &m.pack) {
                             Ok((bytes, _kid)) => match serde_json::from_slice::<ManifestPayload>(&bytes) {
                                 Ok(parsed) => {
                                     if parsed.pack != m.pack || parsed.variant != m.variant {

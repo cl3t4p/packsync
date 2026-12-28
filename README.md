@@ -22,10 +22,10 @@ publisher, OIDC-protected Admin Web UI, and Pack Builder with zero private keys 
 
 ### Post-Quantum Cryptographic Security (`packsync-signed-v1`)
 - **Hybrid Ed25519 + ML-DSA-87 (FIPS 204, NIST Category 5):** Every manifest and `/packs/index.json` is wrapped in an atomic signed envelope over the exact decoded UTF-8 payload bytes. Both Ed25519 and ML-DSA-87 must verify (logical AND) against public keys pinned inside `packsync.jar`.
-- **Zero private keys on the web server:** Signing keys (`packsync-signing.key`, mode `0600`, encrypted with **Argon2id + AES-256-GCM**) stay strictly offline on maintainers' workstations. The server only loads public keys (`packsync-keys.json`, mounted read-only).
+- **Zero private keys on the web server (Two-Tier TUF-lite Trust):** Cold Root keys and operational signing keys (`*.key`, mode `0600`, encrypted with **Argon2id + AES-256-GCM**) stay strictly offline on maintainers' workstations. The server only mounts the public pinned Root trust anchor (`packsync-root.json`, read-only) and serves signed `/client/root/*`, `/client/keys.json`, and `/client/release.json`.
 - **Anti-rollback, scope binding, and opt-in expiry:** Domain-separated signing contexts (`packsync-manifest-v1`, `packsync-index-v1`), URL-to-`(pack, variant)` scope enforcement, persistent monotonic `revision` tracking for both manifests and `index.json`, strict duplicate-key JSON rejection, and optional `expires` timestamps to prevent freeze attacks.
 - **Fail-closed client & HTTPS-only production:** Any cryptographic, scope, rollback, expiry, symlink, or transport-security violation aborts launch immediately. Non-loopback `http://` URLs are rejected unless `--insecure-dev` / `-Dpacksync.insecureDev=true` is explicitly enabled.
-- **Key rotation & multi-maintainer support:** Supports multiple trusted public keys, dual-signing envelopes (`--extra-key`, `resign`), and optional per-user signing key bindings (`PACKSYNC_KEY_BINDINGS`) so each maintainer can only publish releases signed by their own key.
+- **Dynamic key rotation & multi-maintainer support:** Operational keys, roles (`client`, `pack`, `index`), per-pack scopes (`packs[]`), and OIDC principal bindings (`principals[]`) are managed natively via 2-of-3 Root-signed `/client/keys.json` proposals (`packsync-srv keyset propose` + `cosign` + `/admin` → **Client & Keys**) with zero server restarts or client rebuilds (legacy static `packsync-keys.json` and `PACKSYNC_KEY_BINDINGS` are deprecated).
 
 ### Server, Publisher & Multi-Maintainer Workflows (`packsync-srv`)
 - **Content-addressed immutable storage:** Deduplicates blobs across all packs and variants under `data/blobs/<sha256>` with atomic temp-file writes, `fsync`, POSIX `flock` publish locking, and non-clobbering finalization.
@@ -86,7 +86,9 @@ On every launch it:
 | `-Dpacksync.required=true` | Abort launch if sync fails or no manifest URL is set |
 | `-Dpacksync.ui=false` | Disable the progress window |
 | `-Dpacksync.gameDir=<dir>` | Override the detected game directory |
-| `-Dpacksync.keys=<file>` | Override baked-in signing public key bundle (`packsync-keys.json`) |
+| `-Dpacksync.root=<file>` | Override baked-in pinned Root trust anchor (`packsync-root.json`) |
+| `-Dpacksync.noSelfUpdate=true` | Skip online `/client/*` self-update checks (debugging only) |
+| `-Dpacksync.keys=<file>` | Legacy override for static public key bundle (`packsync-keys.json`, offline/dev only) |
 | `-Dpacksync.insecureDev=true` | Allow non-loopback `http://` URLs (development only) |
 
 Logs are written to `.packsync/packsync.log` inside the game directory.
@@ -136,28 +138,36 @@ java -jar packsync.jar hash <file>...                                   # print 
 ### Server & Maintainer CLI (`packsync-srv`)
 
 ```sh
-# Keys & local publishing
-packsync-srv keygen --out ~/keys/packsync-signing.key --pub-out ./packsync-keys.json --label "primary"
-packsync-srv publish ./packs-src/* --data ./data --base-url https://packs.example.com --key ~/keys/packsync-signing.key --client-jar ./packsync.jar
-packsync-srv resign --data ./data --key ~/keys/packsync-signing.key [--extra-key ~/keys/new.key] [--expires-days 90]
-packsync-srv unpublish <pack> --data ./data --key ~/keys/packsync-signing.key
+# Keys, TUF-lite trust cache & offline 2-of-3 co-signing
+packsync-srv keygen --out ~/keys/op.key --pub-out ./op.pub.json --label "primary-op"
+packsync-srv root init --origin https://packs.example.com --threshold 2 --pub m2-root.pub.json --pub m3-root.pub.json --key m1-root.key -o root-v1.psproposal
+packsync-srv cosign root-v1.psproposal --key m2-root.key --raw-out packsync-root.json [--push --server https://packs.example.com --token-env PACKSYNC_PUSH_TOKEN]
+packsync-srv keyset propose --origin https://packs.example.com --add op.pub.json --principal sub:<authentik_sub> --key m1-root.key -o keys-rev1.psproposal
+packsync-srv client propose ./packsync-core.jar --version 2.2.0 --server https://packs.example.com --key op.key -o client-rev1.psproposal
+packsync-srv trust init --server https://packs.example.com --root-keys ./packsync-root.json   # seed local verified trust cache once
+packsync-srv trust status                                                                     # inspect cached Root & operational keys
 
-# Zero-key remote publishing & Pack Builder signing
-packsync-srv bundle ./packs-src/my-pack --base-url https://packs.example.com --server https://packs.example.com --key ~/my.key --pub ./packsync-keys.json -o release.psbundle
-packsync-srv push ./packs-src/my-pack --server https://packs.example.com --key ~/my.key --pub ./packsync-keys.json --token-env PACKSYNC_PUSH_TOKEN
-packsync-srv sign release.psunsigned --server https://packs.example.com --key ~/my.key --pub ./packsync-keys.json [--push --token-env PACKSYNC_PUSH_TOKEN | -o release.psbundle]
-packsync-srv bundle-unpublish <pack> --server https://packs.example.com --key ~/my.key --pub ./packsync-keys.json -o unpublish.psbundle
-packsync-srv push-unpublish <pack> --server https://packs.example.com --key ~/my.key --pub ./packsync-keys.json --token-env PACKSYNC_PUSH_TOKEN
+# Local publishing
+packsync-srv publish ./packs-src/* --data ./data --base-url https://packs.example.com --key ~/keys/op.key --client-jar ./packsync.jar
+packsync-srv resign --data ./data --key ~/keys/op.key [--extra-key ~/keys/new.key] [--expires-days 90]
+packsync-srv unpublish <pack> --data ./data --key ~/keys/op.key
+
+# Zero-key remote publishing & Pack Builder signing (uses local verified trust cache automatically; no --pub needed)
+packsync-srv bundle ./packs-src/my-pack --base-url https://packs.example.com --server https://packs.example.com --key ~/keys/op.key -o release.psbundle
+packsync-srv push ./packs-src/my-pack --server https://packs.example.com --key ~/keys/op.key --token-env PACKSYNC_PUSH_TOKEN
+packsync-srv sign release.psunsigned --server https://packs.example.com --key ~/keys/op.key [--push --token-env PACKSYNC_PUSH_TOKEN | -o release.psbundle]
+packsync-srv bundle-unpublish <pack> --server https://packs.example.com --key ~/keys/op.key -o unpublish.psbundle
+packsync-srv push-unpublish <pack> --server https://packs.example.com --key ~/keys/op.key --token-env PACKSYNC_PUSH_TOKEN
 
 # Server, maintenance, search, Modrinth & session/token administration
-packsync-srv serve --data ./data --listen 127.0.0.1:8080                # public endpoints + optional OIDC Admin UI
-packsync-srv verify --data ./data --pub ./packsync-keys.json            # verify all blobs and signatures
-packsync-srv gc --data ./data --grace-secs 86400 [--dry-run]            # garbage-collect unreferenced blobs
-packsync-srv search <query> [--data ./data | --server https://...]      # FTS5 search across packs and mods
-packsync-srv modrinth search|info|versions|add ...                      # query Modrinth & add mods to drafts
-packsync-srv draft list|show|import|add-file|delete|export-unsigned ... # manage Pack Builder drafts from CLI
-packsync-srv versions minecraft|loader ...                              # list Minecraft & mod loader versions
-packsync-srv keys list|add|remove --pub ./packsync-keys.json            # manage trusted maintainer public keys
+packsync-srv serve --data ./data --listen 127.0.0.1:8080 --root-keys ./packsync-root.json  # public endpoints + optional OIDC Admin UI
+packsync-srv verify --data ./data --root-keys ./packsync-root.json                         # verify Root chain, keys.json, release.json, manifests & blobs
+packsync-srv apply release.psbundle --data ./data --root-keys ./packsync-root.json         # apply signed bundle locally under dynamic keyset
+packsync-srv gc --data ./data --grace-secs 86400 [--dry-run]                               # garbage-collect unreferenced blobs
+packsync-srv search <query> [--data ./data | --server https://...]                         # FTS5 search across packs and mods
+packsync-srv modrinth search|info|versions|add ...                                         # query Modrinth & add mods to drafts
+packsync-srv draft list|show|import|add-file|delete|export-unsigned ...                    # manage Pack Builder drafts from CLI
+packsync-srv versions minecraft|loader ...                                                 # list Minecraft & mod loader versions
 packsync-srv tokens list|revoke --data ./data                           # inspect or revoke CLI push tokens
 packsync-srv sessions list|revoke --data ./data                         # inspect or revoke active Admin UI sessions
 packsync-srv audit --data ./data                                        # inspect publish.log audit history
@@ -169,20 +179,20 @@ packsync-srv audit --data ./data                                        # inspec
 
 ### Build `packsync.jar` (JDK 17+ via Gradle wrapper)
 
-Place your `packsync-keys.json` (generated by `packsync-srv keygen`) in the repo root (or a config directory) so your
-public signing keys are baked into the jar, then run:
+Place your 2-of-3 co-signed `packsync-root.json` (exported via `packsync-srv cosign ... --raw-out packsync-root.json`)
+in the repo root (or pass `--root <file>`) so the cold Root trust anchor is baked into the immutable bootstrapper
+`packsync.jar`, then run:
 
 ```sh
-./gradlew build                    # build/libs/packsync.jar
-./gradlew build -Ppack=../MyPack   # build/libs/<pack>-installer.jar
+./gradlew build -Proot=packsync-root.json                    # build/libs/packsync.jar + packsync-core.jar + packsync-migrator.jar
+./gradlew build -Proot=packsync-root.json -Ppack=../MyPack   # build/libs/<pack>-installer.jar
 ```
 
-Convenience wrappers (which invoke `./gradlew` / `gradlew.bat` and copy the output to `./packsync.jar`) are also
-provided:
+Convenience wrappers (which invoke `./gradlew` / `gradlew.bat` and copy `packsync-core.jar` and `packsync.jar` to the repo root) are also provided:
 
 ```sh
-./build.sh              # Linux / macOS (or ./build.sh <config-dir>)
-build.bat               # Windows
+./build.sh --root packsync-root.json              # Linux / macOS (or ./build.sh --root ... <config-dir>)
+build.bat --root packsync-root.json               # Windows
 ```
 
 To preset the installer's server, pack, name, memory, or icon, copy `installer.properties.example` to

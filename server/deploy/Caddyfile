@@ -5,7 +5,8 @@
         timeouts {
             read_header 10s
             read_body 600s
-            write 300s
+            # Leave write timeout unset (or >= 3600s) so long-lived /api/admin/events SSE streams are not closed every 5m;
+            # individual reverse_proxy blocks enforce bounded upstream transport write_timeout where appropriate.
             idle 60s
         }
     }

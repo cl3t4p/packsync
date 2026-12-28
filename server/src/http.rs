@@ -46,7 +46,7 @@ const MAX_BLOB_CHECK_HASHES: usize = 10_000;
 const MAX_AUDIT_TAIL_BYTES: u64 = 1024 * 1024; // 1 MiB tail read
 const MAX_CONCURRENT_UPLOADS: usize = 4;
 const MAX_CONCURRENT_BUNDLES: usize = 2;
-const MAX_CONCURRENT_PROPOSALS: usize = 2;
+const MAX_CONCURRENT_PROPOSALS: usize = 1;
 const MAX_CONCURRENT_MODRINTH: usize = 8;
 const MAX_CONCURRENT_AUTH_CALLBACKS: usize = 8;
 const MAX_CONCURRENT_SSE: usize = 64;
@@ -2016,9 +2016,12 @@ fn parse_streamed_proposal(path: &Path) -> Result<crate::client_trust::ProposalF
 
 async fn api_client_proposal_preview(
     State(st): State<Arc<AppState>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
     Extension((_auth, ident)): Extension<(Arc<AuthManager>, AuthIdentity)>,
     req: Request<Body>,
 ) -> Response {
+    let client_ip = st.client_ip(req.headers(), Some(peer.ip())).to_string();
+    let via = if ident.via_cli_token { "cli-token" } else { "oidc-ui" };
     let Ok(proposal_permit) = Arc::clone(&st.proposal_semaphore).try_acquire_owned() else {
         return json_error(
             StatusCode::TOO_MANY_REQUESTS,
@@ -2034,6 +2037,7 @@ async fn api_client_proposal_preview(
     let pinned = st.pinned_root_path.clone();
     let origin = st.public_origin.clone();
     let insecure_dev = st.insecure_dev;
+    let user_log = ident.user.clone();
     let res = tokio::task::spawn_blocking(move || -> Result<crate::client_trust::ProposalPreview, (StatusCode, String)> {
         let _keep = (&streamed, proposal_permit);
         let prop = parse_streamed_proposal(&streamed.file.0)
@@ -2053,16 +2057,28 @@ async fn api_client_proposal_preview(
     .await;
     match res {
         Ok(Ok(preview)) => Json(preview).into_response(),
-        Ok(Err((code, e))) => json_error(code, e),
+        Ok(Err((code, e))) => {
+            log_security_audit(
+                &st,
+                user_log,
+                "client-proposal-preview-rejected",
+                Vec::new(),
+                json!({ "auth_via": via, "ip": client_ip, "status": code.as_u16(), "reason": e }),
+            );
+            json_error(code, e)
+        }
         Err(_) => json_error(StatusCode::INTERNAL_SERVER_ERROR, "preview panicked"),
     }
 }
 
 async fn api_client_proposal_apply(
     State(st): State<Arc<AppState>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
     Extension((_auth, ident)): Extension<(Arc<AuthManager>, AuthIdentity)>,
     req: Request<Body>,
 ) -> Response {
+    let client_ip = st.client_ip(req.headers(), Some(peer.ip())).to_string();
+    let via = if ident.via_cli_token { "cli-token" } else { "oidc-ui" };
     let Ok(proposal_permit) = Arc::clone(&st.proposal_semaphore).try_acquire_owned() else {
         return json_error(
             StatusCode::TOO_MANY_REQUESTS,
@@ -2130,7 +2146,16 @@ async fn api_client_proposal_apply(
             );
             Json(applied).into_response()
         }
-        Ok(Err((code, e))) => json_error(code, e),
+        Ok(Err((code, e))) => {
+            log_security_audit(
+                &st,
+                actor_ev,
+                "client-proposal-apply-rejected",
+                Vec::new(),
+                json!({ "auth_via": via, "ip": client_ip, "status": code.as_u16(), "reason": e }),
+            );
+            json_error(code, e)
+        }
         Err(_) => json_error(StatusCode::INTERNAL_SERVER_ERROR, "apply panicked"),
     }
 }
@@ -3263,6 +3288,12 @@ async fn api_keys_add(
     if ident.via_cli_token {
         return json_error(StatusCode::FORBIDDEN, "CLI tokens cannot modify trusted signing keys");
     }
+    if st.snapshot_active_keyset().is_some() || crate::client_trust::keys_path(&st.data_dir).is_file() {
+        return json_error(
+            StatusCode::FORBIDDEN,
+            "Dynamic operational keyset (/client/keys.json) is active; manage keys via signed `packsync-srv keyset propose` + `cosign` proposals",
+        );
+    }
     let Some(ref pub_path) = st.pub_keys_path else {
         return json_error(StatusCode::BAD_REQUEST, "Server has no PACKSYNC_PUB_KEYS path configured");
     };
@@ -3346,6 +3377,12 @@ async fn api_keys_remove(
     }
     if ident.via_cli_token {
         return json_error(StatusCode::FORBIDDEN, "CLI tokens cannot modify trusted signing keys");
+    }
+    if st.snapshot_active_keyset().is_some() || crate::client_trust::keys_path(&st.data_dir).is_file() {
+        return json_error(
+            StatusCode::FORBIDDEN,
+            "Dynamic operational keyset (/client/keys.json) is active; manage keys via signed `packsync-srv keyset propose` + `cosign` proposals",
+        );
     }
     let Some(ref pub_path) = st.pub_keys_path else {
         return json_error(StatusCode::BAD_REQUEST, "Server has no PACKSYNC_PUB_KEYS path configured");

@@ -21,29 +21,33 @@
 4. **Configure `packsync-srv` environment variables:**
    ```env
    PUBLIC_BASE_URL=https://packs.nocturn9x.space
-   PACKSYNC_PUB_KEYS=/config/packsync-keys.json
+   # Mandatory pinned 2-of-3 cold Root v1 trust anchor (container refuses startup if missing/invalid)
+   PACKSYNC_ROOT_KEYS=/config/packsync-root.json
    OIDC_ISSUER_URL=https://auth.nocturn9x.space/application/o/packsync/
    OIDC_CLIENT_ID=<from Authentik>
    OIDC_CLIENT_SECRET=<from Authentik>
    OIDC_REQUIRED_GROUP=packsync-maintainers
    OIDC_GROUPS_CLAIM=groups
    SESSION_SECRET=<openssl rand -hex 32>
-   # Preferred: bind immutable Authentik `sub:` principals inside signed `/client/keys.json` (`--principal sub:<authentik_sub>`).
-   # Legacy fallback before `/client/keys.json` defines `principals`:
+   # Preferred: bind immutable Authentik `sub:` principals directly inside signed `/client/keys.json` (`--principal sub:<authentik_sub>`).
+   # Legacy fallback only before `/client/keys.json` defines `principals`:
+   # PACKSYNC_PUB_KEYS=/config/packsync-keys.json
    # PACKSYNC_KEY_BINDINGS=sub:<your_authentik_sub>=<your_key_id>,sub:<friend1_sub>=<friend1_key_id>
    ```
 
-5. **Multi-maintainer workflow (zero private keys on the server):**
-   - Each maintainer generates their own encrypted key locally:
+5. **Multi-maintainer workflow (zero private keys on the server, TUF-lite dynamic keys):**
+   - Each maintainer generates an offline cold Root keypair and a daily operational keypair locally:
      ```sh
-     packsync-srv keygen --out ~/packsync-signing.key --pub-out friend-pub.json --label "friend1"
+     packsync-srv keygen --out ~/keys/friend1-root.key --pub-out friend1-root.pub.json --label "friend1-root"
+     packsync-srv keygen --out ~/keys/friend1-op.key   --pub-out friend1-op.pub.json   --label "friend1-op"
      ```
-   - Merge all maintainers' public key entries into one `packsync-keys.json`, mount it read-only at `/config/packsync-keys.json` on the server, and bake it into `packsync.jar` via `./build.sh`.
-   - Maintainers can then either:
-     - Build a `.psbundle` locally (`packsync-srv bundle ...`) and drag-and-drop it in `https://packs.nocturn9x.space/admin`, **or**
-     - Mint a 15-minute CLI push token in `/admin` and run `packsync-srv push ...` directly from their workstation.
+   - Initialize and 2-of-3 co-sign Root v1 (`packsync-srv root init ... -o root-v1.psproposal` + `packsync-srv cosign root-v1.psproposal --key <m2-root.key> --raw-out packsync-root.json`), mount `packsync-root.json` read-only at `/config/packsync-root.json`, bake it into `packsync.jar` via `./build.sh --root packsync-root.json`, and commit `root-v1.psproposal` in `/admin` → **Client & Keys**.
+   - Authorize each maintainer's operational key and Authentik `sub:` inside signed `/client/keys.json` using `packsync-srv keyset propose --add friend1-op.pub.json --principal sub:<authentik_sub> ...` + 2-of-3 Root `packsync-srv cosign` (no `.env` edits, container restarts, or client rebuilds required; the legacy `manage-keys.sh` helper is deprecated).
+   - Each maintainer seeds their verified local trust cache once (`packsync-srv trust init --server https://packs.nocturn9x.space --root-keys ./packsync-root.json`), then publishes via:
+     - **Web UI drag-and-drop:** Build a `.psbundle` locally (`packsync-srv bundle ...` or `packsync-srv sign ...`) and upload it in `https://packs.nocturn9x.space/admin`, **or**
+     - **Direct CLI push:** Mint a scoped short-lived CLI token in `/admin` (`pack-publish`, `client-release`, or `trust-admin`) and run `packsync-srv push ...` / `packsync-srv cosign --push ...` directly from their workstation.
 
 6. **Production security notes:**
-   - **Never expose `data/` via a generic static web server.** `data/` contains internal state (`.packsync.db`, `draft-blobs/`, `publish.log`, `.gc-state.json`, `tmp/`). Always serve through `packsync-srv serve` (behind `nginx.conf` or `Caddyfile`), or if syncing to a static host, only copy `blobs/`, `packs/`, `index.html`, and `packsync-installer.jar`.
-   - **Offboarding a maintainer:** Remove them from the Authentik group, revoke their active sessions and CLI tokens in one command (`packsync-srv sessions revoke --sub <authentik_sub> --with-tokens --data ./data` or `--user <username>`), remove their key from `packsync-keys.json`, and rebuild `packsync.jar`.
+   - **Never expose `data/` via a generic static web server.** `data/` contains internal state (`.packsync.db`, `draft-blobs/`, `publish.log`, `.gc-state.json`, `tmp/`). Always serve through `packsync-srv serve` (behind `nginx.conf` or `Caddyfile`), or if syncing to a static host, only copy `blobs/`, `packs/`, `client/`, `index.html`, and `packsync-installer.jar`.
+   - **Offboarding a maintainer:** Remove them from the Authentik group, revoke their active sessions and CLI tokens in one command (`packsync-srv sessions revoke --sub <authentik_sub> --with-tokens --data ./data` or `--user <username>`), and revoke their operational key remotely via `packsync-srv keyset propose --server https://packs.nocturn9x.space --revoke <key_id> ...` + 2-of-3 Root `cosign --push` (takes effect immediately across both server and all clients without rebuilding `packsync.jar`; if they held a cold Root key, also rotate Root via `packsync-srv root propose --remove-key <root_key_id> ...`).
    - **Pomni host hardening (Rocky Linux 10.2):** The container uses a shell-less, rootless `distroless/cc-debian12:nonroot` image (UID/GID `65532:65532`). Own the bind-mounted `data/` directory as `65532:65532`, keep `:Z` / `:ro,Z` SELinux labels on mounts, restrict the published port (`10.0.0.14:8089`) in `firewalld` strictly to Heimdall (`10.0.0.4/32`) and Pyra (`10.0.0.5/32`), and optionally pass secrets via `SESSION_SECRET_FILE` / `OIDC_CLIENT_SECRET_FILE` instead of raw env vars.

@@ -316,7 +316,8 @@ async function exportUnpublishPack(name) {
     document.body.appendChild(a); a.click(); document.body.removeChild(a);
     setTimeout(() => URL.revokeObjectURL(url), 5000);
     const base = (ME && ME.public_base_url) || location.origin;
-    const signCmd = `packsync-srv sign ${res.filename} --server ${base} --key ~/packsync-signing.key --pub ./packsync-keys.json -o unpublish.psbundle`;
+    const pubFlag = (STATUS && STATUS.dynamic_keys_active) ? '' : ' --pub ./packsync-keys.json';
+    const signCmd = `packsync-srv sign ${res.filename} --server ${base} --key ~/packsync-signing.key${pubFlag} -o unpublish.psbundle`;
     box.innerHTML = `
       <div class="alert ok" style="margin-bottom:0">
         <b>Downloaded unsigned unpublish proposal <code>${esc(res.filename)}</code></b> for <b>${esc(name)}</b>.
@@ -2647,8 +2648,9 @@ async function exportUnsigned() {
     setTimeout(() => URL.revokeObjectURL(url), 5000);
 
     const base = (ME && ME.public_base_url) || location.origin;
-    const signCmd = `packsync-srv sign ${res.filename} --server ${base} --key ~/packsync-signing.key --pub ./packsync-keys.json -o release.psbundle`;
-    const signPushCmd = `packsync-srv sign ${res.filename} --server ${base} --key ~/packsync-signing.key --pub ./packsync-keys.json --push --token-env PACKSYNC_PUSH_TOKEN`;
+    const pubFlag = (STATUS && STATUS.dynamic_keys_active) ? '' : ' --pub ./packsync-keys.json';
+    const signCmd = `packsync-srv sign ${res.filename} --server ${base} --key ~/packsync-signing.key${pubFlag} -o release.psbundle`;
+    const signPushCmd = `packsync-srv sign ${res.filename} --server ${base} --key ~/packsync-signing.key${pubFlag} --push --token-env PACKSYNC_PUSH_TOKEN`;
     box.innerHTML = `
       <div class="alert ok">
         <b>Downloaded <code>${esc(res.filename)}</code></b> (index rev ${res.proposal.index_payload.revision}).

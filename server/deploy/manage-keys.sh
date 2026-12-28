@@ -1,12 +1,14 @@
 #!/usr/bin/env bash
-# manage-keys.sh — Safe offline/host key management for packsync-srv deployments.
+# DEPRECATED: manage-keys.sh — Legacy static packsync-keys.json management helper.
 #
-# Automates inspecting, adding, revoking, rotating, relabeling, backing up, verifying,
-# and applying trusted public keys in packsync-keys.json — including Docker Compose
-# container recreation (--force-recreate) required for single-file :ro,Z bind mounts
-# and post-reload healthcheck verification.
+# Dynamic operational key management has moved natively into packsync (TUF-lite
+# /client/root/* + /client/keys.json with signed OIDC `principals` bindings):
+#   - Initialize Root v1:       packsync-srv root init ... && packsync-srv cosign ... --raw-out packsync-root.json
+#   - Add/rotate/revoke keys:   packsync-srv keyset propose --server https://... ... && packsync-srv cosign ... --push
+#   - Inspect live keys:        /admin -> Client & Keys  or  packsync-srv trust status
 #
-# Never handles or mounts private signing keys; explicitly rejects private key files.
+# This script is retained ONLY for legacy static `packsync-keys.json` transitions and
+# will be removed after migration to PACKSYNC_ROOT_KEYS + /client/keys.json completes.
 
 set -euo pipefail
 
@@ -27,23 +29,27 @@ FORCE=0
 ASSUME_YES=0
 DRY_RUN=0
 
-TMP_DIRS=()
+TMP_ROOT=""
 cleanup() {
-    local d
-    for d in "${TMP_DIRS[@]:-}"; do
-        if [[ -n "$d" && -d "$d" ]]; then
-            rm -rf -- "$d" || true
-        fi
-    done
+    if [[ -n "$TMP_ROOT" && -d "$TMP_ROOT" ]]; then
+        rm -rf -- "$TMP_ROOT" || true
+    fi
     return 0
 }
 trap cleanup EXIT
 
+ensure_tmp_root() {
+    if [[ -z "$TMP_ROOT" ]]; then
+        TMP_ROOT="$(mktemp -d)"
+        chmod 0755 "$TMP_ROOT"
+    fi
+}
+
 make_tmp_dir() {
+    ensure_tmp_root
     local d
-    d="$(mktemp -d)"
+    d="$(mktemp -d "$TMP_ROOT/work.XXXXXX")"
     chmod 0755 "$d"
-    TMP_DIRS+=("$d")
     printf '%s\n' "$d"
 }
 
@@ -149,6 +155,8 @@ done
 CMD="${ARGS[0]}"
 CMD_ARGS=("${ARGS[@]:1}")
 
+warn "DEPRECATED: manage-keys.sh only manages legacy static packsync-keys.json. Use native TUF-lite key management ('packsync-srv keyset propose' + 'packsync-srv cosign --push' or /admin -> Client & Keys) instead."
+ensure_tmp_root
 need_python
 
 KEYS_DIR="$(cd -- "$(dirname -- "$KEYS_FILE")" && pwd)"

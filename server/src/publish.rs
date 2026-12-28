@@ -233,6 +233,19 @@ pub fn validate_expires_days(days: Option<u64>) -> Result<(), String> {
     Ok(())
 }
 
+pub fn validate_min_revisions(
+    min_keys_revision: Option<u64>,
+    min_client_revision: Option<u64>,
+) -> Result<(), String> {
+    if min_keys_revision == Some(0) {
+        return Err("min_keys_revision must be >= 1 (or omitted)".into());
+    }
+    if min_client_revision == Some(0) {
+        return Err("min_client_revision must be >= 1 (or omitted)".into());
+    }
+    Ok(())
+}
+
 pub(crate) fn iso_now_plus_days(days: Option<u64>) -> Result<(String, Option<String>), String> {
     validate_expires_days(days)?;
     let now = Utc::now();
@@ -426,7 +439,10 @@ pub fn run_publish(opts: PublishOptions<'_>) -> Result<(), String> {
                 expires: expires.clone(),
                 files: entries,
                 clean: plan.variants[vn].clean.clone(),
-                min_keys_revision: plan.pack.min_keys_revision,
+                min_keys_revision: {
+                    validate_min_revisions(plan.pack.min_keys_revision, plan.pack.min_client_revision)?;
+                    plan.pack.min_keys_revision
+                },
                 min_client_revision: plan.pack.min_client_revision,
             };
             let payload_bytes = serde_json::to_vec_pretty(&payload)

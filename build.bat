@@ -38,13 +38,22 @@ exit /b 2
 :args_done
 
 cd /d "%~dp0"
-set "GRADLE_ARGS=-q -PjarName=packsync.jar"
-if defined FOLDER_ARG set "GRADLE_ARGS=%GRADLE_ARGS% -Ppack=%FOLDER_ARG%"
-if defined ROOT_ARG set "GRADLE_ARGS=%GRADLE_ARGS% -Proot=%ROOT_ARG%"
-if defined ALLOW_NO_KEYS set "GRADLE_ARGS=%GRADLE_ARGS% %ALLOW_NO_KEYS%"
-if defined ALLOW_LEGACY_KEYS set "GRADLE_ARGS=%GRADLE_ARGS% %ALLOW_LEGACY_KEYS%"
+set "PACK_OPT="
+set "ROOT_OPT="
+if defined FOLDER_ARG set "PACK_OPT=-Ppack=%FOLDER_ARG%"
+if defined ROOT_ARG set "ROOT_OPT=-Proot=%ROOT_ARG%"
 
-call gradlew.bat %GRADLE_ARGS% clean shadowJar || exit /b 1
+if defined PACK_OPT (
+    if defined ROOT_OPT (
+        call gradlew.bat -q -PjarName=packsync.jar "%PACK_OPT%" "%ROOT_OPT%" %ALLOW_NO_KEYS% %ALLOW_LEGACY_KEYS% clean shadowJar || exit /b 1
+    ) else (
+        call gradlew.bat -q -PjarName=packsync.jar "%PACK_OPT%" %ALLOW_NO_KEYS% %ALLOW_LEGACY_KEYS% clean shadowJar || exit /b 1
+    )
+) else if defined ROOT_OPT (
+    call gradlew.bat -q -PjarName=packsync.jar "%ROOT_OPT%" %ALLOW_NO_KEYS% %ALLOW_LEGACY_KEYS% clean shadowJar || exit /b 1
+) else (
+    call gradlew.bat -q -PjarName=packsync.jar %ALLOW_NO_KEYS% %ALLOW_LEGACY_KEYS% clean shadowJar || exit /b 1
+)
 copy /y build\libs\packsync-core.jar packsync-core.jar >nul || exit /b 1
 copy /y build\libs\packsync.jar packsync.jar >nul || exit /b 1
 echo Built %CD%\packsync-core.jar

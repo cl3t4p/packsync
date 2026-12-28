@@ -248,6 +248,8 @@ fn validate_manifest_payload(
         ));
     }
     check_not_expired(m.expires.as_deref(), &format!("{pack}/{variant}"))?;
+    crate::publish::validate_min_revisions(m.min_keys_revision, m.min_client_revision)
+        .map_err(|e| format!("{pack}/{variant}: {e}"))?;
     if m.files.is_empty() && !m.clean.is_empty() {
         return Err(format!("{pack}/{variant}: empty files list with non-empty clean"));
     }
@@ -455,6 +457,41 @@ fn read_zip_entry_opt<R: Read + Seek>(
     }
 }
 
+
+#[derive(Clone)]
+pub enum OwnedTrustPolicy {
+    Dynamic(crate::client_trust::VerifiedKeyset),
+    Static(Vec<HybridPublicKey>),
+}
+
+impl OwnedTrustPolicy {
+    pub fn as_policy(&self) -> TrustPolicy<'_> {
+        match self {
+            OwnedTrustPolicy::Dynamic(ks) => TrustPolicy::Dynamic(ks),
+            OwnedTrustPolicy::Static(keys) => TrustPolicy::Static(keys),
+        }
+    }
+
+    pub fn verify_index(&self, env: &SignedEnvelope) -> Result<(Vec<u8>, String), String> {
+        self.as_policy().verify_index(env, None)
+    }
+
+    pub fn verify_manifest(&self, env: &SignedEnvelope, pack_name: &str) -> Result<(Vec<u8>, String), String> {
+        self.as_policy().verify_manifest(env, pack_name, None)
+    }
+
+    pub fn flat_keys(&self) -> Vec<HybridPublicKey> {
+        match self {
+            OwnedTrustPolicy::Dynamic(ks) => ks
+                .keys
+                .iter()
+                .filter(|(e, _)| e.has_role("pack") || e.has_role("index"))
+                .map(|(_, pk)| pk.clone())
+                .collect(),
+            OwnedTrustPolicy::Static(keys) => keys.clone(),
+        }
+    }
+}
 
 pub enum TrustPolicy<'a> {
     Dynamic(&'a crate::client_trust::VerifiedKeyset),
@@ -1642,13 +1679,25 @@ fn remote_agent() -> ureq::Agent {
 fn verify_remote_envelope(
     env: &SignedEnvelope,
     ctx: &str,
-    trusted_keys: Option<&[HybridPublicKey]>,
+    pack_name: Option<&str>,
+    trusted_policy: Option<&TrustPolicy<'_>>,
     fallback_keys: &[HybridPublicKey],
     what: &str,
 ) -> Result<Vec<u8>, String> {
-    if let Some(keys) = trusted_keys {
-        let (bytes, _kid) = verify_envelope(env, ctx, keys)
-            .map_err(|e| format!("remote {what} signature INVALID against --pub trusted keys: {e}"))?;
+    if let Some(policy) = trusted_policy {
+        let res = match (ctx, pack_name) {
+            (CTX_INDEX, _) => policy.verify_index(env, None),
+            (CTX_MANIFEST, Some(pack)) => policy.verify_manifest(env, pack, None),
+            _ => match policy {
+                TrustPolicy::Static(keys) => verify_envelope(env, ctx, keys),
+                TrustPolicy::Dynamic(ks) => {
+                    let keys: Vec<HybridPublicKey> = ks.keys.iter().map(|(_, pk)| pk.clone()).collect();
+                    verify_envelope(env, ctx, &keys)
+                }
+            },
+        };
+        let (bytes, _kid) = res
+            .map_err(|e| format!("remote {what} signature INVALID against trusted keys/policy: {e}"))?;
         return Ok(bytes);
     }
     if !fallback_keys.is_empty() {
@@ -1656,19 +1705,19 @@ fn verify_remote_envelope(
             .map(|(bytes, _kid)| bytes)
             .map_err(|e| {
                 format!(
-                    "remote {what} signature could not be verified with your local signing key ({e});                      pass --pub packsync-keys.json to verify multi-maintainer releases                      (refusing to merge/sign unverified remote state)"
+                    "remote {what} signature could not be verified with your local signing key ({e});                      run `packsync-srv trust init --server <url>` or pass --pub packsync-keys.json to verify multi-maintainer releases                      (refusing to merge/sign unverified remote state)"
                 )
             });
     }
     Err(format!(
-        "cannot verify remote {what}: no trusted public keys available (pass --pub packsync-keys.json)"
+        "cannot verify remote {what}: no trusted public keys available (run `packsync-srv trust init` or pass --pub packsync-keys.json)"
     ))
 }
 
 fn fetch_remote_index(
     agent: &ureq::Agent,
     server_url: &str,
-    trusted_keys: Option<&[HybridPublicKey]>,
+    trusted_policy: Option<&TrustPolicy<'_>>,
     fallback_keys: &[HybridPublicKey],
     insecure_dev: bool,
 ) -> Result<Option<IndexPayload>, String> {
@@ -1695,7 +1744,7 @@ fn fetch_remote_index(
         .body_mut()
         .read_json()
         .map_err(|e| format!("parse remote index envelope: {e}"))?;
-    let raw = verify_remote_envelope(&env, CTX_INDEX, trusted_keys, fallback_keys, "packs/index.json")?;
+    let raw = verify_remote_envelope(&env, CTX_INDEX, None, trusted_policy, fallback_keys, "packs/index.json")?;
     let idx: IndexPayload =
         serde_json::from_slice(&raw).map_err(|e| format!("parse remote index JSON: {e}"))?;
     validate_index_payload(&idx, insecure_dev || server_url.starts_with("http://127.0.0.1") || server_url.starts_with("http://localhost") || server_url.starts_with("http://[::1]"))?;
@@ -1714,7 +1763,7 @@ fn fetch_remote_manifest(
     server_url: &str,
     pack: &str,
     variant: &str,
-    trusted_keys: Option<&[HybridPublicKey]>,
+    trusted_policy: Option<&TrustPolicy<'_>>,
     fallback_keys: &[HybridPublicKey],
 ) -> Result<Option<ManifestPayload>, String> {
     let url = format!(
@@ -1746,7 +1795,8 @@ fn fetch_remote_manifest(
     let raw = verify_remote_envelope(
         &env,
         CTX_MANIFEST,
-        trusted_keys,
+        Some(pack),
+        trusted_policy,
         fallback_keys,
         &format!("{pack}/{variant} manifest.json"),
     )?;
@@ -1818,7 +1868,7 @@ fn prepare_offline_release(
     public_base_url: &str,
     server_url: Option<&str>,
     signers: &[&HybridKeyPair],
-    trusted_keys: Option<&[HybridPublicKey]>,
+    trusted_policy: Option<&TrustPolicy<'_>>,
     client_jar: Option<&Path>,
     insecure_dev: bool,
     index_expires_days: Option<u64>,
@@ -1835,7 +1885,7 @@ fn prepare_offline_release(
     let agent = remote_agent();
     let fallback_pks = signer_public_keys(signers);
     let remote_index = if let Some(ref srv) = validated_server {
-        fetch_remote_index(&agent, srv, trusted_keys, &fallback_pks, insecure_dev)?
+        fetch_remote_index(&agent, srv, trusted_policy, &fallback_pks, insecure_dev)?
     } else {
         None
     };
@@ -1963,7 +2013,7 @@ fn prepare_offline_release(
             entries.sort_by(|a, b| a.path.cmp(&b.path));
 
             let old_remote = if let Some(ref srv) = validated_server {
-                fetch_remote_manifest(&agent, srv, name, vn, trusted_keys, &fallback_pks)?
+                fetch_remote_manifest(&agent, srv, name, vn, trusted_policy, &fallback_pks)?
             } else {
                 None
             };
@@ -1979,7 +2029,10 @@ fn prepare_offline_release(
                 expires: expires.clone(),
                 files: entries,
                 clean: variants[vn].clean.clone(),
-                min_keys_revision: pack.min_keys_revision,
+                min_keys_revision: {
+                    crate::publish::validate_min_revisions(pack.min_keys_revision, pack.min_client_revision)?;
+                    pack.min_keys_revision
+                },
                 min_client_revision: pack.min_client_revision,
             };
             let payload_bytes = serde_json::to_vec_pretty(&payload)
@@ -2095,7 +2148,7 @@ pub struct BundleOptions<'a> {
     pub server_url: Option<String>,
     pub token: Option<String>,
     pub signers: Vec<&'a HybridKeyPair>,
-    pub trusted_keys: Option<Vec<HybridPublicKey>>,
+    pub trusted_policy: Option<OwnedTrustPolicy>,
     pub client_jar: Option<PathBuf>,
     pub insecure_dev: bool,
     pub index_expires_days: Option<u64>,
@@ -2107,7 +2160,7 @@ pub fn run_bundle(opts: BundleOptions<'_>) -> Result<(), String> {
         &opts.public_base_url,
         opts.server_url.as_deref(),
         &opts.signers,
-        opts.trusted_keys.as_deref(),
+        opts.trusted_policy.as_ref().map(OwnedTrustPolicy::as_policy).as_ref(),
         opts.client_jar.as_deref(),
         opts.insecure_dev,
         opts.index_expires_days,
@@ -2206,7 +2259,7 @@ pub fn run_bundle_unpublish(
     server_url: &str,
     out: &Path,
     signers: &[&HybridKeyPair],
-    trusted_keys: Option<&[HybridPublicKey]>,
+    trusted_policy: Option<&TrustPolicy<'_>>,
     insecure_dev: bool,
 ) -> Result<(), String> {
     if !is_valid_pack_name(pack_name) {
@@ -2215,7 +2268,7 @@ pub fn run_bundle_unpublish(
     let public_url = validate_public_base_url(server_url, insecure_dev)?;
     let agent = remote_agent();
     let fallback_pks = signer_public_keys(signers);
-    let mut idx = fetch_remote_index(&agent, &public_url, trusted_keys, &fallback_pks, insecure_dev)?
+    let mut idx = fetch_remote_index(&agent, &public_url, trusted_policy, &fallback_pks, insecure_dev)?
         .ok_or_else(|| "remote server has no packs/index.json".to_string())?;
     let before = idx.packs.len();
     idx.packs.retain(|p| p.name != pack_name);
@@ -2257,7 +2310,7 @@ pub struct PushOptions<'a> {
     pub public_base_url: Option<String>,
     pub token: String,
     pub signers: Vec<&'a HybridKeyPair>,
-    pub trusted_keys: Option<Vec<HybridPublicKey>>,
+    pub trusted_policy: Option<OwnedTrustPolicy>,
     pub insecure_dev: bool,
     pub index_expires_days: Option<u64>,
 }
@@ -2273,7 +2326,7 @@ pub fn run_push(opts: PushOptions<'_>) -> Result<(), String> {
         base,
         Some(&server_url),
         &opts.signers,
-        opts.trusted_keys.as_deref(),
+        opts.trusted_policy.as_ref().map(OwnedTrustPolicy::as_policy).as_ref(),
         None,
         opts.insecure_dev,
         opts.index_expires_days,
@@ -2369,7 +2422,7 @@ pub fn run_push_unpublish(
     server_url: &str,
     token: &str,
     signers: &[&HybridKeyPair],
-    trusted_keys: Option<&[HybridPublicKey]>,
+    trusted_policy: Option<&TrustPolicy<'_>>,
     insecure_dev: bool,
 ) -> Result<(), String> {
     if !is_valid_pack_name(pack_name) {
@@ -2378,7 +2431,7 @@ pub fn run_push_unpublish(
     let srv = validate_public_base_url(server_url, insecure_dev)?;
     let agent = remote_agent();
     let fallback_pks = signer_public_keys(signers);
-    let mut idx = fetch_remote_index(&agent, &srv, trusted_keys, &fallback_pks, insecure_dev)?
+    let mut idx = fetch_remote_index(&agent, &srv, trusted_policy, &fallback_pks, insecure_dev)?
         .ok_or_else(|| "remote server has no packs/index.json".to_string())?;
     let before = idx.packs.len();
     idx.packs.retain(|p| p.name != pack_name);
@@ -2797,5 +2850,102 @@ mod tests {
         };
         assert!(validate_index_payload(&idx, false).is_err());
         assert!(validate_index_payload(&idx, true).is_ok());
+    }
+
+    #[test]
+    fn manifest_rejects_zero_freeze_pins_and_owned_policy_enforces_roles() {
+        let mf = ManifestPayload {
+            schema: 2,
+            pack: "demo".into(),
+            variant: "full".into(),
+            revision: 1,
+            generated: "2026-12-28T00:00:00Z".into(),
+            expires: None,
+            files: vec![],
+            clean: vec![],
+            min_keys_revision: Some(0),
+            min_client_revision: None,
+        };
+        let err = validate_manifest_payload("demo", "full", &mf, None, false).unwrap_err();
+        assert!(err.contains("min_keys_revision"), "got: {err}");
+
+        let mf2 = ManifestPayload {
+            min_keys_revision: None,
+            min_client_revision: Some(0),
+            ..mf
+        };
+        let err2 = validate_manifest_payload("demo", "full", &mf2, None, false).unwrap_err();
+        assert!(err2.contains("min_client_revision"), "got: {err2}");
+
+        // Verify OwnedTrustPolicy::Dynamic rejects a pack-only key signing index.json or wrong pack
+        let op_pack_only = HybridKeyPair::generate(Some("side-only".into())).unwrap();
+        let op_admin = HybridKeyPair::generate(Some("admin".into())).unwrap();
+        let ks = crate::client_trust::VerifiedKeyset {
+            payload: crate::client_trust::OperationalKeysetPayload {
+                schema: 1,
+                revision: 1,
+                origin: "https://packs.example.com".into(),
+                generated: "2026-12-28T00:00:00Z".into(),
+                expires: (Utc::now() + chrono::Duration::days(30)).to_rfc3339_opts(SecondsFormat::Secs, true),
+                thresholds: crate::client_trust::RoleThresholds { client: 1, pack: 1, index: 1 },
+                keys: vec![
+                    crate::client_trust::OperationalKeyEntry {
+                        key_id: op_pack_only.key_id.clone(),
+                        alg: "ed25519+ml-dsa-87".into(),
+                        label: op_pack_only.label.clone(),
+                        roles: vec!["pack".into()],
+                        packs: Some(vec!["side-pack".into()]),
+                        principals: None,
+                        ed25519: op_pack_only.public_entry().ed25519,
+                        ml_dsa_87: op_pack_only.public_entry().ml_dsa_87,
+                    },
+                    crate::client_trust::OperationalKeyEntry {
+                        key_id: op_admin.key_id.clone(),
+                        alg: "ed25519+ml-dsa-87".into(),
+                        label: op_admin.label.clone(),
+                        roles: vec!["client".into(), "pack".into(), "index".into()],
+                        packs: None,
+                        principals: None,
+                        ed25519: op_admin.public_entry().ed25519,
+                        ml_dsa_87: op_admin.public_entry().ml_dsa_87,
+                    },
+                ],
+            },
+            keys: vec![
+                (
+                    crate::client_trust::OperationalKeyEntry {
+                        key_id: op_pack_only.key_id.clone(),
+                        alg: "ed25519+ml-dsa-87".into(),
+                        label: op_pack_only.label.clone(),
+                        roles: vec!["pack".into()],
+                        packs: Some(vec!["side-pack".into()]),
+                        principals: None,
+                        ed25519: op_pack_only.public_entry().ed25519,
+                        ml_dsa_87: op_pack_only.public_entry().ml_dsa_87,
+                    },
+                    op_pack_only.to_public().unwrap(),
+                ),
+                (
+                    crate::client_trust::OperationalKeyEntry {
+                        key_id: op_admin.key_id.clone(),
+                        alg: "ed25519+ml-dsa-87".into(),
+                        label: op_admin.label.clone(),
+                        roles: vec!["client".into(), "pack".into(), "index".into()],
+                        packs: None,
+                        principals: None,
+                        ed25519: op_admin.public_entry().ed25519,
+                        ml_dsa_87: op_admin.public_entry().ml_dsa_87,
+                    },
+                    op_admin.to_public().unwrap(),
+                ),
+            ],
+            signers: vec![],
+        };
+        let owned = OwnedTrustPolicy::Dynamic(ks);
+        let forged_idx = sign_envelope(b"{}", CTX_INDEX, &[&op_pack_only]).unwrap();
+        assert!(owned.verify_index(&forged_idx).is_err(), "pack-only key must not verify index.json");
+        let forged_other_pack = sign_envelope(b"{}", CTX_MANIFEST, &[&op_pack_only]).unwrap();
+        assert!(owned.verify_manifest(&forged_other_pack, "main-pack").is_err(), "side-pack key must not verify main-pack");
+        assert!(owned.verify_manifest(&forged_other_pack, "side-pack").is_ok());
     }
 }

@@ -112,14 +112,22 @@ cd server && cargo build --release
 # binary: server/target/release/packsync-srv
 ```
 
-### 1) Generate offline signing keys (keep private key OFF the web server!)
+### 1) Initialize offline Root & operational signing keys (keep private keys OFF the web server!)
 
 ```sh
-packsync-srv keygen --out ~/keys/packsync-signing.key --pub-out ./packsync-keys.json --label "2026-primary"
+# Each maintainer generates a cold Root keypair and a daily operational keypair:
+packsync-srv keygen --out ~/keys/m1-root.key --pub-out ./m1-root.pub.json --label "m1-root"
+packsync-srv keygen --out ~/keys/m1-op.key   --pub-out ./m1-op.pub.json   --label "m1-op"
+
+# Assemble and 2-of-3 co-sign Root v1, exporting the fully signed packsync-root.json trust anchor:
+packsync-srv root init --origin https://packs.example.com --threshold 2 \
+  --pub ./m2-root.pub.json --pub ./m3-root.pub.json --key ~/keys/m1-root.key -o root-v1.psproposal
+packsync-srv cosign root-v1.psproposal --key ~/keys/m2-root.key --raw-out ./packsync-root.json
 ```
 
-- `packsync-signing.key` is created with mode `0600` and encrypted with **Argon2id + AES-256-GCM**.
-- Bake `packsync-keys.json` into `packsync.jar` using `./build.sh` (or `./build.sh <cfg-dir>`).
+- Private keys (`*.key`) are created with mode `0600` and encrypted with **Argon2id + AES-256-GCM**.
+- Bake `packsync-root.json` into `packsync.jar` using `./build.sh --root ./packsync-root.json` (and mount it read-only on the server as `PACKSYNC_ROOT_KEYS=/config/packsync-root.json`).
+- Authorize, rotate, or revoke daily operational keys remotely via 2-of-3 Root-signed `/client/keys.json` proposals (`packsync-srv keyset propose` + `packsync-srv cosign`) — see `SELF_UPDATE_SPEC.md` for full details.
 
 ### 2) Publish packs
 
@@ -133,7 +141,7 @@ packsync-srv publish ./packs-src/* \
 
 Useful flags & subcommands:
 - `publish --dry-run` — run all validations, Fabric/Quilt client-only & Jar-in-Jar dependency checks, and print per-variant diffs without writing.
-- `verify --data ./data --pub ./packsync-keys.json` — re-hash every blob on disk and cryptographically verify every manifest and `index.json`.
+- `verify --data ./data --root-keys ./packsync-root.json` — re-hash every blob on disk and cryptographically verify Root chain, `/client/keys.json`, `/client/release.json`, every manifest, and `index.json` (with role and per-pack scope enforcement).
 - `resign --data ./data --key <key> [--extra-key <new-key>] [--expires-days N]` — bump revisions, rotate keys, or extend expiry.
 - `unpublish <pack> --data ./data --key <key>` — remove an entire pack and re-sign `index.json`.
 - `gc --data ./data --grace-secs 86400 [--dry-run]` — safely delete blobs unreferenced for at least `--grace-secs` (minimum enforced floor: `3600` seconds).
@@ -163,10 +171,10 @@ python3 server/tests/run_acceptance.py
 
 `packsync-srv serve` includes an embedded dark-mode Admin Web UI (`/admin`) protected by **Authentik OIDC (Authorization Code + PKCE S256 + JWKS JWT verification + required group enforcement)**.
 
-- **Zero private keys on the server:** the server only loads the public `packsync-keys.json` (`--pub` / `PACKSYNC_PUB_KEYS`) and rejects any upload whose `Ed25519 + ML-DSA-87` signature, blob SHA-256, scope, or monotonic revision check fails.
-- **Multiple maintainers with separate keys:** add each friend's public key entry to `packsync-keys.json` (`keygen --append-pub`) and add them to your Authentik group (`OIDC_REQUIRED_GROUP`). Optionally set `PACKSYNC_KEY_BINDINGS="user1=key_id1,user2=key_id2"` to enforce that each user can only push releases signed with their own key.
-- **Two offline-signed publishing flows:**
-  1. **Web UI drag-and-drop:** run `packsync-srv bundle ./packs-src/my-pack --base-url https://... --server https://... --key ~/my.key --pub ./packsync-keys.json -o release.psbundle` locally, then drop `release.psbundle` in `/admin` for live cryptographic + diff preview and one-click publish.
-  2. **Direct CLI push:** mint a short-lived scoped `pst_...` token in `/admin` and run `packsync-srv push ./packs-src/my-pack --server https://... --key ~/my.key --pub ./packsync-keys.json --token-env PACKSYNC_PUSH_TOKEN` (skips blobs already on the server, streams missing blobs, commits signed manifests & `index.json` atomically).
+- **Zero private keys on the server:** the server mounts only the public `packsync-root.json` (`--root-keys` / `PACKSYNC_ROOT_KEYS`, required in production) and verifies operational keys dynamically via Root-signed `/client/keys.json`, rejecting any upload whose `Ed25519 + ML-DSA-87` signature, role/pack scope, expiry, blob SHA-256, or monotonic revision check fails.
+- **Multiple maintainers with native dynamic key management:** authorize each maintainer's operational key and Authentik `sub:` directly inside signed `/client/keys.json` (`packsync-srv keyset propose --add <pub.json> --principal sub:<authentik_sub> ...` + 2-of-3 Root `cosign`) and add them to your Authentik group (`OIDC_REQUIRED_GROUP`). Legacy static `packsync-keys.json`, `PACKSYNC_KEY_BINDINGS`, and `server/deploy/manage-keys.sh` are deprecated.
+- **Verified local trust cache & two offline-signed publishing flows:** run `packsync-srv trust init --server https://... --root-keys ./packsync-root.json` once per workstation, then:
+  1. **Web UI drag-and-drop:** run `packsync-srv bundle ./packs-src/my-pack --base-url https://... --server https://... --key ~/my-op.key -o release.psbundle` (or `packsync-srv sign ...`) locally, then drop `release.psbundle` in `/admin` for live cryptographic + diff preview and one-click publish.
+  2. **Direct CLI push:** mint a short-lived scoped `pst_...` token (`pack-publish`, `client-release`, or `trust-admin`) in `/admin` and run `packsync-srv push ./packs-src/my-pack --server https://... --key ~/my-op.key --token-env PACKSYNC_PUSH_TOKEN` (skips blobs already on the server, streams missing blobs, commits signed manifests & `index.json` atomically).
 
 See [`server/deploy/AUTHENTIK.md`](server/deploy/AUTHENTIK.md) for complete Authentik + Nginx + Docker setup.

@@ -1,6 +1,6 @@
 services:
   # packsync-srv: public read-only pack endpoints + Authentik OIDC Admin UI (/admin) & zero-key upload API.
-  # Never mount private signing keys into this container — only mount public packsync-keys.json read-only (:ro,Z)!
+  # Never mount private signing keys into this container — only mount public packsync-root.json read-only (:ro,Z)!
   #
   # Pomni host prep (Rocky Linux 10.2, SELinux enforcing, firewalld):
   #   1. Own the bind-mounted data directory as distroless nonroot (UID/GID 65532):

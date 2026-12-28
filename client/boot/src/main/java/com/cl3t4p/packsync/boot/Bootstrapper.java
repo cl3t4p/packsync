@@ -100,8 +100,15 @@ public final class Bootstrapper {
                 : System.getProperty("packsync.url");
         String origin = deriveOrigin(rawUrl);
 
-        PreparedBoot prep = prepare(normGame, coreDir, origin, true, true);
-        executeCandidates(prep, normGame, selfJar, agentArgs, null, true);
+        ensureCoreDirReady(normGame, coreDir);
+        Path lockPath = coreDir.resolve(".boot.lock");
+        assertNoSymlinkUnderRoot(normGame, lockPath);
+        try (FileChannel bootLock = openBootLock(lockPath)) {
+            PreparedBoot prep = prepareLocked(normGame, coreDir, origin, true, true);
+            executeCandidates(prep, normGame, selfJar, agentArgs, null, true, bootLock != null);
+        } catch (IOException e) {
+            throw new BootSecurityException("Failed to release core cache lock: " + e.getMessage(), e);
+        }
     }
 
     /** Runs CLI/GUI installer mode ({@code java -jar packsync.jar ...}). */
@@ -115,7 +122,7 @@ public final class Bootstrapper {
         boolean requireVerifiedKeys = !localOnly && (origin != null || isOnlineCliCommand(args));
 
         PreparedBoot prep = prepare(normCache, coreDir, origin, requireVerifiedKeys, !localOnly);
-        return executeCandidates(prep, normCache, selfJar, null, args, false);
+        return executeCandidates(prep, normCache, selfJar, null, args, false, false);
     }
 
     private static boolean isOnlineCliCommand(String[] args) {
@@ -139,13 +146,7 @@ public final class Bootstrapper {
             String baselineSha256
     ) {}
 
-    private static PreparedBoot prepare(
-            Path guardRoot,
-            Path coreDir,
-            String origin,
-            boolean requireVerifiedKeys,
-            boolean allowOnlineCheck
-    ) throws BootSecurityException {
+    private static void ensureCoreDirReady(Path guardRoot, Path coreDir) throws BootSecurityException {
         try {
             assertNoSymlinkUnderRoot(guardRoot, coreDir);
             Files.createDirectories(coreDir);
@@ -155,13 +156,47 @@ public final class Bootstrapper {
         } catch (IOException e) {
             throw new BootSecurityException("Cannot create core cache directory " + coreDir + ": " + e.getMessage(), e);
         }
+    }
 
+    private static PreparedBoot prepare(
+            Path guardRoot,
+            Path coreDir,
+            String origin,
+            boolean requireVerifiedKeys,
+            boolean allowOnlineCheck
+    ) throws BootSecurityException {
+        ensureCoreDirReady(guardRoot, coreDir);
         Path lockPath = coreDir.resolve(".boot.lock");
         assertNoSymlinkUnderRoot(guardRoot, lockPath);
         try (FileChannel lockChannel = openBootLock(lockPath)) {
             return prepareLocked(guardRoot, coreDir, origin, requireVerifiedKeys, allowOnlineCheck);
         } catch (IOException e) {
             throw new BootSecurityException("Failed to release core cache lock: " + e.getMessage(), e);
+        }
+    }
+
+    /**
+     * Attempts a non-blocking exclusive OS lock on {@code .trying.lock}.
+     * Returns an open channel holding the lock, or {@code null} if another live process currently holds it.
+     */
+    private static FileChannel tryAcquireTryingLock(Path guardRoot, Path coreDir) throws BootSecurityException {
+        Path lockPath = coreDir.resolve(".trying.lock");
+        assertNoSymlinkUnderRoot(guardRoot, lockPath);
+        try {
+            FileChannel ch = FileChannel.open(lockPath, StandardOpenOption.CREATE, StandardOpenOption.WRITE);
+            try {
+                if (ch.tryLock() != null) {
+                    return ch;
+                }
+                ch.close();
+                return null;
+            } catch (OverlappingFileLockException | IOException e) {
+                try { ch.close(); } catch (IOException ignored) {}
+                return null;
+            }
+        } catch (IOException e) {
+            BootLog.warn("Could not open trying lock " + lockPath + ": " + e.getMessage());
+            return null;
         }
     }
 
@@ -190,21 +225,29 @@ public final class Bootstrapper {
             boolean allowOnlineCheck
     ) throws BootSecurityException {
         CoreState state = loadState(guardRoot, coreDir);
-        // 1. Crash-loop detection: if trying.json exists from a hard crash on previous launch, blacklist its SHA-256
+        // 1. Crash-loop detection: if trying.json exists AND .trying.lock is NOT held by a live sibling process,
+        // the previous launch crashed hard before finishing — blacklist its SHA-256.
         Path tryingFile = coreDir.resolve("trying.json");
         assertNoSymlinkUnderRoot(guardRoot, tryingFile);
         if (Files.isRegularFile(tryingFile, LinkOption.NOFOLLOW_LINKS)) {
-            try {
-                Map<String, Object> tm = BootJson.parseObjectStrict(Files.readString(tryingFile, StandardCharsets.UTF_8));
-                if (tm.get("sha256") instanceof String crashedSha && crashedSha.matches("[0-9a-f]{64}")) {
-                    BootLog.warn("Detected unfinished trying.json from previous hard crash; blacklisting core " + crashedSha);
-                    state.failedSha256s.add(crashedSha);
-                    saveState(guardRoot, coreDir, state);
+            try (FileChannel probeLock = tryAcquireTryingLock(guardRoot, coreDir)) {
+                if (probeLock != null) {
+                    try {
+                        Map<String, Object> tm = BootJson.parseObjectStrict(Files.readString(tryingFile, StandardCharsets.UTF_8));
+                        if (tm.get("sha256") instanceof String crashedSha && crashedSha.matches("[0-9a-f]{64}")) {
+                            BootLog.warn("Detected unfinished trying.json from previous hard crash; blacklisting core " + crashedSha);
+                            state.failedSha256s.add(crashedSha);
+                            saveState(guardRoot, coreDir, state);
+                        }
+                    } catch (Exception e) {
+                        BootLog.warn("Ignoring unreadable trying.json: " + e.getMessage());
+                    }
+                    try { Files.deleteIfExists(tryingFile); } catch (IOException ignored) {}
+                } else {
+                    BootLog.info("Another live packsync process is currently testing a core candidate; preserving trying.json");
                 }
-            } catch (Exception e) {
-                BootLog.warn("Ignoring unreadable trying.json: " + e.getMessage());
+            } catch (IOException ignored) {
             }
-            try { Files.deleteIfExists(tryingFile); } catch (IOException ignored) {}
         }
 
         // 2. Load pinned initial root (if configured)
@@ -383,7 +426,8 @@ public final class Bootstrapper {
             Path selfJar,
             String agentArgs,
             String[] cliArgs,
-            boolean isAgent
+            boolean isAgent,
+            boolean bootLockHeld
     ) throws BootSecurityException, CoreSecurityAbort, CoreLaunchCancelled {
         List<Candidate> candidates = new ArrayList<>();
         Set<String> addedShas = new LinkedHashSet<>();
@@ -444,18 +488,24 @@ public final class Bootstrapper {
                 continue;
             }
 
-            // Write trying.json (fsynced) if testing an unproven core
+            // Write trying.json (fsynced) under an OS advisory lock (.trying.lock) if testing an unproven core.
+            // If another live process already holds .trying.lock, skip touching trying.json so we don't clobber it.
             Path tryingFile = prep.coreDir.resolve("trying.json");
+            FileChannel tryingLock = null;
             boolean wroteTrying = false;
             if (!cand.sha256.equals(prep.state.lastGoodSha256)) {
-                try {
-                    Map<String, Object> tm = new LinkedHashMap<>();
-                    tm.put("sha256", cand.sha256);
-                    tm.put("started", Instant.now().toString());
-                    BootHttp.atomicWrite(tryingFile, BootJson.write(tm).getBytes(StandardCharsets.UTF_8));
-                    wroteTrying = true;
-                } catch (IOException e) {
-                    BootLog.warn("Could not write trying.json: " + e.getMessage());
+                tryingLock = tryAcquireTryingLock(prep.rootGuardDir, prep.coreDir);
+                if (tryingLock != null) {
+                    try {
+                        Map<String, Object> tm = new LinkedHashMap<>();
+                        tm.put("sha256", cand.sha256);
+                        tm.put("pid", ProcessHandle.current().pid());
+                        tm.put("started", Instant.now().toString());
+                        BootHttp.atomicWrite(tryingFile, BootJson.write(tm).getBytes(StandardCharsets.UTF_8));
+                        wroteTrying = true;
+                    } catch (IOException e) {
+                        BootLog.warn("Could not write trying.json: " + e.getMessage());
+                    }
                 }
             }
 
@@ -485,38 +535,38 @@ public final class Bootstrapper {
                     exitCode = entry.runMain(cliArgs != null ? cliArgs : new String[0], ctx);
                 }
 
-                // Clean return -> clear trying.json, promote to last_good, prune stale JARs
+                // Clean return -> clear trying.json, promote to last_good, merge+save state under lock, prune stale JARs
                 if (wroteTrying) {
                     try { Files.deleteIfExists(tryingFile); } catch (IOException ignored) {}
+                    wroteTrying = false;
+                }
+                if (tryingLock != null) {
+                    try { tryingLock.close(); } catch (IOException ignored) {}
+                    tryingLock = null;
                 }
                 prep.state.lastGoodSha256 = cand.sha256;
                 prep.state.lastGoodClientRevision = cand.clientRevision;
-                try {
-                    saveState(prep.rootGuardDir, prep.coreDir, prep.state);
-                } catch (IOException ignored) {}
-                pruneOldCoreJars(prep.coreDir, prep.state.currentSha256, prep.state.lastGoodSha256, prep.baselineSha256);
+                persistPostRunState(prep, bootLockHeld, true, cand.sha256, cand.clientRevision);
                 return exitCode;
             } catch (CoreLaunchCancelled cancel) {
                 // Clean user cancel or required-sync offline abort: clear trying.json WITHOUT blacklisting the core!
-                if (wroteTrying) {
-                    try { Files.deleteIfExists(tryingFile); } catch (IOException ignored) {}
-                }
                 throw cancel;
             } catch (CoreSecurityAbort secAbort) {
                 // Fail-closed security violation from core: NEVER fall back to an older core!
-                if (wroteTrying) {
-                    try { Files.deleteIfExists(tryingFile); } catch (IOException ignored) {}
-                }
                 throw secAbort;
             } catch (Throwable t) {
                 BootLog.error("Core candidate '" + cand.label + "' (" + cand.sha256 + ") failed; falling back", t);
                 lastError = t;
+                if (!cand.isBaseline) {
+                    prep.state.failedSha256s.add(cand.sha256);
+                    persistPostRunState(prep, bootLockHeld, false, cand.sha256, cand.clientRevision);
+                }
+            } finally {
                 if (wroteTrying) {
                     try { Files.deleteIfExists(tryingFile); } catch (IOException ignored) {}
                 }
-                if (!cand.isBaseline) {
-                    prep.state.failedSha256s.add(cand.sha256);
-                    try { saveState(prep.rootGuardDir, prep.coreDir, prep.state); } catch (IOException ignored) {}
+                if (tryingLock != null) {
+                    try { tryingLock.close(); } catch (IOException ignored) {}
                 }
             }
         }
@@ -592,11 +642,63 @@ public final class Bootstrapper {
         BootHttp.atomicWrite(currentFile, bytes);
     }
 
+    private static void persistPostRunState(
+            PreparedBoot prep,
+            boolean bootLockHeld,
+            boolean succeeded,
+            String candidateSha,
+            long candidateRev
+    ) {
+        Runnable action = () -> {
+            try {
+                CoreState merged = loadState(prep.rootGuardDir, prep.coreDir);
+                if (merged.origin == null) merged.origin = prep.state.origin;
+                merged.rootVersion = Math.max(merged.rootVersion, prep.state.rootVersion);
+                merged.keysRevision = Math.max(merged.keysRevision, prep.state.keysRevision);
+                if (prep.state.clientRevision >= merged.clientRevision && prep.state.currentSha256 != null) {
+                    merged.clientRevision = prep.state.clientRevision;
+                    merged.currentSha256 = prep.state.currentSha256;
+                }
+                merged.failedSha256s.addAll(prep.state.failedSha256s);
+                if (succeeded) {
+                    merged.lastGoodSha256 = candidateSha;
+                    merged.lastGoodClientRevision = candidateRev;
+                } else {
+                    merged.failedSha256s.add(candidateSha);
+                }
+                saveState(prep.rootGuardDir, prep.coreDir, merged);
+                if (succeeded) {
+                    pruneOldCoreJars(prep.coreDir, merged.currentSha256, merged.lastGoodSha256, prep.baselineSha256);
+                }
+            } catch (Exception ignored) {
+            }
+        };
+        if (bootLockHeld) {
+            action.run();
+            return;
+        }
+        Path lockPath = prep.coreDir.resolve(".boot.lock");
+        try (FileChannel ch = openBootLock(lockPath)) {
+            action.run();
+        } catch (IOException ignored) {
+        }
+    }
+
     private static void pruneOldCoreJars(Path coreDir, String currentSha, String lastGoodSha, String baselineSha) {
         Set<String> keep = new LinkedHashSet<>();
         if (currentSha != null) keep.add(currentSha + ".jar");
         if (lastGoodSha != null) keep.add(lastGoodSha + ".jar");
         if (baselineSha != null) keep.add(baselineSha + ".jar");
+        Path tryingFile = coreDir.resolve("trying.json");
+        if (Files.isRegularFile(tryingFile, LinkOption.NOFOLLOW_LINKS)) {
+            try {
+                Map<String, Object> tm = BootJson.parseObjectStrict(Files.readString(tryingFile, StandardCharsets.UTF_8));
+                if (tm.get("sha256") instanceof String activeSha && activeSha.matches("[0-9a-f]{64}")) {
+                    keep.add(activeSha + ".jar");
+                }
+            } catch (Exception ignored) {
+            }
+        }
         try (DirectoryStream<Path> ds = Files.newDirectoryStream(coreDir, "*.jar")) {
             for (Path p : ds) {
                 String name = p.getFileName().toString();

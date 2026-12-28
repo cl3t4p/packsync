@@ -37,8 +37,23 @@ public final class Main {
 
     private static String extractServerHint(String[] args) {
         if (args != null && args.length >= 2) {
-            if (("install".equals(args[0]) || "sync".equals(args[0])) && !args[1].startsWith("-")) {
+            if ("sync".equals(args[0]) && !args[1].startsWith("-")) {
                 return args[1];
+            }
+            if ("install".equals(args[0])) {
+                for (int i = 1; i < args.length; i++) {
+                    String a = args[i];
+                    if ("--prism".equals(a) || "--vanilla".equals(a) || "--no-sync".equals(a)) {
+                        continue;
+                    }
+                    if (a.startsWith("--")) {
+                        i++; // skip value for option like --pack, --variant, --memory, --game-dir, etc.
+                        continue;
+                    }
+                    if (!a.startsWith("-")) {
+                        return a;
+                    }
+                }
             }
         }
         return Bootstrapper.embeddedServerUrl();

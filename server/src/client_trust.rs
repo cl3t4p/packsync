@@ -1532,7 +1532,11 @@ pub fn preview_client_proposal(
                 .err()
             };
 
-            let blob_on_disk = data_dir.join("blobs").join(&next.sha256).is_file();
+            let sha_valid = SHA256_RE.is_match(&next.sha256);
+            if !sha_valid && validation_error.is_none() {
+                validation_error = Some(format!("invalid client release sha256 '{}'", next.sha256));
+            }
+            let blob_on_disk = sha_valid && data_dir.join("blobs").join(&next.sha256).is_file();
             let blob_embedded = prop.core_jar_b64.is_some();
             if validation_error.is_none() && !blob_on_disk && !blob_embedded {
                 validation_error = Some(format!(
@@ -2167,6 +2171,7 @@ pub fn sync_remote_trust(opts: &TrustSyncOptions) -> Result<SyncedRemoteTrust, S
 
     let mut current_root = load_cached_root_chain(&cache_dir, &origin, opts.insecure_dev)?;
 
+    let mut pending_higher_pinned: Option<(PathBuf, VerifiedRoot)> = None;
     if let Some(ref rk_path) = opts.root_keys {
         let pinned = load_pinned_root_file(rk_path, opts.insecure_dev)?;
         normalize_and_check_origin(&pinned.payload.origin, Some(&origin), opts.insecure_dev)?;
@@ -2190,6 +2195,9 @@ pub fn sync_remote_trust(opts: &TrustSyncOptions) -> Result<SyncedRemoteTrust, S
                     ));
                 }
             } else {
+                // Cached Root is older than provided --root-keys; defer continuity verification until after
+                // sequential online chaining so conflicting higher-version pins are never silently ignored.
+                pending_higher_pinned = Some((rk_path.clone(), pinned.clone()));
                 None
             };
             if let Some(ref anchor) = anchor_to_check {
@@ -2284,6 +2292,37 @@ pub fn sync_remote_trust(opts: &TrustSyncOptions) -> Result<SyncedRemoteTrust, S
             .map_err(|e| format!("SECURITY ERROR: remote {url} failed verification: {e}"))?;
         persist_cached_root(&cache_dir, &origin, &next_root)?;
         root = next_root;
+    }
+
+    if let Some((rk_path, pinned)) = pending_higher_pinned {
+        if root.payload.version < pinned.payload.version {
+            return Err(format!(
+                "SECURITY ERROR: provided --root-keys ({}) is at Root v{}, but verified chain for '{origin}' only reached v{} (cannot prove continuity)",
+                rk_path.display(),
+                pinned.payload.version,
+                root.payload.version
+            ));
+        }
+        let step_path = cache_dir
+            .join("roots")
+            .join(format!("{}.json", pinned.payload.version));
+        let anchor = if root.payload.version == pinned.payload.version {
+            root.clone()
+        } else {
+            let raw_step = fs::read_to_string(&step_path)
+                .map_err(|e| format!("read {}: {e}", step_path.display()))?;
+            parse_pinned_root(&raw_step, opts.insecure_dev)?
+        };
+        let existing_ids: BTreeSet<&str> = anchor.keys.iter().map(|k| k.key_id.as_str()).collect();
+        let pinned_ids: BTreeSet<&str> = pinned.keys.iter().map(|k| k.key_id.as_str()).collect();
+        if existing_ids != pinned_ids || anchor.payload.threshold != pinned.payload.threshold {
+            return Err(format!(
+                "SECURITY ERROR: provided --root-keys ({}) conflicts with verified Root v{} for '{origin}' in {}",
+                rk_path.display(),
+                anchor.payload.version,
+                cache_dir.display()
+            ));
+        }
     }
 
     // Load cached keyset revision for monotonic anti-rollback
@@ -2656,8 +2695,21 @@ pub fn run_root_init(opts: RootInitOptions<'_>) -> Result<(), String> {
         core_jar_b64: None,
     };
     atomic_write_json(&opts.out, &proposal)?;
-    if let Some(raw_out) = opts.raw_envelope_out {
-        atomic_write_json(&raw_out, &env)?;
+    if let Some(ref raw_out) = opts.raw_envelope_out {
+        atomic_write_json(raw_out, &env)?;
+        if env.signatures.len() < payload.threshold {
+            eprintln!(
+                "NOTE: {} currently has {}/{} signature(s) and is NOT ready as PACKSYNC_ROOT_KEYS or --root yet.",
+                raw_out.display(),
+                env.signatures.len(),
+                payload.threshold
+            );
+            eprintln!(
+                "      After co-signing, export the fully signed trust anchor with: packsync-srv cosign {} --key <other-root.key> --raw-out {}",
+                opts.out.display(),
+                raw_out.display()
+            );
+        }
     }
     println!(
         "Created Root v1 proposal {} ({} key(s), threshold {}, {}/{} signature(s))",
@@ -3105,6 +3157,7 @@ pub fn run_client_propose(opts: ClientProposeOptions<'_>) -> Result<(), String> 
 pub struct CosignOptions<'a> {
     pub input: PathBuf,
     pub out: Option<PathBuf>,
+    pub raw_envelope_out: Option<PathBuf>,
     pub signer: &'a HybridKeyPair,
     pub push: bool,
     pub server: Option<String>,
@@ -3185,8 +3238,24 @@ pub fn run_cosign(opts: CosignOptions<'_>) -> Result<(), String> {
         "root" => {
             let next: RootPayload = serde_json::from_slice(&payload_bytes)
                 .map_err(|e| format!("parse root payload: {e}"))?;
-            let next_pks = validate_root_payload(&next, None, opts.insecure_dev)?;
+            let exp_origin = synced.as_ref().map(|s| s.origin.as_str());
+            let next_pks = validate_root_payload(&next, exp_origin, opts.insecure_dev)?;
             let prev = synced.as_ref().and_then(|s| s.root.as_ref());
+            if let Some(p) = prev {
+                if next.version != p.payload.version + 1 {
+                    return Err(format!(
+                        "SECURITY ERROR: root proposal version is v{}, expected sequential v{} (server is at v{})",
+                        next.version,
+                        p.payload.version + 1,
+                        p.payload.version
+                    ));
+                }
+            } else if synced.is_some() && next.version != 1 {
+                return Err(format!(
+                    "SECURITY ERROR: root proposal version is v{}, expected v1 for initial bootstrap",
+                    next.version
+                ));
+            }
             let mut verify_pool = next_pks.clone();
             if let Some(p) = prev {
                 for pk in &p.keys {
@@ -3253,8 +3322,31 @@ pub fn run_cosign(opts: CosignOptions<'_>) -> Result<(), String> {
             let next: OperationalKeysetPayload = serde_json::from_slice(&payload_bytes)
                 .map_err(|e| format!("parse keyset payload: {e}"))?;
             validate_keyset_payload_structure(&next, opts.insecure_dev)?;
+            let exp_origin = synced.as_ref().map(|s| s.origin.as_str());
+            normalize_and_check_origin(&next.origin, exp_origin, opts.insecure_dev)?;
+            let exp_dt = parse_required_rfc3339(&next.expires, "expires")?;
+            if Utc::now() > exp_dt {
+                return Err(format!(
+                    "SECURITY ERROR: refusing to co-sign already-expired keyset proposal (expired at {})",
+                    next.expires
+                ));
+            }
             let prev_root = synced.as_ref().and_then(|s| s.root.as_ref());
             let prev = synced.as_ref().and_then(|s| s.keyset.as_ref()).map(|k| &k.payload);
+            if let Some(ref s) = synced {
+                let min_rev = prev
+                    .map(|p| p.revision)
+                    .unwrap_or(0)
+                    .max(s.remote_keyset_revision)
+                    .saturating_add(1);
+                if next.revision < min_rev {
+                    return Err(format!(
+                        "SECURITY ERROR: keyset proposal revision {} is not strictly newer than server revision {}",
+                        next.revision,
+                        min_rev - 1
+                    ));
+                }
+            }
             let verify_pool: Vec<HybridPublicKey> = prev_root
                 .map(|r| r.keys.clone())
                 .unwrap_or_default();
@@ -3366,9 +3458,32 @@ pub fn run_cosign(opts: CosignOptions<'_>) -> Result<(), String> {
             if next.schema != 1 || next.revision < 1 || next.min_java < 17 {
                 return Err("client release proposal failed structural validation".into());
             }
-            normalize_and_check_origin(&next.origin, None, opts.insecure_dev)?;
+            let exp_origin = synced.as_ref().map(|s| s.origin.as_str());
+            normalize_and_check_origin(&next.origin, exp_origin, opts.insecure_dev)?;
             parse_required_rfc3339(&next.generated, "generated")?;
-            parse_required_rfc3339(&next.expires, "expires")?;
+            let exp_dt = parse_required_rfc3339(&next.expires, "expires")?;
+            if Utc::now() > exp_dt {
+                return Err(format!(
+                    "SECURITY ERROR: refusing to co-sign already-expired client release proposal (expired at {})",
+                    next.expires
+                ));
+            }
+            if let Some(ref s) = synced {
+                let min_rev = s
+                    .release
+                    .as_ref()
+                    .map(|r| r.payload.revision)
+                    .unwrap_or(0)
+                    .max(s.remote_release_revision)
+                    .saturating_add(1);
+                if next.revision < min_rev {
+                    return Err(format!(
+                        "SECURITY ERROR: client release proposal revision {} is not strictly newer than server revision {}",
+                        next.revision,
+                        min_rev - 1
+                    ));
+                }
+            }
             if !SHA256_RE.is_match(&next.sha256) || next.size == 0 || next.size > MAX_CORE_JAR_BYTES {
                 return Err("client release proposal has invalid sha256 or size".into());
             }
@@ -3441,6 +3556,14 @@ pub fn run_cosign(opts: CosignOptions<'_>) -> Result<(), String> {
         out_path.display(),
         prop.envelope.signatures.len()
     );
+    if let Some(ref raw_out) = opts.raw_envelope_out {
+        atomic_write_json(raw_out, &prop.envelope)?;
+        println!(
+            "Wrote raw signed envelope ({} signature(s)) -> {}",
+            prop.envelope.signatures.len(),
+            raw_out.display()
+        );
+    }
 
     if opts.push {
         let server = synced
@@ -4020,6 +4143,219 @@ mod tests {
         assert!(!prev_rel.ready_to_apply);
         assert!(prev_rel.validation_error.as_deref().unwrap_or("").contains("expired"));
         let err = apply_client_proposal(&data, Some(&pinned_path), Some(origin), &rel_prop, false, "test").unwrap_err();
+        assert!(err.contains("expired"), "got: {err}");
+    }
+
+    #[test]
+    fn preview_blocks_path_traversal_sha256_oracle() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path();
+        let origin = "https://packs.example.com";
+        let r1 = HybridKeyPair::generate(Some("r1".into())).unwrap();
+        let r2 = HybridKeyPair::generate(Some("r2".into())).unwrap();
+        let op1 = HybridKeyPair::generate(Some("op1".into())).unwrap();
+        let op2 = HybridKeyPair::generate(Some("op2".into())).unwrap();
+
+        let root_env = make_root(origin, 1, 2, &[&r1, &r2], &[&r1, &r2]);
+        let pinned_path = data.join("pinned-root.json");
+        atomic_write_json(&pinned_path, &root_env).unwrap();
+        apply_client_proposal(
+            data,
+            Some(&pinned_path),
+            Some(origin),
+            &ProposalFile {
+                format: PROPOSAL_FORMAT.into(),
+                kind: "root".into(),
+                ctx: CTX_ROOT.into(),
+                envelope: root_env,
+                core_jar_b64: None,
+            },
+            false,
+            "alice",
+        )
+        .unwrap();
+
+        let keys_payload = OperationalKeysetPayload {
+            schema: 1,
+            revision: 1,
+            origin: origin.into(),
+            generated: Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true),
+            expires: (Utc::now() + Duration::days(30)).to_rfc3339_opts(SecondsFormat::Secs, true),
+            thresholds: RoleThresholds { client: 2, pack: 1, index: 1 },
+            keys: vec![
+                OperationalKeyEntry {
+                    key_id: op1.key_id.clone(),
+                    alg: "ed25519+ml-dsa-87".into(),
+                    label: op1.label.clone(),
+                    roles: vec!["client".into(), "pack".into(), "index".into()],
+                    packs: None,
+                    principals: None,
+                    ed25519: op1.public_entry().ed25519,
+                    ml_dsa_87: op1.public_entry().ml_dsa_87,
+                },
+                OperationalKeyEntry {
+                    key_id: op2.key_id.clone(),
+                    alg: "ed25519+ml-dsa-87".into(),
+                    label: op2.label.clone(),
+                    roles: vec!["client".into(), "pack".into(), "index".into()],
+                    packs: None,
+                    principals: None,
+                    ed25519: op2.public_entry().ed25519,
+                    ml_dsa_87: op2.public_entry().ml_dsa_87,
+                },
+            ],
+        };
+        let keys_env = sign_envelope(&serde_json::to_vec(&keys_payload).unwrap(), CTX_KEYS, &[&r1, &r2]).unwrap();
+        apply_client_proposal(
+            data,
+            Some(&pinned_path),
+            Some(origin),
+            &ProposalFile {
+                format: PROPOSAL_FORMAT.into(),
+                kind: "keys".into(),
+                ctx: CTX_KEYS.into(),
+                envelope: keys_env,
+                core_jar_b64: None,
+            },
+            false,
+            "alice",
+        )
+        .unwrap();
+
+        // Create a real file outside blobs/ and probe it via unsigned client proposal with path traversal sha256
+        let secret_probe = data.join("secret.txt");
+        fs::write(&secret_probe, b"top-secret").unwrap();
+        let evil_rel = ClientReleasePayload {
+            schema: 1,
+            revision: 1,
+            version: "2.2.0".into(),
+            origin: origin.into(),
+            generated: Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true),
+            expires: (Utc::now() + Duration::days(30)).to_rfc3339_opts(SecondsFormat::Secs, true),
+            min_java: 17,
+            sha256: "../secret.txt".into(),
+            size: 10,
+            url: format!("{origin}/files/{}", "a".repeat(64)),
+            notes: None,
+        };
+        let evil_env = SignedEnvelope {
+            format: ENVELOPE_FORMAT.into(),
+            payload_b64: B64.encode(serde_json::to_vec(&evil_rel).unwrap()),
+            signatures: Vec::new(),
+        };
+        let prev = preview_client_proposal(
+            data,
+            Some(&pinned_path),
+            Some(origin),
+            &ProposalFile {
+                format: PROPOSAL_FORMAT.into(),
+                kind: "client".into(),
+                ctx: CTX_CLIENT.into(),
+                envelope: evil_env,
+                core_jar_b64: None,
+            },
+            false,
+        )
+        .unwrap();
+        assert!(!prev.ready_to_apply);
+        assert_eq!(prev.summary["blob_ready"], json!(false), "must never leak existence of files outside blobs/");
+    }
+
+    #[test]
+    fn root_init_and_cosign_raw_out_produces_valid_threshold_anchor_and_rejects_expired() {
+        let dir = tempfile::tempdir().unwrap();
+        let origin = "https://packs.example.com";
+        let r1 = HybridKeyPair::generate(Some("r1".into())).unwrap();
+        let r2 = HybridKeyPair::generate(Some("r2".into())).unwrap();
+        let r3 = HybridKeyPair::generate(Some("r3".into())).unwrap();
+        let r2_pub = dir.path().join("r2.pub.json");
+        let r3_pub = dir.path().join("r3.pub.json");
+        atomic_write_json(&r2_pub, &r2.public_entry()).unwrap();
+        atomic_write_json(&r3_pub, &r3.public_entry()).unwrap();
+
+        let prop_path = dir.path().join("root-v1.psproposal");
+        let raw_anchor = dir.path().join("packsync-root.json");
+        run_root_init(RootInitOptions {
+            origin: origin.into(),
+            threshold: 2,
+            pub_files: vec![r2_pub, r3_pub],
+            signers: vec![&r1],
+            out: prop_path.clone(),
+            raw_envelope_out: Some(raw_anchor.clone()),
+            insecure_dev: false,
+        })
+        .unwrap();
+        // Before co-signing, raw_anchor only has 1/2 signatures and must fail pinned root verification
+        assert!(load_pinned_root_file(&raw_anchor, false).is_err());
+
+        // Co-sign with r2 and --raw-out to export the 2-of-3 signed packsync-root.json
+        run_cosign(CosignOptions {
+            input: prop_path.clone(),
+            out: None,
+            raw_envelope_out: Some(raw_anchor.clone()),
+            signer: &r2,
+            push: false,
+            server: None,
+            root_keys: None,
+            trust_cache: None,
+            trust_on_first_use: false,
+            token: None,
+            yes: true,
+            insecure_dev: false,
+        })
+        .unwrap();
+        let verified_anchor = load_pinned_root_file(&raw_anchor, false).unwrap();
+        assert_eq!(verified_anchor.payload.version, 1);
+        assert_eq!(verified_anchor.envelope.signatures.len(), 2);
+
+        // Cosign must refuse already-expired keyset proposals
+        let op1 = HybridKeyPair::generate(Some("op1".into())).unwrap();
+        let expired_ks = OperationalKeysetPayload {
+            schema: 1,
+            revision: 1,
+            origin: origin.into(),
+            generated: (Utc::now() - Duration::days(10)).to_rfc3339_opts(SecondsFormat::Secs, true),
+            expires: (Utc::now() - Duration::days(1)).to_rfc3339_opts(SecondsFormat::Secs, true),
+            thresholds: RoleThresholds { client: 1, pack: 1, index: 1 },
+            keys: vec![OperationalKeyEntry {
+                key_id: op1.key_id.clone(),
+                alg: "ed25519+ml-dsa-87".into(),
+                label: op1.label.clone(),
+                roles: vec!["client".into(), "pack".into(), "index".into()],
+                packs: None,
+                principals: None,
+                ed25519: op1.public_entry().ed25519,
+                ml_dsa_87: op1.public_entry().ml_dsa_87,
+            }],
+        };
+        let expired_env = sign_envelope(&serde_json::to_vec(&expired_ks).unwrap(), CTX_KEYS, &[&r1]).unwrap();
+        let exp_prop = dir.path().join("expired-keys.psproposal");
+        atomic_write_json(
+            &exp_prop,
+            &ProposalFile {
+                format: PROPOSAL_FORMAT.into(),
+                kind: "keys".into(),
+                ctx: CTX_KEYS.into(),
+                envelope: expired_env,
+                core_jar_b64: None,
+            },
+        )
+        .unwrap();
+        let err = run_cosign(CosignOptions {
+            input: exp_prop,
+            out: None,
+            raw_envelope_out: None,
+            signer: &r2,
+            push: false,
+            server: None,
+            root_keys: None,
+            trust_cache: None,
+            trust_on_first_use: false,
+            token: None,
+            yes: true,
+            insecure_dev: false,
+        })
+        .unwrap_err();
         assert!(err.contains("expired"), "got: {err}");
     }
 }

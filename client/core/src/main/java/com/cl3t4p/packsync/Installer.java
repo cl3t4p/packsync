@@ -632,7 +632,8 @@ public final class Installer {
             Path self = selfJar();
             Path target = game.resolve("packsync.jar");
             if (self != null && !self.equals(target.toAbsolutePath())) {
-                Files.copy(self, target, StandardCopyOption.REPLACE_EXISTING);
+                Sync.assertNoSymlinkUnderRoot(game, target);
+                copyAtomicUnderRoot(game, self, target);
                 l.log("Copied packsync.jar to " + target);
                 preseedCoreCache(game, l);
             } else if (self == null) {
@@ -935,7 +936,10 @@ public final class Installer {
         Path self = selfJar();
         if (self == null) throw new IOException("Can't find my own jar file: run the installer with java -jar packsync.jar");
         Path target = game.resolve("packsync.jar");
-        if (!self.equals(target.toAbsolutePath())) Files.copy(self, target, StandardCopyOption.REPLACE_EXISTING);
+        if (!self.equals(target.toAbsolutePath())) {
+            Sync.assertNoSymlinkUnderRoot(game, target);
+            copyAtomicUnderRoot(game, self, target);
+        }
         preseedCoreCache(game, l);
 
         if (o.syncNow) {
@@ -1158,7 +1162,38 @@ public final class Installer {
         }
     }
 
-    /** Optionally pre-seeds {@code <gameDir>/.packsync/core/} from installer's verified bootstrap cache. */
+    private static void copyAtomicUnderRoot(Path root, Path src, Path dst) throws IOException {
+        Sync.assertNoSymlinkUnderRoot(root, dst);
+        Path normRoot = root.toAbsolutePath().normalize();
+        Path parent = dst.toAbsolutePath().normalize().getParent();
+        if (parent != null) {
+            if (!parent.equals(normRoot)) {
+                Sync.assertNoSymlinkUnderRoot(normRoot, parent);
+            }
+            Files.createDirectories(parent);
+        }
+        Path tmp = Files.createTempFile(parent, "." + dst.getFileName() + ".", ".tmp");
+        try {
+            Sync.assertNoSymlinkUnderRoot(root, tmp);
+            Files.copy(src, tmp, StandardCopyOption.REPLACE_EXISTING);
+            Update.move(tmp, dst);
+        } catch (Throwable t) {
+            try { Files.deleteIfExists(tmp); } catch (IOException ignored) {}
+            if (t instanceof IOException io) throw io;
+            if (t instanceof RuntimeException re) throw re;
+            throw new IOException("failed to copy " + dst.getFileName(), t);
+        }
+    }
+
+    private static long stateLong(Map<String, Object> m, String key) {
+        return m != null && m.get(key) instanceof Number n ? Math.max(0L, n.longValue()) : 0L;
+    }
+
+    /**
+     * Optionally pre-seeds {@code <gameDir>/.packsync/core/} from installer's verified bootstrap cache.
+     * Never downgrades an existing installation's {@code root_version}, {@code keys_revision}, or
+     * {@code client_revision} anti-rollback floors.
+     */
     private static void preseedCoreCache(Path gameDir, Listener l) throws SecurityViolationException {
         com.cl3t4p.packsync.bootapi.CoreContext ctx = CoreMain.activeContext();
         if (ctx == null || ctx.extras() == null) return;
@@ -1170,14 +1205,8 @@ public final class Installer {
         try {
             Sync.assertNoSymlinkUnderRoot(gameDir, dstDir);
             Files.createDirectories(dstDir);
-            for (String name : List.of("root.json", "keys.json", "state.json")) {
-                Path sf = srcDir.resolve(name);
-                if (Files.isRegularFile(sf)) {
-                    Path df = dstDir.resolve(name);
-                    Sync.assertNoSymlinkUnderRoot(gameDir, df);
-                    Files.copy(sf, df, StandardCopyOption.REPLACE_EXISTING);
-                }
-            }
+
+            // Always copy immutable Root chain steps that are missing in dstDir (never overwrite existing steps)
             Path srcRoots = srcDir.resolve("roots");
             if (Files.isDirectory(srcRoots)) {
                 Path dstRoots = dstDir.resolve("roots");
@@ -1188,8 +1217,47 @@ public final class Installer {
                         if (Files.isRegularFile(rf)) {
                             Path drf = dstRoots.resolve(rf.getFileName());
                             Sync.assertNoSymlinkUnderRoot(gameDir, drf);
-                            Files.copy(rf, drf, StandardCopyOption.REPLACE_EXISTING);
+                            if (!Files.exists(drf, java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
+                                copyAtomicUnderRoot(gameDir, rf, drf);
+                            }
                         }
+                    }
+                }
+            }
+
+            // Determine whether dstDir already has a state.json with equal/higher anti-rollback floors
+            Path srcStateFile = srcDir.resolve("state.json");
+            Path dstStateFile = dstDir.resolve("state.json");
+            Sync.assertNoSymlinkUnderRoot(gameDir, dstStateFile);
+            boolean allowTrustOverwrite = !Files.exists(dstStateFile, java.nio.file.LinkOption.NOFOLLOW_LINKS);
+            if (!allowTrustOverwrite && Files.isRegularFile(srcStateFile)
+                    && Files.isRegularFile(dstStateFile, java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
+                try {
+                    Map<String, Object> srcSt = Json.parseObjectStrict(Files.readString(srcStateFile, StandardCharsets.UTF_8));
+                    Map<String, Object> dstSt = Json.parseObjectStrict(Files.readString(dstStateFile, StandardCharsets.UTF_8));
+                    String srcOrigin = srcSt.get("origin") instanceof String s ? s : null;
+                    String dstOrigin = dstSt.get("origin") instanceof String s ? s : null;
+                    boolean sameOrigin = dstOrigin == null || (srcOrigin != null && srcOrigin.equals(dstOrigin));
+                    long sRoot = stateLong(srcSt, "root_version"), dRoot = stateLong(dstSt, "root_version");
+                    long sKeys = stateLong(srcSt, "keys_revision"), dKeys = stateLong(dstSt, "keys_revision");
+                    long sClient = stateLong(srcSt, "client_revision"), dClient = stateLong(dstSt, "client_revision");
+                    // Only advance existing state when EVERY monotonic floor is >= dst and at least one is strictly newer
+                    if (sameOrigin && sRoot >= dRoot && sKeys >= dKeys && sClient >= dClient
+                            && (sRoot > dRoot || sKeys > dKeys || sClient > dClient)) {
+                        allowTrustOverwrite = true;
+                    }
+                } catch (Exception ignored) {
+                    // Preserve existing dst state on parse ambiguity
+                }
+            }
+
+            if (allowTrustOverwrite) {
+                for (String name : List.of("root.json", "keys.json", "state.json")) {
+                    Path sf = srcDir.resolve(name);
+                    if (Files.isRegularFile(sf)) {
+                        Path df = dstDir.resolve(name);
+                        Sync.assertNoSymlinkUnderRoot(gameDir, df);
+                        copyAtomicUnderRoot(gameDir, sf, df);
                     }
                 }
             }
@@ -1199,10 +1267,16 @@ public final class Installer {
                 if (Files.isRegularFile(sj)) {
                     Path dj = dstDir.resolve(sha + ".jar");
                     Sync.assertNoSymlinkUnderRoot(gameDir, dj);
-                    Files.copy(sj, dj, StandardCopyOption.REPLACE_EXISTING);
+                    if (!Files.exists(dj, java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
+                        copyAtomicUnderRoot(gameDir, sj, dj);
+                    }
                 }
             }
-            if (l != null) l.log("Pre-seeded verified core cache in " + dstDir);
+            if (l != null) {
+                l.log(allowTrustOverwrite
+                        ? "Pre-seeded verified core cache in " + dstDir
+                        : "Preserved existing up-to-date core trust state in " + dstDir);
+            }
         } catch (SecurityViolationException sec) {
             throw sec;
         } catch (Exception ignored) {

@@ -23,7 +23,7 @@ use http::{ServeConfig, run_serve};
 use oidc::{AuthManager, OidcConfig};
 use publish::{PublishOptions, run_example, run_publish, run_resign, run_unpublish};
 use remote::{
-    BundleOptions, PushOptions, apply_psbundle_file, preview_psbundle_file, run_bundle,
+    BundleOptions, PushOptions, run_bundle,
     run_bundle_unpublish, run_push, run_push_unpublish,
 };
 use rusqlite::{Connection, params};
@@ -543,7 +543,9 @@ enum Commands {
         #[arg(long, env = "PACKSYNC_DATA_DIR", default_value = "data")]
         data: PathBuf,
         #[arg(long = "pub", env = "PACKSYNC_PUB_KEYS")]
-        pub_keys: PathBuf,
+        pub_keys: Option<PathBuf>,
+        #[arg(long = "root-keys", env = "PACKSYNC_ROOT_KEYS")]
+        root_keys: Option<PathBuf>,
         #[arg(long)]
         dry_run: bool,
         #[arg(long)]
@@ -760,6 +762,9 @@ enum Commands {
         input: PathBuf,
         #[arg(short, long)]
         out: Option<PathBuf>,
+        /// Also export the updated raw signed envelope JSON (e.g., packsync-root.json after 2-of-3 Root v1 co-signing)
+        #[arg(long = "raw-out")]
+        raw_out: Option<PathBuf>,
         #[arg(long, env = "PACKSYNC_SIGNING_KEY")]
         key: PathBuf,
         #[arg(long)]
@@ -1003,13 +1008,13 @@ fn load_keys(
     Ok(keys)
 }
 
-fn resolve_cli_trusted_keys(
+fn resolve_cli_trusted_policy(
     pub_keys: Option<&PathBuf>,
     server: Option<&str>,
     insecure_dev: bool,
-) -> Result<Option<Vec<HybridPublicKey>>, String> {
+) -> Result<Option<remote::OwnedTrustPolicy>, String> {
     if let Some(p) = pub_keys {
-        return load_public_keys(p).map(Some);
+        return load_public_keys(p).map(remote::OwnedTrustPolicy::Static).map(Some);
     }
     if let Some(srv) = server {
         let interactive = std::io::IsTerminal::is_terminal(&std::io::stdin());
@@ -1021,15 +1026,7 @@ fn resolve_cli_trusted_keys(
             interactive,
             insecure_dev,
         )? {
-            let pks: Vec<HybridPublicKey> = ks
-                .keys
-                .into_iter()
-                .filter(|(e, _)| e.has_role("pack") || e.has_role("index"))
-                .map(|(_, pk)| pk)
-                .collect();
-            if !pks.is_empty() {
-                return Ok(Some(pks));
-            }
+            return Ok(Some(remote::OwnedTrustPolicy::Dynamic(ks)));
         }
     }
     Ok(None)
@@ -1126,7 +1123,7 @@ fn run() -> Result<(), String> {
             let tok = resolve_token(token, token_env)?;
             let loaded = load_keys(&key, &extra_keys, passphrase_env.as_deref(), passphrase_file.as_deref())?;
             let refs: Vec<&HybridKeyPair> = loaded.iter().collect();
-            let trusted = resolve_cli_trusted_keys(pub_keys.as_ref(), server.as_deref(), insecure_dev)?;
+            let trusted = resolve_cli_trusted_policy(pub_keys.as_ref(), server.as_deref(), insecure_dev)?;
             run_bundle(BundleOptions {
                 sources,
                 out,
@@ -1134,7 +1131,7 @@ fn run() -> Result<(), String> {
                 server_url: server,
                 token: tok,
                 signers: refs,
-                trusted_keys: trusted,
+                trusted_policy: trusted,
                 client_jar,
                 insecure_dev,
                 index_expires_days,
@@ -1152,23 +1149,49 @@ fn run() -> Result<(), String> {
         } => {
             let loaded = load_keys(&key, &[], passphrase_env.as_deref(), passphrase_file.as_deref())?;
             let refs: Vec<&HybridKeyPair> = loaded.iter().collect();
-            let trusted = resolve_cli_trusted_keys(pub_keys.as_ref(), Some(&server), insecure_dev)?;
-            run_bundle_unpublish(&pack, &server, &out, &refs, trusted.as_deref(), insecure_dev)
+            let trusted = resolve_cli_trusted_policy(pub_keys.as_ref(), Some(&server), insecure_dev)?;
+            run_bundle_unpublish(&pack, &server, &out, &refs, trusted.as_ref().map(remote::OwnedTrustPolicy::as_policy).as_ref(), insecure_dev)
         }
         Commands::Apply {
             bundle,
             data,
             pub_keys,
+            root_keys,
             dry_run,
             insecure_dev,
         } => {
-            let keys = load_public_keys(&pub_keys)?;
-            let prev = if dry_run {
-                preview_psbundle_file(&bundle, &data, &keys, None, insecure_dev)?
+            let owned_policy = if let Some(ks) = client_trust::load_verified_keyset_only(
+                &data,
+                root_keys.as_deref(),
+                None,
+                true,
+                insecure_dev,
+            )? {
+                remote::OwnedTrustPolicy::Dynamic(ks)
+            } else if let Some(ref p) = pub_keys {
+                remote::OwnedTrustPolicy::Static(load_public_keys(p)?)
             } else {
-                let p = apply_psbundle_file(&bundle, &data, &keys, None, &current_user(), "cli-apply", insecure_dev)?;
+                return Err(
+                    "apply requires verified data/client/keys.json (with --root-keys) or legacy --pub <packsync-keys.json>"
+                        .into(),
+                );
+            };
+            let policy = owned_policy.as_policy();
+            let prev = if dry_run {
+                remote::preview_psbundle_file_with_policy(&bundle, &data, &policy, None, insecure_dev)?
+            } else {
+                let p = remote::apply_psbundle_file_with_policy(
+                    &bundle,
+                    &data,
+                    &policy,
+                    None,
+                    &current_user(),
+                    "cli-apply",
+                    insecure_dev,
+                )?;
                 if let Ok(conn) = open_local_db(&data) {
-                    let _ = search::rebuild_packs_fts(&conn, &data, &keys);
+                    let flat = owned_policy.flat_keys();
+                    let _ = search::rebuild_packs_fts(&conn, &data, &flat);
                 }
                 p
             };
@@ -1200,14 +1223,14 @@ fn run() -> Result<(), String> {
                 .ok_or_else(|| "push requires --token or --token-env (mint one in /admin)".to_string())?;
             let loaded = load_keys(&key, &extra_keys, passphrase_env.as_deref(), passphrase_file.as_deref())?;
             let refs: Vec<&HybridKeyPair> = loaded.iter().collect();
-            let trusted = resolve_cli_trusted_keys(pub_keys.as_ref(), Some(&server), insecure_dev)?;
+            let trusted = resolve_cli_trusted_policy(pub_keys.as_ref(), Some(&server), insecure_dev)?;
             run_push(PushOptions {
                 sources,
                 server_url: server,
                 public_base_url: base_url,
                 token: tok,
                 signers: refs,
-                trusted_keys: trusted,
+                trusted_policy: trusted,
                 insecure_dev,
                 index_expires_days,
             })
@@ -1227,8 +1250,8 @@ fn run() -> Result<(), String> {
                 .ok_or_else(|| "push-unpublish requires --token or --token-env".to_string())?;
             let loaded = load_keys(&key, &[], passphrase_env.as_deref(), passphrase_file.as_deref())?;
             let refs: Vec<&HybridKeyPair> = loaded.iter().collect();
-            let trusted = resolve_cli_trusted_keys(pub_keys.as_ref(), Some(&server), insecure_dev)?;
-            run_push_unpublish(&pack, &server, &tok, &refs, trusted.as_deref(), insecure_dev)
+            let trusted = resolve_cli_trusted_policy(pub_keys.as_ref(), Some(&server), insecure_dev)?;
+            run_push_unpublish(&pack, &server, &tok, &refs, trusted.as_ref().map(remote::OwnedTrustPolicy::as_policy).as_ref(), insecure_dev)
         }
         Commands::Sign {
             input,
@@ -1250,8 +1273,7 @@ fn run() -> Result<(), String> {
             let tok = resolve_token(token, token_env)?;
             let loaded = load_keys(&key, &extra_keys, passphrase_env.as_deref(), passphrase_file.as_deref())?;
             let refs: Vec<&HybridKeyPair> = loaded.iter().collect();
-            let trusted = resolve_cli_trusted_keys(pub_keys.as_ref(), server.as_deref(), insecure_dev)?
-                .unwrap_or_default();
+            let trusted = resolve_cli_trusted_policy(pub_keys.as_ref(), server.as_deref(), insecure_dev)?;
             run_sign_proposal(SignProposalOptions {
                 input,
                 out_bundle: out,
@@ -1259,7 +1281,7 @@ fn run() -> Result<(), String> {
                 server_override: server,
                 token: tok,
                 signers: refs,
-                trusted_keys: trusted,
+                trusted_policy: trusted,
                 client_jar,
                 yes,
                 allow_index_changes,
@@ -2021,6 +2043,7 @@ fn run() -> Result<(), String> {
         Commands::Cosign {
             input,
             out,
+            raw_out,
             key,
             push,
             server,
@@ -2039,6 +2062,7 @@ fn run() -> Result<(), String> {
             client_trust::run_cosign(client_trust::CosignOptions {
                 input,
                 out,
+                raw_envelope_out: raw_out,
                 signer: &loaded[0],
                 push,
                 server,

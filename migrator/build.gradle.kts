@@ -32,7 +32,11 @@ val nextJarProp = providers.gradleProperty("nextJar").orNull?.trim()
 val shaGenDir = layout.buildDirectory.dir("generated-migrator-sha")
 
 val prepareNextJarSha by tasks.registering {
-    if (nextShaProp == null && nextJarProp == null) {
+    inputs.property("nextJarSha256", nextShaProp ?: "")
+    inputs.property("nextJar", nextJarProp ?: "")
+    if (nextJarProp != null) {
+        inputs.file(rootProject.file(nextJarProp))
+    } else if (nextShaProp == null) {
         dependsOn(bootShadowTask)
         inputs.files(bootShadowTask.map { it.outputs.files })
     }
