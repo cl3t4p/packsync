@@ -394,8 +394,9 @@ function renderTrustedKeys() {
   if (addCard) addCard.style.display = canManage ? '' : 'none';
   const bindings = STATUS.key_bindings || {};
   const dynActive = Boolean(STATUS && STATUS.dynamic_keys_active);
+  const signedPrinc = Boolean(STATUS && STATUS.signed_principals_active);
   const roBanner = dynActive
-    ? '<div class="alert ok" style="margin-bottom:0.75rem"><b>Dynamic operational keyset (<code>/client/keys.json</code>) is active.</b> These keys are loaded from the signed TUF-lite keyset above; legacy <code>packsync-keys.json</code> is deprecated and superseded.</div>'
+    ? `<div class="alert ok" style="margin-bottom:0.75rem"><b>Dynamic operational keyset (<code>/client/keys.json</code>) is active.</b> ${signedPrinc ? 'Maintainer principal bindings are enforced from signed <code>keys.json</code>.' : 'Legacy <code>packsync-keys.json</code> is deprecated and superseded.'}</div>`
     : (canManage ? '' : '<div class="alert info" style="margin-bottom:0.75rem">Trusted keys are read-only in production. Initialize TUF-lite dynamic keys (<code>/client/keys.json</code>) above to manage keys without container restarts.</div>');
   if (!STATUS.trusted_keys.length) {
     document.getElementById('keysTable').innerHTML = roBanner + '<div class="alert info">No trusted keys configured yet.</div>';
@@ -407,7 +408,9 @@ function renderTrustedKeys() {
         <thead><tr><th>Label</th><th>Key ID</th><th>Algorithm</th><th>Bound User(s)</th>${canManage ? '<th></th>' : ''}</tr></thead>
         <tbody>
           ${STATUS.trusted_keys.map(k => {
-            const users = Object.entries(bindings).filter(([, kid]) => kid === k.key_id).map(([u]) => u);
+            const users = Object.entries(bindings)
+              .filter(([, kid]) => Array.isArray(kid) ? kid.includes(k.key_id) : kid === k.key_id)
+              .map(([u]) => u);
             return `<tr>
               <td class="nowrap"><b>${esc(k.label || '(unlabeled)')}</b></td>
               <td class="nowrap"><button type="button" class="key-chip" title="${esc(k.key_id)} (click to copy)" data-copy="${esc(k.key_id)}" data-copy-label="Copied Key ID">${esc(k.key_id)}</button></td>
@@ -2725,6 +2728,7 @@ function handleLiveEvent(ev) {
     case 'packs':
     case 'storage':
     case 'keys':
+    case 'client':
     case 'resync':
       scheduleDebounced('status', () => refreshStatus().catch(() => {}));
       if (ACTIVE_TAB === 'storage') {
@@ -2904,12 +2908,13 @@ async function refreshClientTrust() {
       ${k ? `
         <h4 style="margin:0.9rem 0 0.35rem">Active Operational Keys (rev ${k.revision} · thresholds: client=${k.thresholds.client}, pack=${k.thresholds.pack}, index=${k.thresholds.index} · expires ${esc(k.expires)})</h4>
         <div class="table-wrap"><table>
-          <thead><tr><th>Label</th><th>Key ID</th><th>Roles</th><th>Packs Scope</th></tr></thead>
+          <thead><tr><th>Label</th><th>Key ID</th><th>Roles</th><th>Packs Scope</th><th>Bound Principals</th></tr></thead>
           <tbody>${k.keys.map(ok => `<tr>
             <td><b>${esc(ok.label || '(unlabeled)')}</b></td>
             <td><button type="button" class="key-chip" data-copy="${esc(ok.key_id)}" data-copy-label="Copied Op Key ID">${esc(ok.key_id)}</button></td>
             <td>${ok.roles.map(role => `<span class="pill accent">${esc(role)}</span>`).join(' ')}</td>
             <td>${ok.packs ? esc(ok.packs.join(', ')) : '<span class="muted">*</span>'}</td>
+            <td>${ok.principals && ok.principals.length ? ok.principals.map(p => `<span class="pill ok nowrap">${esc(p)}</span>`).join(' ') : '<span class="muted">—</span>'}</td>
           </tr>`).join('')}</tbody>
         </table></div>
       ` : ''}

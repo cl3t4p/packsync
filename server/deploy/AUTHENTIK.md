@@ -28,7 +28,8 @@
    OIDC_REQUIRED_GROUP=packsync-maintainers
    OIDC_GROUPS_CLAIM=groups
    SESSION_SECRET=<openssl rand -hex 32>
-   # Optional: bind maintainers to specific signing key IDs (always use the `sub:` prefix for immutable Authentik subjects):
+   # Preferred: bind immutable Authentik `sub:` principals inside signed `/client/keys.json` (`--principal sub:<authentik_sub>`).
+   # Legacy fallback before `/client/keys.json` defines `principals`:
    # PACKSYNC_KEY_BINDINGS=sub:<your_authentik_sub>=<your_key_id>,sub:<friend1_sub>=<friend1_key_id>
    ```
 

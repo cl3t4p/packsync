@@ -12,8 +12,8 @@ import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
+import java.io.ByteArrayOutputStream;
 import java.net.URI;
-import java.net.URLDecoder;
 import java.util.Locale;
 import java.util.zip.ZipFile;
 
@@ -306,7 +306,7 @@ public final class PacksyncMigrator {
         while (pathPart.startsWith("//")) {
             pathPart = pathPart.substring(1);
         }
-        String decoded = URLDecoder.decode(pathPart, StandardCharsets.UTF_8);
+        String decoded = percentDecodeUtf8(pathPart);
         // On Windows, URIs have a leading slash before drive letter: /C:/Users/... -> C:/Users/...
         if (decoded.length() >= 3 && decoded.charAt(0) == '/'
                 && Character.isLetter(decoded.charAt(1)) && decoded.charAt(2) == ':') {
@@ -317,6 +317,28 @@ public final class PacksyncMigrator {
         } catch (Exception ignored) {
             return null;
         }
+    }
+
+    /** RFC 3986 percent-decoder for URI paths (preserves literal '+' characters, unlike URLDecoder). */
+    static String percentDecodeUtf8(String s) {
+        ByteArrayOutputStream out = new ByteArrayOutputStream(s.length());
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            if (c == '%' && i + 2 < s.length()) {
+                int hi = Character.digit(s.charAt(i + 1), 16);
+                int lo = Character.digit(s.charAt(i + 2), 16);
+                if (hi >= 0 && lo >= 0) {
+                    out.write((hi << 4) | lo);
+                    i += 2;
+                    continue;
+                }
+            }
+            int cp = s.codePointAt(i);
+            byte[] utf8 = new String(Character.toChars(cp)).getBytes(StandardCharsets.UTF_8);
+            out.write(utf8, 0, utf8.length);
+            if (Character.isSupplementaryCodePoint(cp)) i++;
+        }
+        return out.toString(StandardCharsets.UTF_8);
     }
 
     private static boolean isMigratorJar(Path jar) {

@@ -212,15 +212,21 @@ final class BootHttp {
     }
 
     static void atomicWrite(Path dest, byte[] bytes) throws IOException {
-        if (dest.getParent() != null) Files.createDirectories(dest.getParent());
-        Path tmp = dest.resolveSibling(dest.getFileName() + ".tmp");
-        try (FileChannel ch = FileChannel.open(tmp,
-                StandardOpenOption.CREATE, StandardOpenOption.WRITE, StandardOpenOption.TRUNCATE_EXISTING)) {
-            ByteBuffer bb = ByteBuffer.wrap(bytes);
-            while (bb.hasRemaining()) ch.write(bb);
-            ch.force(true);
+        Path parent = dest.toAbsolutePath().normalize().getParent();
+        if (parent != null) Files.createDirectories(parent);
+        Path tmp = Files.createTempFile(parent, "." + dest.getFileName() + ".", ".tmp");
+        try {
+            try (FileChannel ch = FileChannel.open(tmp,
+                    StandardOpenOption.WRITE, StandardOpenOption.TRUNCATE_EXISTING)) {
+                ByteBuffer bb = ByteBuffer.wrap(bytes);
+                while (bb.hasRemaining()) ch.write(bb);
+                ch.force(true);
+            }
+            atomicMove(tmp, dest);
+        } catch (Throwable t) {
+            try { Files.deleteIfExists(tmp); } catch (IOException ignored) {}
+            throw t;
         }
-        atomicMove(tmp, dest);
     }
 
     static void atomicMove(Path from, Path to) throws IOException {

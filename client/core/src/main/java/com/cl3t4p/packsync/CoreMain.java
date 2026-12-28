@@ -49,6 +49,7 @@ public final class CoreMain implements CoreEntry {
     private static void clearContext() {
         activeContext = null;
         activeKeyset = null;
+        Http.shutdown();
     }
 
     @Override

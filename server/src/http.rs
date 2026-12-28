@@ -46,6 +46,7 @@ const MAX_BLOB_CHECK_HASHES: usize = 10_000;
 const MAX_AUDIT_TAIL_BYTES: u64 = 1024 * 1024; // 1 MiB tail read
 const MAX_CONCURRENT_UPLOADS: usize = 4;
 const MAX_CONCURRENT_BUNDLES: usize = 2;
+const MAX_CONCURRENT_PROPOSALS: usize = 2;
 const MAX_CONCURRENT_MODRINTH: usize = 8;
 const MAX_CONCURRENT_AUTH_CALLBACKS: usize = 8;
 const MAX_CONCURRENT_SSE: usize = 64;
@@ -291,6 +292,7 @@ struct AppState {
     verify_in_progress: Arc<std::sync::atomic::AtomicBool>,
     upload_semaphore: Arc<tokio::sync::Semaphore>,
     bundle_semaphore: Arc<tokio::sync::Semaphore>,
+    proposal_semaphore: Arc<tokio::sync::Semaphore>,
     modrinth_semaphore: Arc<tokio::sync::Semaphore>,
     auth_callback_semaphore: Arc<tokio::sync::Semaphore>,
     auth_rate_limiter: Arc<IpRateLimiter>,
@@ -520,6 +522,15 @@ impl AppState {
         self.active_keyset.read().ok().and_then(|g| g.clone())
     }
 
+    fn clear_active_keys_in_memory(&self) {
+        if let Ok(mut guard) = self.active_keyset.write() {
+            *guard = None;
+        }
+        if let Ok(mut guard) = self.trusted_keys.write() {
+            guard.clear();
+        }
+    }
+
     fn refresh_dynamic_keys_from_disk(&self) -> Result<bool, String> {
         let kp = crate::client_trust::keys_path(&self.data_dir);
         if !kp.is_file() {
@@ -527,14 +538,24 @@ impl AppState {
         }
         // Verify ONLY Root chain + keys.json (never deadlock on an older release.json when revoking keys!).
         // Check expiry live at every request via VerifiedKeyset::check_not_expired().
-        let Some(ks) = crate::client_trust::load_verified_keyset_only(
+        // If data/client/keys.json exists on disk but fails verification (e.g., after emergency Root rotation),
+        // fail closed by clearing in-memory active_keyset and trusted_keys (never retain stale keys or fall back to static keys).
+        let ks = match crate::client_trust::load_verified_keyset_only(
             &self.data_dir,
             self.pinned_root_path.as_deref(),
             self.public_origin.as_deref(),
             false,
             self.insecure_dev,
-        )? else {
-            return Ok(false);
+        ) {
+            Ok(Some(ks)) => ks,
+            Ok(None) => {
+                self.clear_active_keys_in_memory();
+                return Ok(false);
+            }
+            Err(e) => {
+                self.clear_active_keys_in_memory();
+                return Err(e);
+            }
         };
         let mut active: Vec<HybridPublicKey> = Vec::new();
         for (entry, pk) in &ks.keys {
@@ -543,6 +564,7 @@ impl AppState {
             }
         }
         if active.is_empty() {
+            self.clear_active_keys_in_memory();
             return Err("verified keys.json contains no pack/index keys".into());
         }
         if let Ok(mut guard) = self.trusted_keys.write() {
@@ -552,6 +574,34 @@ impl AppState {
             *guard = Some(ks);
         }
         Ok(true)
+    }
+
+    /// Resolves required signing key ID(s) for `ident`.
+    /// Prefers signed `/client/keys.json` `principals` when present (so key rotations take effect
+    /// without editing `.env` or restarting); otherwise falls back to `PACKSYNC_KEY_BINDINGS`.
+    fn resolve_required_keys_for_identity(
+        &self,
+        auth: &AuthManager,
+        ident: &AuthIdentity,
+    ) -> Result<Option<Vec<String>>, String> {
+        if let Some(ks) = self.snapshot_active_keyset()
+            && ks.has_signed_principals()
+        {
+            return ks.required_keys_for_identity(ident);
+        }
+        auth.required_key_for_identity(ident)
+            .map(|opt| opt.map(|k| vec![k.to_string()]))
+    }
+
+    fn bound_keys_for_identity(&self, auth: &AuthManager, ident: &AuthIdentity) -> Vec<String> {
+        if let Some(ks) = self.snapshot_active_keyset()
+            && ks.has_signed_principals()
+        {
+            return ks.bound_keys_for_identity(ident);
+        }
+        auth.bound_key_for_identity(ident)
+            .map(|k| vec![k.to_string()])
+            .unwrap_or_default()
     }
 
     fn client_ip(&self, headers: &HeaderMap, peer: Option<IpAddr>) -> IpAddr {
@@ -1392,6 +1442,8 @@ async fn api_me(
     State(st): State<Arc<AppState>>,
     Extension((auth, ident)): Extension<(Arc<AuthManager>, AuthIdentity)>,
 ) -> Response {
+    let bound_keys = st.bound_keys_for_identity(&auth, &ident);
+    let primary_bound = bound_keys.first().cloned();
     Json(json!({
         "user": ident.user,
         "email": ident.email,
@@ -1400,7 +1452,8 @@ async fn api_me(
         "via_cli_token": ident.via_cli_token,
         "required_group": auth.cfg.required_group,
         "public_base_url": auth.cfg.public_base_url,
-        "bound_key_id": auth.bound_key_for_identity(&ident),
+        "bound_key_id": primary_bound,
+        "bound_key_ids": bound_keys,
         "key_management_enabled": st.allow_key_management,
     }))
     .into_response()
@@ -1412,18 +1465,28 @@ async fn api_status(
 ) -> Response {
     let data_dir = st.data_dir.clone();
     let keys = st.snapshot_keys();
+    let active_ks = st.snapshot_active_keyset();
+    let dynamic_keys_active = active_ks.is_some();
+    let signed_principals_active = active_ks
+        .as_ref()
+        .is_some_and(|ks| ks.has_signed_principals());
     // Do not expose all maintainers' OIDC subjects/usernames to scoped CLI push tokens
-    let bindings = if ident.via_cli_token {
-        HashMap::new()
+    let bindings_json: Value = if ident.via_cli_token {
+        json!({})
+    } else if let Some(ref ks) = active_ks
+        && ks.has_signed_principals()
+    {
+        json!(ks.principal_bindings_map())
     } else {
-        auth.cfg.key_bindings.clone()
+        json!(auth.cfg.key_bindings)
     };
 
-    let dynamic_keys_active = st.snapshot_active_keyset().is_some();
     let res = tokio::task::spawn_blocking(move || {
-        let mut val = build_status_json(&data_dir, &keys, &bindings);
+        let mut val = build_status_json(&data_dir, &keys, &HashMap::new());
         if let Some(obj) = val.as_object_mut() {
+            obj.insert("key_bindings".into(), bindings_json);
             obj.insert("dynamic_keys_active".into(), json!(dynamic_keys_active));
+            obj.insert("signed_principals_active".into(), json!(signed_principals_active));
         }
         val
     })
@@ -1717,8 +1780,8 @@ async fn api_bundle_preview(
 ) -> Response {
     let client_ip = st.client_ip(req.headers(), Some(peer.ip())).to_string();
     let via = if ident.via_cli_token { "cli-token" } else { "oidc-ui" };
-    let bound = match auth.required_key_for_identity(&ident) {
-        Ok(opt) => opt.map(ToString::to_string),
+    let bound = match st.resolve_required_keys_for_identity(&auth, &ident) {
+        Ok(opt) => opt,
         Err(e) => {
             log_security_audit(&st,
                 ident.user.clone(),
@@ -1778,8 +1841,8 @@ async fn api_bundle_apply(
 ) -> Response {
     let client_ip = st.client_ip(req.headers(), Some(peer.ip())).to_string();
     let via_str = if ident.via_cli_token { "cli-token" } else { "oidc-ui" };
-    let bound = match auth.required_key_for_identity(&ident) {
-        Ok(opt) => opt.map(ToString::to_string),
+    let bound = match st.resolve_required_keys_for_identity(&auth, &ident) {
+        Ok(opt) => opt,
         Err(e) => {
             log_security_audit(&st,
                 ident.user.clone(),
@@ -1861,8 +1924,8 @@ async fn api_publish_commit(
     let data_dir = st.data_dir.clone();
     let keys = st.snapshot_keys();
     let via_str = if ident.via_cli_token { "cli-token" } else { "oidc-ui" };
-    let bound = match auth.required_key_for_identity(&ident) {
-        Ok(opt) => opt.map(ToString::to_string),
+    let bound = match st.resolve_required_keys_for_identity(&auth, &ident) {
+        Ok(opt) => opt,
         Err(e) => {
             log_security_audit(&st,
                 ident.user.clone(),
@@ -1945,19 +2008,39 @@ async fn api_client_status(State(st): State<Arc<AppState>>) -> Response {
     }
 }
 
+fn parse_streamed_proposal(path: &Path) -> Result<crate::client_trust::ProposalFile, String> {
+    let f = fs::File::open(path).map_err(|e| format!("open streamed proposal: {e}"))?;
+    let reader = std::io::BufReader::new(f);
+    serde_json::from_reader(reader).map_err(|e| format!("invalid proposal JSON: {e}"))
+}
+
 async fn api_client_proposal_preview(
     State(st): State<Arc<AppState>>,
     Extension((_auth, ident)): Extension<(Arc<AuthManager>, AuthIdentity)>,
-    Json(prop): Json<crate::client_trust::ProposalFile>,
+    req: Request<Body>,
 ) -> Response {
-    if let Err(e) = cli_token_allows_proposal_kind(&ident, &prop.kind) {
-        return json_error(StatusCode::FORBIDDEN, e);
-    }
+    let Ok(proposal_permit) = Arc::clone(&st.proposal_semaphore).try_acquire_owned() else {
+        return json_error(
+            StatusCode::TOO_MANY_REQUESTS,
+            "Too many concurrent proposal uploads; please retry shortly",
+        );
+    };
+    let proposal_limit = (MAX_PROPOSAL_UPLOAD_BYTES as u64).min(st.max_tmp_bytes);
+    let streamed = match stream_body_to_temp(&st, "proposal-prev", proposal_limit, None, req.into_body()).await {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
     let data_dir = st.data_dir.clone();
     let pinned = st.pinned_root_path.clone();
     let origin = st.public_origin.clone();
     let insecure_dev = st.insecure_dev;
-    let res = tokio::task::spawn_blocking(move || {
+    let res = tokio::task::spawn_blocking(move || -> Result<crate::client_trust::ProposalPreview, (StatusCode, String)> {
+        let _keep = (&streamed, proposal_permit);
+        let prop = parse_streamed_proposal(&streamed.file.0)
+            .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+        if let Err(e) = cli_token_allows_proposal_kind(&ident, &prop.kind) {
+            return Err((StatusCode::FORBIDDEN, e));
+        }
         crate::client_trust::preview_client_proposal(
             &data_dir,
             pinned.as_deref(),
@@ -1965,11 +2048,12 @@ async fn api_client_proposal_preview(
             &prop,
             insecure_dev,
         )
+        .map_err(|e| (StatusCode::BAD_REQUEST, e))
     })
     .await;
     match res {
         Ok(Ok(preview)) => Json(preview).into_response(),
-        Ok(Err(e)) => json_error(StatusCode::BAD_REQUEST, e),
+        Ok(Err((code, e))) => json_error(code, e),
         Err(_) => json_error(StatusCode::INTERNAL_SERVER_ERROR, "preview panicked"),
     }
 }
@@ -1977,20 +2061,35 @@ async fn api_client_proposal_preview(
 async fn api_client_proposal_apply(
     State(st): State<Arc<AppState>>,
     Extension((_auth, ident)): Extension<(Arc<AuthManager>, AuthIdentity)>,
-    Json(prop): Json<crate::client_trust::ProposalFile>,
+    req: Request<Body>,
 ) -> Response {
-    if let Err(e) = cli_token_allows_proposal_kind(&ident, &prop.kind) {
-        return json_error(StatusCode::FORBIDDEN, e);
-    }
-    if ident.via_cli_token && prop.kind == "root" && st.pinned_root_path.is_none() {
+    let Ok(proposal_permit) = Arc::clone(&st.proposal_semaphore).try_acquire_owned() else {
         return json_error(
-            StatusCode::FORBIDDEN,
-            "CLI tokens cannot bootstrap unpinned Root metadata; configure PACKSYNC_ROOT_KEYS first",
+            StatusCode::TOO_MANY_REQUESTS,
+            "Too many concurrent proposal uploads; please retry shortly",
         );
-    }
+    };
+    let proposal_limit = (MAX_PROPOSAL_UPLOAD_BYTES as u64).min(st.max_tmp_bytes);
+    let streamed = match stream_body_to_temp(&st, "proposal-apply", proposal_limit, None, req.into_body()).await {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
     let st_bg = Arc::clone(&st);
     let actor = ident.user.clone();
-    let res = tokio::task::spawn_blocking(move || {
+    let actor_ev = ident.user.clone();
+    let res = tokio::task::spawn_blocking(move || -> Result<crate::client_trust::ProposalApplyResult, (StatusCode, String)> {
+        let _keep = (&streamed, proposal_permit);
+        let prop = parse_streamed_proposal(&streamed.file.0)
+            .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+        if let Err(e) = cli_token_allows_proposal_kind(&ident, &prop.kind) {
+            return Err((StatusCode::FORBIDDEN, e));
+        }
+        if ident.via_cli_token && prop.kind == "root" && st_bg.pinned_root_path.is_none() {
+            return Err((
+                StatusCode::FORBIDDEN,
+                "CLI tokens cannot bootstrap unpinned Root metadata; configure PACKSYNC_ROOT_KEYS first".into(),
+            ));
+        }
         let applied = crate::client_trust::apply_client_proposal(
             &st_bg.data_dir,
             st_bg.pinned_root_path.as_deref(),
@@ -1998,21 +2097,40 @@ async fn api_client_proposal_apply(
             &prop,
             st_bg.insecure_dev,
             &actor,
-        )?;
+        )
+        .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
         if applied.kind == "keys" {
             st_bg.refresh_dynamic_keys_from_disk().map_err(|e| {
-                format!("committed keys.json, but failed to refresh in-memory server keyset: {e}")
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("committed keys.json, but failed to refresh in-memory server keyset: {e}"),
+                )
             })?;
+        } else if applied.kind == "root" {
+            // Re-verify existing keys.json against the newly rotated Root immediately; if old Root keys
+            // were rotated out, refresh_dynamic_keys_from_disk() clears stale operational keys in memory.
+            if let Err(e) = st_bg.refresh_dynamic_keys_from_disk() {
+                eprintln!(
+                    "WARNING: Root rotated to v{}; existing keys.json invalidated in memory until re-signed ({e})",
+                    applied.version_or_revision
+                );
+            }
         }
-        Ok::<_, String>(applied)
+        Ok(applied)
     })
     .await;
     match res {
         Ok(Ok(applied)) => {
-            st.emit_event("client", format!("client-{}-update", applied.kind), &ident.user, Some(applied.committed_path.clone()), None);
+            st.emit_event(
+                "client",
+                format!("client-{}-update", applied.kind),
+                &actor_ev,
+                Some(applied.committed_path.clone()),
+                Some(format!("Committed {} (v/rev {})", applied.committed_path, applied.version_or_revision)),
+            );
             Json(applied).into_response()
         }
-        Ok(Err(e)) => json_error(StatusCode::BAD_REQUEST, e),
+        Ok(Err((code, e))) => json_error(code, e),
         Err(_) => json_error(StatusCode::INTERNAL_SERVER_ERROR, "apply panicked"),
     }
 }
@@ -3338,6 +3456,7 @@ pub fn run_serve(cfg: ServeConfig) -> Result<(), String> {
             verify_in_progress: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             upload_semaphore: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_UPLOADS)),
             bundle_semaphore: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_BUNDLES)),
+            proposal_semaphore: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_PROPOSALS)),
             modrinth_semaphore: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_MODRINTH)),
             auth_callback_semaphore: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_AUTH_CALLBACKS)),
             auth_rate_limiter: Arc::new(IpRateLimiter::new(

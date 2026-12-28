@@ -61,10 +61,26 @@ public final class InstallerGui {
     private boolean launcherPicked, switchingLauncher;
 
     public static void open() {
-        SwingUtilities.invokeLater(() -> {
+        if (SwingUtilities.isEventDispatchThread()) {
             try { UIManager.setLookAndFeel(UIManager.getSystemLookAndFeelClassName()); } catch (Exception ignored) { }
-            new InstallerGui().show();
+            new InstallerGui().show(null);
+            return;
+        }
+        java.util.concurrent.CountDownLatch closed = new java.util.concurrent.CountDownLatch(1);
+        SwingUtilities.invokeLater(() -> {
+            try {
+                try { UIManager.setLookAndFeel(UIManager.getSystemLookAndFeelClassName()); } catch (Exception ignored) { }
+                new InstallerGui().show(closed);
+            } catch (Throwable t) {
+                closed.countDown();
+                throw t;
+            }
         });
+        try {
+            closed.await();
+        } catch (InterruptedException ie) {
+            Thread.currentThread().interrupt();
+        }
     }
 
     InstallerGui() {
@@ -78,7 +94,7 @@ public final class InstallerGui {
         bar.setString("");
     }
 
-    private void show() {
+    private void show(java.util.concurrent.CountDownLatch closed) {
         String title = Settings.get("title");
         frame = new JFrame(title != null ? title : Installer.locked() ? Installer.defaultPackName() + " installer" : "packsync installer");
         byte[] icon = Settings.icon();
@@ -86,6 +102,14 @@ public final class InstallerGui {
         frame.setContentPane(buildContent());
         frame.getRootPane().setDefaultButton(install);
         frame.setDefaultCloseOperation(JFrame.DISPOSE_ON_CLOSE);
+        if (closed != null) {
+            frame.addWindowListener(new java.awt.event.WindowAdapter() {
+                @Override
+                public void windowClosed(java.awt.event.WindowEvent e) {
+                    closed.countDown();
+                }
+            });
+        }
         frame.pack();
         frame.setMinimumSize(new Dimension(640, frame.getHeight()));
         frame.setLocationRelativeTo(null);

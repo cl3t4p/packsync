@@ -519,31 +519,30 @@ All components specified in Sections 2–7 are implemented and verified:
 
 Production runs on **Pomni** (`10.0.0.14:8089`, container `deploy-packsync-1`, distroless non-root UID/GID `65532:65532`, `read_only: true`, SELinux enforcing) fronted by shared HA Nginx ingress on **Heimdall** (`10.0.0.4`) replicated to **Pyra** (`10.0.0.5`) via `ingress-sync.timer`, with Authentik OIDC (`tpc-packsync` group: `nocturn9x`, `cl3t4p`, `Neto`) and `PACKSYNC_KEY_BINDINGS` bound to each maintainer's immutable Authentik `sub`.
 
-1. **Zero-disruption server & ingress deploy (safe before Root keygen):**
-   - Back up `/home/nocturn9x/packsync/server/` (excluding `.env`) and tag current image on Pomni; sync updated `server/` sources and rebuild `deploy-packsync-1` via `docker compose up -d --build` while preserving `/data`, `packsync-keys.json`, `.env`, and `docker-compose.yml`.
-   - On Heimdall (under `/var/lib/ingress-ha/nginx.lock`, after backing up `/etc/nginx/conf.d/packs.conf`), update the public GET/HEAD location regex to include `/client/root/[1-9][0-9]*\.json|/client/keys\.json|/client/release\.json` and add `client/proposal/(preview|apply)` to the large-upload `/api/admin/` location block; validate with `nginx -t`, reload Nginx, and confirm Pyra syncs the new release.
-   - Until `data/client/keys.json` is committed, Pomni continues using `/config/packsync-keys.json` and `PACKSYNC_KEY_BINDINGS` identically with zero impact on legacy clients.
-2. **Initialize 2-of-3 cold Root v1 & grandfather existing operational keys:**
+1. **Initialize 2-of-3 cold Root v1 offline first (prerequisite for production startup):**
    - Each maintainer (`nocturn9x`, `cl3t4p`, `Neto`) generates an offline cold Root keypair (`packsync-srv keygen --out <name>-root.key --pub-out <name>-root.pub.json --label <name>-root`).
-   - Assemble and 2-of-3 co-sign Root v1 (`packsync-srv root init --origin https://packs.nocturn9x.space --threshold 2 ...` + `packsync-srv cosign`), committing `root-v1.psproposal` via `/admin` → **Client & Keys** (or `cosign --push`) and saving the signed envelope as `packsync-root.json`.
-   - Optionally mount `packsync-root.json:/config/packsync-root.json:ro,Z` and set `PACKSYNC_ROOT_KEYS=/config/packsync-root.json` in Pomni's `docker-compose.yml` for read-only pinned-root startup verification.
-   - **Grandfather the 3 already-registered operational keys** (`nocturn9x`, `cl3t4p`, `Neto` — no keypair regeneration or manifest re-signing required; expiration applies only to the signed `/client/keys.json` document):
+   - Assemble and 2-of-3 co-sign Root v1 (`packsync-srv root init --origin https://packs.nocturn9x.space --threshold 2 --raw-out packsync-root.json ...` + `packsync-srv cosign`), producing both `root-v1.psproposal` and the signed `packsync-root.json` trust anchor.
+2. **Server & HA ingress deploy (with mandatory `PACKSYNC_ROOT_KEYS`):**
+   - Copy `packsync-root.json` to `/home/nocturn9x/packsync/packsync-root.json` (`0644`), mount `packsync-root.json:/config/packsync-root.json:ro,Z`, and set `PACKSYNC_ROOT_KEYS=/config/packsync-root.json` in Pomni's `docker-compose.yml` (`packsync-srv serve` refuses startup in production without a valid `PACKSYNC_ROOT_KEYS`).
+   - Back up `/home/nocturn9x/packsync/server/` (excluding `.env`) and tag current image on Pomni; sync updated `server/` sources and rebuild `deploy-packsync-1` via `docker compose up -d --build` while preserving `/data`, `.env`, and (during transition) `packsync-keys.json`.
+   - On Heimdall (under `/var/lib/ingress-ha/nginx.lock`, after backing up `/etc/nginx/conf.d/packs.conf`), update the public GET/HEAD location regex to include `/client/root/[1-9][0-9]*\.json|/client/keys\.json|/client/release\.json` and add the **dedicated 96 MiB** `location ~ "^/api/admin/client/proposal/(preview|apply)$"` block from `server/deploy/nginx.conf` (do **not** place it in the 2 GiB bundle block); validate with `nginx -t`, reload Nginx, and confirm Pyra syncs the new release.
+   - Commit `root-v1.psproposal` via `/admin` → **Client & Keys** (or `cosign --push` using a `trust-admin` CLI token).
+3. **Grandfather existing operational keys & move principal bindings into signed `keys.json`:**
+   - Grandfather the 3 already-registered operational keys (`nocturn9x`, `cl3t4p`, `Neto` — no keypair regeneration or manifest re-signing required; expiration applies only to the signed `/client/keys.json` document), attaching each maintainer's immutable Authentik `sub:` via `--principal` so future operational key rotations require zero `.env` edits or container restarts:
      ```sh
+     # Example: seed keys rev 1 (or add each maintainer's key with --principal sub:<authentik_sub>)
      packsync-srv keyset propose \
        --origin https://packs.nocturn9x.space \
-       --add ./packsync-keys.json \
+       --add ./nocturn9x-op.pub.json --principal sub:<nocturn9x_sub> \
        --roles client,pack,index \
        --client-threshold 2 --pack-threshold 1 --index-threshold 1 \
        --expires-days 180 \
        --key /path/to/nocturn9x-root.key \
        -o keys-rev1.psproposal
-
-     packsync-srv cosign keys-rev1.psproposal \
-       --key /path/to/cl3t4p-root.key \
-       --push --server https://packs.nocturn9x.space --token-env PACKSYNC_PUSH_TOKEN
      ```
+   - Once signed `keys.json` defines `principals` on operational keys, the server enforces them automatically and supersedes legacy `PACKSYNC_KEY_BINDINGS` (any rotated-out entry remaining in `.env` logs a startup warning rather than blocking startup).
    - Renew `/client/keys.json` every ~5–6 months (before the `/admin` `< 30d` warning expires) with `packsync-srv keyset propose --server https://packs.nocturn9x.space --expires-days 180` + 2-of-3 Root `cosign` (same keys, no client rebuild).
-3. **Publish initial `packsync-core.jar` & execute 0-click migration:**
+4. **Publish initial `packsync-core.jar` & execute 0-click migration:**
    - Build finalized bootstrapper, core, and migrator: `./build.sh --root packsync-root.json` (which produces `packsync-core.jar`, `packsync.jar`, and `build/libs/packsync-migrator.jar` with the exact baked SHA-256 of `packsync.jar`).
    - Propose & 2-of-3 co-sign `packsync-core.jar` (`packsync-srv client propose ./packsync-core.jar --version 2.2.0 --min-java 17 --expires-days 180 --server https://packs.nocturn9x.space ...` + `cosign --push`).
    - Validate on a local Prism instance + Windows (with Defender active), then publish `packsync-next.jar` + `mods/packsync-migrator.jar` into the Forge pack and drop both once server logs confirm players are hitting `/client/release.json`.

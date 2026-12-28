@@ -9,8 +9,11 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
+import java.nio.channels.FileChannel;
+import java.nio.channels.OverlappingFileLockException;
 import java.nio.file.DirectoryStream;
 import java.nio.file.Files;
+import java.nio.file.StandardOpenOption;
 import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.nio.file.attribute.BasicFileAttributes;
@@ -97,7 +100,7 @@ public final class Bootstrapper {
                 : System.getProperty("packsync.url");
         String origin = deriveOrigin(rawUrl);
 
-        PreparedBoot prep = prepare(normGame, coreDir, origin, true);
+        PreparedBoot prep = prepare(normGame, coreDir, origin, true, true);
         executeCandidates(prep, normGame, selfJar, agentArgs, null, true);
     }
 
@@ -107,16 +110,23 @@ public final class Bootstrapper {
         Path normCache = cacheRoot.toAbsolutePath().normalize();
         Path coreDir = normCache.resolve("core");
         assertNoSymlinkUnderRoot(normCache, coreDir);
-        String origin = deriveOrigin(serverHint);
-        boolean requireVerifiedKeys = origin != null || isOnlineCliCommand(args);
+        boolean localOnly = isLocalOnlyCliCommand(args);
+        String origin = localOnly ? null : deriveOrigin(serverHint);
+        boolean requireVerifiedKeys = !localOnly && (origin != null || isOnlineCliCommand(args));
 
-        PreparedBoot prep = prepare(normCache, coreDir, origin, requireVerifiedKeys);
+        PreparedBoot prep = prepare(normCache, coreDir, origin, requireVerifiedKeys, !localOnly);
         return executeCandidates(prep, normCache, selfJar, null, args, false);
     }
 
     private static boolean isOnlineCliCommand(String[] args) {
         if (args == null || args.length == 0) return true; // double-click GUI
         return "install".equals(args[0]) || "gui".equals(args[0]) || "sync".equals(args[0]);
+    }
+
+    private static boolean isLocalOnlyCliCommand(String[] args) {
+        if (args == null || args.length == 0) return false;
+        return "-h".equals(args[0]) || "--help".equals(args[0])
+                || "hash".equals(args[0]) || "generate".equals(args[0]);
     }
 
     private record PreparedBoot(
@@ -129,7 +139,13 @@ public final class Bootstrapper {
             String baselineSha256
     ) {}
 
-    private static PreparedBoot prepare(Path guardRoot, Path coreDir, String origin, boolean requireVerifiedKeys) throws BootSecurityException {
+    private static PreparedBoot prepare(
+            Path guardRoot,
+            Path coreDir,
+            String origin,
+            boolean requireVerifiedKeys,
+            boolean allowOnlineCheck
+    ) throws BootSecurityException {
         try {
             assertNoSymlinkUnderRoot(guardRoot, coreDir);
             Files.createDirectories(coreDir);
@@ -140,6 +156,39 @@ public final class Bootstrapper {
             throw new BootSecurityException("Cannot create core cache directory " + coreDir + ": " + e.getMessage(), e);
         }
 
+        Path lockPath = coreDir.resolve(".boot.lock");
+        assertNoSymlinkUnderRoot(guardRoot, lockPath);
+        try (FileChannel lockChannel = openBootLock(lockPath)) {
+            return prepareLocked(guardRoot, coreDir, origin, requireVerifiedKeys, allowOnlineCheck);
+        } catch (IOException e) {
+            throw new BootSecurityException("Failed to release core cache lock: " + e.getMessage(), e);
+        }
+    }
+
+    private static FileChannel openBootLock(Path lockPath) {
+        try {
+            FileChannel ch = FileChannel.open(lockPath, StandardOpenOption.CREATE, StandardOpenOption.WRITE);
+            try {
+                ch.lock();
+                return ch;
+            } catch (OverlappingFileLockException | IOException e) {
+                BootLog.warn("Could not acquire core cache lock " + lockPath + ": " + e.getMessage());
+                try { ch.close(); } catch (IOException ignored) {}
+                return null;
+            }
+        } catch (IOException e) {
+            BootLog.warn("Could not open core cache lock " + lockPath + ": " + e.getMessage());
+            return null;
+        }
+    }
+
+    private static PreparedBoot prepareLocked(
+            Path guardRoot,
+            Path coreDir,
+            String origin,
+            boolean requireVerifiedKeys,
+            boolean allowOnlineCheck
+    ) throws BootSecurityException {
         CoreState state = loadState(guardRoot, coreDir);
         // 1. Crash-loop detection: if trying.json exists from a hard crash on previous launch, blacklist its SHA-256
         Path tryingFile = coreDir.resolve("trying.json");
@@ -216,9 +265,9 @@ public final class Bootstrapper {
             }
         }
 
-        // 3. Online self-update check (unless disabled via -Dpacksync.noSelfUpdate=true)
+        // 3. Online self-update check (unless disabled via -Dpacksync.noSelfUpdate=true or local-only CLI command)
         BootCrypto.VerifiedRelease latestRelease = null;
-        boolean onlineEnabled = !Boolean.getBoolean("packsync.noSelfUpdate");
+        boolean onlineEnabled = allowOnlineCheck && !Boolean.getBoolean("packsync.noSelfUpdate");
         if (onlineEnabled) {
             try {
                 // 3a. Sequential Root Chaining (/client/root/<V+1>.json)
@@ -305,8 +354,8 @@ public final class Bootstrapper {
                             + ", but local state previously verified v" + recordedRootVersion);
         }
 
-        // Enforce expiry on cached operational keyset even when offline / server returned 404
-        if (currentKeys != null && Instant.now().isAfter(currentKeys.expires)) {
+        // Enforce expiry on cached operational keyset when verification is active (online / agent / verify)
+        if (allowOnlineCheck && currentKeys != null && Instant.now().isAfter(currentKeys.expires)) {
             throw new BootSecurityException(
                     "Cached operational keyset expired at " + currentKeys.expires
                             + " and could not be refreshed (refusing stale/frozen keys)");
@@ -489,12 +538,16 @@ public final class Bootstrapper {
     private static void ensureCoreDownloaded(Path guardRoot, Path coreDir, BootCrypto.VerifiedRelease rel)
             throws IOException, BootSecurityException {
         Path target = coreDir.resolve(rel.sha256 + ".jar");
-        Path part = coreDir.resolve(rel.sha256 + ".jar.part");
         assertNoSymlinkUnderRoot(guardRoot, target);
-        assertNoSymlinkUnderRoot(guardRoot, part);
         if (verifyOnDiskSha(target, rel.sha256)) return;
+        Path part = Files.createTempFile(coreDir, "." + rel.sha256 + ".", ".jar.part");
+        assertNoSymlinkUnderRoot(guardRoot, part);
         BootLog.info("Downloading packsync-core " + rel.version + " (rev " + rel.revision + ", " + rel.size + " bytes)...");
-        BootHttp.downloadVerified(rel.url, part, target, rel.size, rel.sha256);
+        try {
+            BootHttp.downloadVerified(rel.url, part, target, rel.size, rel.sha256);
+        } finally {
+            try { Files.deleteIfExists(part); } catch (IOException ignored) {}
+        }
         BootLog.info("Verified packsync-core " + rel.version + " (" + rel.sha256 + ")");
     }
 

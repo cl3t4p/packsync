@@ -50,6 +50,17 @@ val prepareNextJarSha by tasks.registering {
             nextJarProp != null -> {
                 val f = rootProject.file(nextJarProp)
                 if (!f.isFile) throw GradleException("-PnextJar file not found: $f")
+                val allowNoRoot = providers.gradleProperty("allowNoKeys").orNull?.equals("true", ignoreCase = true) == true
+                    || providers.gradleProperty("allowLegacyKeys").orNull?.equals("true", ignoreCase = true) == true
+                if (!allowNoRoot) {
+                    val hasRoot = ZipFile(f).use { it.getEntry("packsync-root.json") != null }
+                    if (!hasRoot) {
+                        throw GradleException(
+                            "Refusing to build packsync-migrator.jar: -PnextJar ${f.name} does not contain /packsync-root.json " +
+                                "(pass -PallowNoKeys=true for dev builds)"
+                        )
+                    }
+                }
                 MessageDigest.getInstance("SHA-256").digest(f.readBytes()).joinToString("") { "%02x".format(it) }
             }
             else -> {

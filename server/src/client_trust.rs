@@ -18,10 +18,12 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::io::{self, IsTerminal, Write};
 use std::path::{Path, PathBuf};
+use std::time::Duration as StdDuration;
 
 pub const PROPOSAL_FORMAT: &str = "packsync-proposal-v1";
 pub const MAX_ROOT_CHAIN_HOPS: usize = 64;
 pub const MAX_CORE_JAR_BYTES: u64 = 64 * 1024 * 1024; // 64 MiB
+pub const MAX_METADATA_FETCH_BYTES: u64 = 2 * 1024 * 1024; // 2 MiB
 pub const EXPIRY_WARNING_DAYS: i64 = 30;
 pub const MAX_EXPIRES_DAYS: u64 = 3650; // 10 years
 pub const MAX_CORE_JAR_B64_BYTES: usize = ((MAX_CORE_JAR_BYTES as usize) / 3 + 2) * 4;
@@ -52,6 +54,10 @@ pub struct OperationalKeyEntry {
     pub roles: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub packs: Option<Vec<String>>,
+    /// Optional OIDC principal(s) bound to this key (e.g. `["sub:<authentik_sub>"]`).
+    /// Enforced server-side during publish/bundle commit and rotated automatically via `/client/keys.json`.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub principals: Option<Vec<String>>,
     pub ed25519: String,
     pub ml_dsa_87: String,
 }
@@ -169,12 +175,91 @@ impl VerifiedKeyset {
         Ok(())
     }
 
+    /// Returns true if any operational key in this signed keyset declares OIDC principal bindings.
+    pub fn has_signed_principals(&self) -> bool {
+        self.keys
+            .iter()
+            .any(|(e, _)| e.principals.as_ref().is_some_and(|ps| !ps.is_empty()))
+    }
+
+    /// Returns all active operational `key_id`s whose signed `principals` match `ident`
+    /// (`sub:<sub_lower>`, plain `<sub_lower>`, `user:<user_lower>`, or plain `<user_lower>`).
+    pub fn bound_keys_for_identity(&self, ident: &crate::oidc::AuthIdentity) -> Vec<String> {
+        let mut match_tokens: Vec<String> = Vec::new();
+        if let Some(ref sub) = ident.sub {
+            let sub_l = sub.trim().to_ascii_lowercase();
+            if !sub_l.is_empty() {
+                match_tokens.push(format!("sub:{sub_l}"));
+                if !sub_l.starts_with("sub:") && !sub_l.starts_with("user:") {
+                    match_tokens.push(sub_l);
+                }
+            }
+        }
+        let user_l = ident.user.trim().to_ascii_lowercase();
+        if !user_l.is_empty() {
+            match_tokens.push(format!("user:{user_l}"));
+            if !user_l.starts_with("sub:") && !user_l.starts_with("user:") {
+                match_tokens.push(user_l);
+            }
+        }
+        let mut out = Vec::new();
+        for (entry, _) in &self.keys {
+            if let Some(ref principals) = entry.principals
+                && principals.iter().any(|p| {
+                    let pl = p.trim().to_ascii_lowercase();
+                    match_tokens.iter().any(|t| t == &pl)
+                })
+            {
+                out.push(entry.key_id.clone());
+            }
+        }
+        out
+    }
+
+    /// Fail-closed principal binding lookup against signed `keys.json` `principals`.
+    /// Returns `Ok(None)` if no key in `keys.json` uses `principals`.
+    pub fn required_keys_for_identity(
+        &self,
+        ident: &crate::oidc::AuthIdentity,
+    ) -> Result<Option<Vec<String>>, String> {
+        if !self.has_signed_principals() {
+            return Ok(None);
+        }
+        let bound = self.bound_keys_for_identity(ident);
+        if !bound.is_empty() {
+            return Ok(Some(bound));
+        }
+        Err(format!(
+            "user '{}' is not bound to any active signing key in signed /client/keys.json (rev {})",
+            ident.user, self.payload.revision
+        ))
+    }
+
+    /// Maps normalized principal strings to their bound operational `key_id`s (for Admin UI display).
+    pub fn principal_bindings_map(&self) -> HashMap<String, Vec<String>> {
+        let mut map: HashMap<String, Vec<String>> = HashMap::new();
+        for (entry, _) in &self.keys {
+            if let Some(ref principals) = entry.principals {
+                for p in principals {
+                    let norm = p.trim().to_ascii_lowercase();
+                    if !norm.is_empty() {
+                        let list = map.entry(norm).or_default();
+                        if !list.contains(&entry.key_id) {
+                            list.push(entry.key_id.clone());
+                        }
+                    }
+                }
+            }
+        }
+        map
+    }
+
     /// Verifies a `packs/index.json` envelope enforcing live expiry, `"index"` role,
-    /// `thresholds.index`, and optional `PACKSYNC_KEY_BINDINGS` required signer.
+    /// `thresholds.index`, and optional required signer key ID(s).
     pub fn verify_index_envelope(
         &self,
         env: &SignedEnvelope,
-        required_key_id: Option<&str>,
+        required_key_ids: Option<&[String]>,
     ) -> Result<(Vec<u8>, String), String> {
         self.check_not_expired()?;
         let allowed = self.keys_for_role("index");
@@ -184,17 +269,17 @@ impl VerifiedKeyset {
             &allowed,
             self.payload.thresholds.index,
         )?;
-        enforce_required_signer(&signers, required_key_id)
+        enforce_required_signer(&signers, required_key_ids)
             .map(|primary| (bytes, primary))
     }
 
     /// Verifies a `packs/<pack>/<variant>/manifest.json` envelope enforcing live expiry,
-    /// `"pack"` role, per-pack scope (`packs[]`), `thresholds.pack`, and optional `PACKSYNC_KEY_BINDINGS`.
+    /// `"pack"` role, per-pack scope (`packs[]`), `thresholds.pack`, and optional required signer key ID(s).
     pub fn verify_pack_manifest_envelope(
         &self,
         env: &SignedEnvelope,
         pack_name: &str,
-        required_key_id: Option<&str>,
+        required_key_ids: Option<&[String]>,
     ) -> Result<(Vec<u8>, String), String> {
         self.check_not_expired()?;
         let allowed = self.pack_keys_for(pack_name);
@@ -211,20 +296,34 @@ impl VerifiedKeyset {
             self.payload.thresholds.pack,
         )
         .map_err(|e| format!("pack '{pack_name}' authorization failed: {e}"))?;
-        enforce_required_signer(&signers, required_key_id)
+        enforce_required_signer(&signers, required_key_ids)
             .map(|primary| (bytes, primary))
     }
 }
 
-fn enforce_required_signer(signers: &[String], required_key_id: Option<&str>) -> Result<String, String> {
-    if let Some(req) = required_key_id {
-        if let Some(found) = signers.iter().find(|k| k.eq_ignore_ascii_case(req)) {
+pub fn enforce_required_signer(
+    signers: &[String],
+    required_key_ids: Option<&[String]>,
+) -> Result<String, String> {
+    if let Some(reqs) = required_key_ids {
+        if let Some(found) = signers
+            .iter()
+            .find(|k| reqs.iter().any(|r| k.eq_ignore_ascii_case(r)))
+        {
             return Ok(found.clone());
         }
         let other = signers.first().map(String::as_str).unwrap_or("unknown");
-        return Err(format!(
-            "signed by key '{other}', but your account is bound to key '{req}'"
-        ));
+        return if reqs.len() == 1 {
+            Err(format!(
+                "signed by key '{other}', but your account is bound to key '{}'",
+                reqs[0]
+            ))
+        } else {
+            Err(format!(
+                "signed by key '{other}', but your account is bound to key(s) [{}]",
+                reqs.join(", ")
+            ))
+        };
     }
     signers
         .first()
@@ -610,6 +709,9 @@ pub fn verify_keyset_envelope(
                 }
             }
         }
+        if let Some(principals) = &entry.principals {
+            validate_principal_list(principals, &pk.key_id)?;
+        }
         if entry.has_role("client") {
             client_count += 1;
         }
@@ -648,6 +750,37 @@ pub fn verify_keyset_envelope(
     })
 }
 
+fn validate_principal_list(principals: &[String], key_id: &str) -> Result<(), String> {
+    let mut seen = HashSet::new();
+    for p in principals {
+        let trimmed = p.trim();
+        if trimmed.is_empty()
+            || trimmed.len() > 256
+            || trimmed != p
+            || trimmed.chars().any(|c| c.is_control() || c.is_whitespace())
+        {
+            return Err(format!(
+                "invalid principal binding '{p}' on key '{key_id}' (expected non-empty 'sub:<id>' or 'user:<name>' without whitespace/control chars)"
+            ));
+        }
+        if let Some(rest) = trimmed.strip_prefix("sub:") {
+            if rest.is_empty() {
+                return Err(format!("empty 'sub:' principal binding on key '{key_id}'"));
+            }
+        } else if let Some(rest) = trimmed.strip_prefix("user:")
+            && rest.is_empty()
+        {
+            return Err(format!("empty 'user:' principal binding on key '{key_id}'"));
+        }
+        if !seen.insert(trimmed.to_ascii_lowercase()) {
+            return Err(format!(
+                "duplicate principal binding '{trimmed}' on key '{key_id}'"
+            ));
+        }
+    }
+    Ok(())
+}
+
 pub fn verify_client_release_envelope(
     env: &SignedEnvelope,
     keyset: &VerifiedKeyset,
@@ -656,6 +789,9 @@ pub fn verify_client_release_envelope(
     check_expiry: bool,
     insecure_dev: bool,
 ) -> Result<VerifiedClientRelease, String> {
+    if check_expiry {
+        keyset.check_not_expired()?;
+    }
     let client_keys = keyset.keys_for_role("client");
     let (payload_bytes, signers) = verify_envelope_threshold(
         env,
@@ -942,6 +1078,13 @@ fn days_until(ts: &str) -> Option<i64> {
     Some(dt.signed_duration_since(Utc::now()).num_days())
 }
 
+fn is_expired_ts(ts: &str) -> bool {
+    match DateTime::parse_from_rfc3339(ts) {
+        Ok(dt) => Utc::now() > dt.with_timezone(&Utc),
+        Err(_) => true,
+    }
+}
+
 pub fn build_client_status_json(
     data_dir: &Path,
     pinned_root_path: Option<&Path>,
@@ -971,14 +1114,15 @@ pub fn build_client_status_json(
             });
             let keys_json = state.keyset.as_ref().map(|ks| {
                 let days = days_until(&ks.payload.expires);
+                let expired = is_expired_ts(&ks.payload.expires);
                 json!({
                     "revision": ks.payload.revision,
                     "origin": ks.payload.origin,
                     "generated": ks.payload.generated,
                     "expires": ks.payload.expires,
                     "days_remaining": days,
-                    "expiry_warning": days.map(|d| d < EXPIRY_WARNING_DAYS).unwrap_or(true),
-                    "expired": days.map(|d| d < 0).unwrap_or(false),
+                    "expiry_warning": expired || days.map(|d| d < EXPIRY_WARNING_DAYS).unwrap_or(true),
+                    "expired": expired,
                     "thresholds": ks.payload.thresholds,
                     "signers": ks.signers,
                     "keys": ks.payload.keys.iter().map(|k| json!({
@@ -986,11 +1130,13 @@ pub fn build_client_status_json(
                         "label": k.label,
                         "roles": k.roles,
                         "packs": k.packs,
+                        "principals": k.principals,
                     })).collect::<Vec<_>>(),
                 })
             });
             let release_json = state.release.as_ref().map(|rel| {
                 let days = days_until(&rel.payload.expires);
+                let expired = is_expired_ts(&rel.payload.expires);
                 let blob_present = data_dir.join("blobs").join(&rel.payload.sha256).is_file();
                 json!({
                     "revision": rel.payload.revision,
@@ -999,8 +1145,8 @@ pub fn build_client_status_json(
                     "generated": rel.payload.generated,
                     "expires": rel.payload.expires,
                     "days_remaining": days,
-                    "expiry_warning": days.map(|d| d < EXPIRY_WARNING_DAYS).unwrap_or(true),
-                    "expired": days.map(|d| d < 0).unwrap_or(false),
+                    "expiry_warning": expired || days.map(|d| d < EXPIRY_WARNING_DAYS).unwrap_or(true),
+                    "expired": expired,
                     "min_java": rel.payload.min_java,
                     "sha256": rel.payload.sha256,
                     "size": rel.payload.size,
@@ -1148,7 +1294,7 @@ pub fn preview_client_proposal(
                 }
                 let valid = count_valid_signers(&prop.envelope, CTX_ROOT, &next_keys)?;
                 let missing = next.threshold.saturating_sub(valid.len());
-                let validation_error = if missing > 0 {
+                let mut validation_error = if missing > 0 {
                     Some(format!(
                         "needs {missing} more root signature(s) ({}/{})",
                         valid.len(),
@@ -1157,10 +1303,39 @@ pub fn preview_client_proposal(
                 } else {
                     None
                 };
+                if validation_error.is_none() {
+                    match pinned_root_path {
+                        Some(pin_path) => match load_pinned_root_file(pin_path, insecure_dev) {
+                            Ok(pinned) => {
+                                if pinned.payload.version != 1
+                                    || pinned.payload.threshold != next.threshold
+                                    || pinned.payload.origin != next.origin
+                                    || pinned.keys.iter().map(|k| &k.key_id).collect::<BTreeSet<_>>()
+                                        != next_keys.iter().map(|k| &k.key_id).collect::<BTreeSet<_>>()
+                                {
+                                    validation_error = Some(
+                                        "root v1 proposal does not match server's pinned packsync-root.json"
+                                            .into(),
+                                    );
+                                }
+                            }
+                            Err(e) => {
+                                validation_error = Some(format!("failed to read server pinned root: {e}"));
+                            }
+                        },
+                        None if !insecure_dev => {
+                            validation_error = Some(
+                                "refusing to bootstrap unpinned Root v1 via API without PACKSYNC_ROOT_KEYS configured"
+                                    .into(),
+                            );
+                        }
+                        None => {}
+                    }
+                }
                 Ok(ProposalPreview {
                     kind: "root".into(),
                     ctx: CTX_ROOT.into(),
-                    ready_to_apply: missing == 0,
+                    ready_to_apply: validation_error.is_none(),
                     verified_signers: valid,
                     required_threshold: next.threshold,
                     missing_signatures: missing,
@@ -1449,9 +1624,14 @@ fn diff_keysets(prev: Option<&OperationalKeysetPayload>, next: &OperationalKeyse
                 "label": k.label,
                 "roles": k.roles,
                 "packs": k.packs,
+                "principals": k.principals,
             })),
             Some(old) => {
-                if old.roles != k.roles || old.packs != k.packs || old.label != k.label {
+                if old.roles != k.roles
+                    || old.packs != k.packs
+                    || old.label != k.label
+                    || old.principals != k.principals
+                {
                     changed.push(json!({
                         "key_id": k.key_id,
                         "label_before": old.label,
@@ -1460,6 +1640,8 @@ fn diff_keysets(prev: Option<&OperationalKeysetPayload>, next: &OperationalKeyse
                         "roles_after": k.roles,
                         "packs_before": old.packs,
                         "packs_after": k.packs,
+                        "principals_before": old.principals,
+                        "principals_after": k.principals,
                     }));
                 }
             }
@@ -1787,23 +1969,46 @@ fn read_single_or_bundle_pubkeys(paths: &[PathBuf]) -> Result<Vec<PublicKeyEntry
     Ok(out)
 }
 
-fn fetch_remote_json<T: for<'de> Deserialize<'de>>(url: &str) -> Result<Option<T>, String> {
-    let resp = ureq::get(url)
-        .header("User-Agent", "packsync-srv-cli/2.0")
-        .config()
+fn trust_http_agent(timeout_secs: u64) -> ureq::Agent {
+    let cfg = ureq::Agent::config_builder()
+        .timeout_global(Some(StdDuration::from_secs(timeout_secs)))
         .http_status_as_error(false)
-        .build()
+        .max_redirects(0)
+        .build();
+    ureq::Agent::new_with_config(cfg)
+}
+
+fn read_envelope_revision_hint(env: &SignedEnvelope) -> u64 {
+    B64.decode(&env.payload_b64)
+        .ok()
+        .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+        .and_then(|v| v.get("revision").and_then(Value::as_u64))
+        .unwrap_or(0)
+}
+
+fn fetch_remote_json<T: for<'de> Deserialize<'de>>(url: &str) -> Result<Option<T>, String> {
+    let agent = trust_http_agent(60);
+    let resp = agent
+        .get(url)
+        .header("User-Agent", "packsync-srv-cli/2.0")
         .call()
         .map_err(|e| format!("GET {url}: {e}"))?;
     let status = resp.status().as_u16();
     if status == 404 {
         return Ok(None);
     }
+    if (300..400).contains(&status) {
+        return Err(format!(
+            "GET {url} returned HTTP {status} redirect (redirects are refused for trust metadata)"
+        ));
+    }
     if status != 200 {
         return Err(format!("GET {url} returned HTTP {status}"));
     }
     let body = resp
         .into_body()
+        .with_config()
+        .limit(MAX_METADATA_FETCH_BYTES)
         .read_to_string()
         .map_err(|e| format!("read {url}: {e}"))?;
     let parsed: T = serde_json::from_str(&body).map_err(|e| format!("parse {url}: {e}"))?;
@@ -1856,7 +2061,11 @@ pub struct SyncedRemoteTrust {
     pub cache_dir: PathBuf,
     pub root: Option<VerifiedRoot>,
     pub keyset: Option<VerifiedKeyset>,
+    pub keyset_error: Option<String>,
     pub release: Option<VerifiedClientRelease>,
+    pub release_error: Option<String>,
+    pub remote_keyset_revision: u64,
+    pub remote_release_revision: u64,
 }
 
 fn load_cached_root_chain(
@@ -1962,17 +2171,37 @@ pub fn sync_remote_trust(opts: &TrustSyncOptions) -> Result<SyncedRemoteTrust, S
         let pinned = load_pinned_root_file(rk_path, opts.insecure_dev)?;
         normalize_and_check_origin(&pinned.payload.origin, Some(&origin), opts.insecure_dev)?;
         if let Some(ref existing) = current_root {
-            // If cached root already exists at same version, verify keys match; if newer cached, keep chained root
-            if existing.payload.version == pinned.payload.version {
+            // Verify the cached root chain matches the provided --root-keys anchor at pinned.payload.version
+            let anchor_to_check = if existing.payload.version == pinned.payload.version {
+                Some(existing.clone())
+            } else if existing.payload.version > pinned.payload.version {
+                let cached_step = cache_dir
+                    .join("roots")
+                    .join(format!("{}.json", pinned.payload.version));
+                if cached_step.is_file() {
+                    let raw_step = fs::read_to_string(&cached_step)
+                        .map_err(|e| format!("read {}: {e}", cached_step.display()))?;
+                    Some(parse_pinned_root(&raw_step, opts.insecure_dev)?)
+                } else {
+                    return Err(format!(
+                        "SECURITY ERROR: cached Root chain in {} starts above provided --root-keys v{} (cannot prove continuity)",
+                        cache_dir.display(),
+                        pinned.payload.version
+                    ));
+                }
+            } else {
+                None
+            };
+            if let Some(ref anchor) = anchor_to_check {
                 let existing_ids: BTreeSet<&str> =
-                    existing.keys.iter().map(|k| k.key_id.as_str()).collect();
+                    anchor.keys.iter().map(|k| k.key_id.as_str()).collect();
                 let pinned_ids: BTreeSet<&str> =
                     pinned.keys.iter().map(|k| k.key_id.as_str()).collect();
-                if existing_ids != pinned_ids || existing.payload.threshold != pinned.payload.threshold {
+                if existing_ids != pinned_ids || anchor.payload.threshold != pinned.payload.threshold {
                     return Err(format!(
                         "SECURITY ERROR: provided --root-keys ({}) conflicts with cached Root v{} for '{origin}' in {}",
                         rk_path.display(),
-                        existing.payload.version,
+                        anchor.payload.version,
                         cache_dir.display()
                     ));
                 }
@@ -1998,7 +2227,11 @@ pub fn sync_remote_trust(opts: &TrustSyncOptions) -> Result<SyncedRemoteTrust, S
                 cache_dir,
                 root: None,
                 keyset: None,
+                keyset_error: None,
                 release: None,
+                release_error: None,
+                remote_keyset_revision: 0,
+                remote_release_revision: 0,
             });
         };
         let raw_v1 = serde_json::to_string(&env).map_err(|e| format!("serialize root v1: {e}"))?;
@@ -2076,30 +2309,53 @@ pub fn sync_remote_trust(opts: &TrustSyncOptions) -> Result<SyncedRemoteTrust, S
     }
 
     // 2. Fetch & cryptographically verify /client/keys.json against verified Root
+    // If Root recently rotated and remote keys.json is awaiting re-signing, surface `keyset_error`
+    // without deadlocking recovery CLI commands (`keyset propose`, `cosign --push`, `trust sync`).
     let keys_url = format!("{origin}/client/keys.json");
-    let keyset = match fetch_remote_json::<SignedEnvelope>(&keys_url)? {
+    let mut remote_keyset_revision = if cached_keys_path.is_file() {
+        read_disk_revision(&cached_keys_path)
+    } else {
+        0
+    };
+    let (keyset, keyset_error) = match fetch_remote_json::<SignedEnvelope>(&keys_url)? {
         Some(env) => {
-            let ks = verify_keyset_envelope(
+            remote_keyset_revision = remote_keyset_revision.max(read_envelope_revision_hint(&env));
+            match verify_keyset_envelope(
                 &env,
                 &root,
                 Some(&origin),
                 min_keys_rev,
                 false,
                 opts.insecure_dev,
-            )
-            .map_err(|e| format!("SECURITY ERROR: remote {keys_url} failed verification: {e}"))?;
-            atomic_write_json(&cached_keys_path, &env)?;
-            Some(ks)
+            ) {
+                Ok(ks) => {
+                    atomic_write_json(&cached_keys_path, &env)?;
+                    remote_keyset_revision = remote_keyset_revision.max(ks.payload.revision);
+                    (Some(ks), None)
+                }
+                Err(e) => {
+                    eprintln!(
+                        "WARNING: remote {keys_url} does not verify under Root v{}: {e}",
+                        root.payload.version
+                    );
+                    (None, Some(e))
+                }
+            }
         }
-        None => cached_keyset,
+        None => (cached_keyset, None),
     };
 
     // 3. Fetch & cryptographically verify /client/release.json against verified Keyset
     let cached_rel_path = cache_dir.join("release.json");
     let mut cached_release: Option<VerifiedClientRelease> = None;
     let mut min_rel_rev = 1u64;
+    let mut remote_release_revision = if cached_rel_path.is_file() {
+        read_disk_revision(&cached_rel_path)
+    } else {
+        0
+    };
     if cached_rel_path.is_file() {
-        min_rel_rev = read_disk_revision(&cached_rel_path).max(1);
+        min_rel_rev = remote_release_revision.max(1);
         if let Some(ref ks) = keyset
             && let Ok(raw) = fs::read_to_string(&cached_rel_path)
             && let Ok(env) = serde_json::from_str::<SignedEnvelope>(&raw)
@@ -2113,14 +2369,17 @@ pub fn sync_remote_trust(opts: &TrustSyncOptions) -> Result<SyncedRemoteTrust, S
             )
         {
             min_rel_rev = min_rel_rev.max(rel.payload.revision);
+            remote_release_revision = remote_release_revision.max(rel.payload.revision);
             cached_release = Some(rel);
         }
     }
 
-    let release = if let Some(ref ks) = keyset {
+    let (release, release_error) = if let Some(ref ks) = keyset {
         let rel_url = format!("{origin}/client/release.json");
         match fetch_remote_json::<SignedEnvelope>(&rel_url)? {
             Some(env) => {
+                remote_release_revision =
+                    remote_release_revision.max(read_envelope_revision_hint(&env));
                 match verify_client_release_envelope(
                     &env,
                     ks,
@@ -2131,18 +2390,19 @@ pub fn sync_remote_trust(opts: &TrustSyncOptions) -> Result<SyncedRemoteTrust, S
                 ) {
                     Ok(rel) => {
                         atomic_write_json(&cached_rel_path, &env)?;
-                        Some(rel)
+                        remote_release_revision = remote_release_revision.max(rel.payload.revision);
+                        (Some(rel), None)
                     }
                     Err(e) => {
                         eprintln!("WARNING: remote {rel_url} does not verify under current keys.json: {e}");
-                        cached_release
+                        (None, Some(e))
                     }
                 }
             }
-            None => cached_release,
+            None => (cached_release, None),
         }
     } else {
-        None
+        (None, None)
     };
 
     Ok(SyncedRemoteTrust {
@@ -2150,13 +2410,18 @@ pub fn sync_remote_trust(opts: &TrustSyncOptions) -> Result<SyncedRemoteTrust, S
         cache_dir,
         root: Some(root),
         keyset,
+        keyset_error,
         release,
+        release_error,
+        remote_keyset_revision,
+        remote_release_revision,
     })
 }
 
 /// Resolves verified operational keys for `--server` from the local verified trust cache
 /// (syncing Root chains + `/client/keys.json` automatically). Used by `push`, `sign`, `bundle`,
 /// and `bundle-unpublish` so maintainers never need to pass `--pub` or `--root-keys` after initial setup.
+/// Fails closed if `/client/keys.json` is invalid or expired.
 pub fn resolve_trusted_keys_for_server(
     server_url: &str,
     root_keys: Option<&Path>,
@@ -2186,6 +2451,12 @@ pub fn resolve_trusted_keys_for_server(
         interactive,
         insecure_dev,
     })?;
+    if let Some(ref ke) = synced.keyset_error {
+        return Err(format!(
+            "SECURITY ERROR: remote {}/client/keys.json failed verification: {ke}",
+            synced.origin
+        ));
+    }
     if let Some(ref ks) = synced.keyset {
         ks.check_not_expired()?;
     }
@@ -2218,6 +2489,11 @@ pub fn run_trust_init(opts: &TrustSyncOptions) -> Result<(), String> {
             ks.payload.keys.len(),
             sanitize_terminal_str(&ks.payload.expires)
         );
+    } else if let Some(ref ke) = synced.keyset_error {
+        println!(
+            "  Keys:    NEEDS RE-SIGNING ({})",
+            sanitize_terminal_str(ke)
+        );
     } else {
         println!("  Keys:    (not published on server yet)");
     }
@@ -2227,6 +2503,11 @@ pub fn run_trust_init(opts: &TrustSyncOptions) -> Result<(), String> {
             sanitize_terminal_str(&rel.payload.version),
             rel.payload.revision,
             rel.payload.sha256
+        );
+    } else if let Some(ref re) = synced.release_error {
+        println!(
+            "  Release: NEEDS RE-SIGNING ({})",
+            sanitize_terminal_str(re)
         );
     }
     Ok(())
@@ -2294,8 +2575,14 @@ pub fn run_trust_status(trust_cache: Option<&Path>, server_filter: Option<&str>,
                         sanitize_terminal_str(&ks.payload.expires)
                     );
                     for (ok, _) in &ks.keys {
+                        let princ = ok
+                            .principals
+                            .as_ref()
+                            .filter(|ps| !ps.is_empty())
+                            .map(|ps| format!(" principals=[{}]", ps.join(",")))
+                            .unwrap_or_default();
                         println!(
-                            "    - {} ({}) roles=[{}] packs={}",
+                            "    - {} ({}) roles=[{}] packs={}{}",
                             sanitize_terminal_str(&ok.key_id),
                             sanitize_terminal_str(ok.label.as_deref().unwrap_or("unlabeled")),
                             sanitize_terminal_str(&ok.roles.join(",")),
@@ -2304,7 +2591,8 @@ pub fn run_trust_status(trust_cache: Option<&Path>, server_filter: Option<&str>,
                                     .as_ref()
                                     .map(|ps| ps.join(","))
                                     .unwrap_or_else(|| "*".into())
-                            )
+                            ),
+                            sanitize_terminal_str(&princ)
                         );
                     }
                 }
@@ -2488,7 +2776,9 @@ pub struct KeysetProposeOptions<'a> {
     pub add_pubs: Vec<PathBuf>,
     pub roles: Vec<String>,
     pub packs: Option<Vec<String>>,
+    pub principals: Option<Vec<String>>,
     pub revoke: Vec<String>,
+    pub revision_override: Option<u64>,
     pub client_threshold: Option<usize>,
     pub pack_threshold: Option<usize>,
     pub index_threshold: Option<usize>,
@@ -2499,6 +2789,7 @@ pub struct KeysetProposeOptions<'a> {
 }
 
 pub fn run_keyset_propose(opts: KeysetProposeOptions<'_>) -> Result<(), String> {
+    let mut remote_rev_floor = 0u64;
     let cur: Option<OperationalKeysetPayload> = if let Some(ref path) = opts.current_keys {
         let (_, val) = crate::storage::decode_envelope_payload(path)?;
         Some(serde_json::from_value(val).map_err(|e| format!("parse {}: {e}", path.display()))?)
@@ -2511,6 +2802,14 @@ pub fn run_keyset_propose(opts: KeysetProposeOptions<'_>) -> Result<(), String> 
             interactive: true,
             insecure_dev: opts.insecure_dev,
         })?;
+        if let Some(ref ke) = synced.keyset_error {
+            return Err(format!(
+                "SECURITY ERROR: remote {}/client/keys.json failed verification: {ke} (if recovering from an emergency Root rotation, pass --current-keys <local-keys.json> or --origin <url> --revision {} to build the replacement keyset explicitly)",
+                synced.origin,
+                synced.remote_keyset_revision.saturating_add(1)
+            ));
+        }
+        remote_rev_floor = synced.remote_keyset_revision;
         synced.keyset.map(|ks| ks.payload)
     } else {
         None
@@ -2540,7 +2839,18 @@ pub fn run_keyset_propose(opts: KeysetProposeOptions<'_>) -> Result<(), String> 
     } else {
         opts.roles.clone()
     };
-    for entry in read_single_or_bundle_pubkeys(&opts.add_pubs)? {
+    let add_entries = read_single_or_bundle_pubkeys(&opts.add_pubs)?;
+    if opts.principals.as_ref().is_some_and(|p| !p.is_empty()) && add_entries.len() > 1 {
+        return Err(
+            "--principal can only be specified when adding/updating a single key at a time (run separate --add calls or edit per key)"
+                .into(),
+        );
+    }
+    for entry in add_entries {
+        let prev_principals = keys
+            .iter()
+            .find(|k| k.key_id == entry.key_id)
+            .and_then(|k| k.principals.clone());
         keys.retain(|k| k.key_id != entry.key_id);
         keys.push(OperationalKeyEntry {
             key_id: entry.key_id,
@@ -2548,6 +2858,7 @@ pub fn run_keyset_propose(opts: KeysetProposeOptions<'_>) -> Result<(), String> 
             label: entry.label,
             roles: add_roles.clone(),
             packs: opts.packs.clone(),
+            principals: opts.principals.clone().or(prev_principals),
             ed25519: entry.ed25519,
             ml_dsa_87: entry.ml_dsa_87,
         });
@@ -2568,7 +2879,13 @@ pub fn run_keyset_propose(opts: KeysetProposeOptions<'_>) -> Result<(), String> 
             .or_else(|| prev_thr.map(|t| t.index))
             .unwrap_or(1),
     };
-    let next_rev = cur.as_ref().map(|c| c.revision + 1).unwrap_or(1);
+    let next_rev = opts.revision_override.unwrap_or_else(|| {
+        cur.as_ref()
+            .map(|c| c.revision)
+            .unwrap_or(0)
+            .max(remote_rev_floor)
+            .saturating_add(1)
+    });
     let expires = validate_expires_days(opts.expires_days)?;
 
     let next = OperationalKeysetPayload {
@@ -2647,6 +2964,9 @@ fn validate_keyset_payload_structure(
                     return Err(format!("invalid pack scope '{p}' on key '{}'", pk.key_id));
                 }
             }
+        }
+        if let Some(ref principals) = entry.principals {
+            validate_principal_list(principals, &pk.key_id)?;
         }
         if entry.has_role("client") {
             client_n += 1;
@@ -2729,8 +3049,9 @@ pub fn run_client_propose(opts: ClientProposeOptions<'_>) -> Result<(), String> 
         })?;
         synced
             .release
-            .map(|r| r.payload.revision + 1)
-            .unwrap_or(1)
+            .map(|r| r.payload.revision)
+            .unwrap_or(synced.remote_release_revision)
+            .saturating_add(1)
     } else {
         1
     };
@@ -2971,39 +3292,58 @@ pub fn run_cosign(opts: CosignOptions<'_>) -> Result<(), String> {
                     .as_ref()
                     .map(|ps| ps.join(","))
                     .unwrap_or_else(|| "*".into());
+                let princ_str = k
+                    .principals
+                    .as_ref()
+                    .filter(|ps| !ps.is_empty())
+                    .map(|ps| ps.join(","))
+                    .unwrap_or_else(|| "-".into());
                 match prev_map.get(k.key_id.as_str()) {
                     None if prev.is_some() => println!(
-                        "    + {} ({}) roles=[{}] packs={} [ADDED]",
+                        "    + {} ({}) roles=[{}] packs={} principals=[{}] [ADDED]",
                         sanitize_terminal_str(&k.key_id),
                         sanitize_terminal_str(k.label.as_deref().unwrap_or("unlabeled")),
                         sanitize_terminal_str(&k.roles.join(",")),
-                        sanitize_terminal_str(&packs_str)
+                        sanitize_terminal_str(&packs_str),
+                        sanitize_terminal_str(&princ_str)
                     ),
                     Some(old)
-                        if old.roles != k.roles || old.packs != k.packs || old.label != k.label =>
+                        if old.roles != k.roles
+                            || old.packs != k.packs
+                            || old.label != k.label
+                            || old.principals != k.principals =>
                     {
                         let old_packs = old
                             .packs
                             .as_ref()
                             .map(|ps| ps.join(","))
                             .unwrap_or_else(|| "*".into());
+                        let old_princ = old
+                            .principals
+                            .as_ref()
+                            .filter(|ps| !ps.is_empty())
+                            .map(|ps| ps.join(","))
+                            .unwrap_or_else(|| "-".into());
                         println!(
-                            "    ~ {} ({} -> {}) roles=[{} -> {}] packs=[{} -> {}] [MODIFIED]",
+                            "    ~ {} ({} -> {}) roles=[{} -> {}] packs=[{} -> {}] principals=[{} -> {}] [MODIFIED]",
                             sanitize_terminal_str(&k.key_id),
                             sanitize_terminal_str(old.label.as_deref().unwrap_or("unlabeled")),
                             sanitize_terminal_str(k.label.as_deref().unwrap_or("unlabeled")),
                             sanitize_terminal_str(&old.roles.join(",")),
                             sanitize_terminal_str(&k.roles.join(",")),
                             sanitize_terminal_str(&old_packs),
-                            sanitize_terminal_str(&packs_str)
+                            sanitize_terminal_str(&packs_str),
+                            sanitize_terminal_str(&old_princ),
+                            sanitize_terminal_str(&princ_str)
                         );
                     }
                     _ => println!(
-                        "      {} ({}) roles=[{}] packs={}",
+                        "      {} ({}) roles=[{}] packs={} principals=[{}]",
                         sanitize_terminal_str(&k.key_id),
                         sanitize_terminal_str(k.label.as_deref().unwrap_or("unlabeled")),
                         sanitize_terminal_str(&k.roles.join(",")),
-                        sanitize_terminal_str(&packs_str)
+                        sanitize_terminal_str(&packs_str),
+                        sanitize_terminal_str(&princ_str)
                     ),
                 }
             }
@@ -3112,17 +3452,26 @@ pub fn run_cosign(opts: CosignOptions<'_>) -> Result<(), String> {
             .ok_or_else(|| "--push requires --token or --token-env".to_string())?;
         let endpoint = format!("{server}/api/admin/client/proposal/apply");
         let body = serde_json::to_vec(&prop).map_err(|e| format!("serialize proposal: {e}"))?;
-        let resp = ureq::post(&endpoint)
+        let agent = trust_http_agent(120);
+        let resp = agent
+            .post(&endpoint)
             .header("Authorization", &format!("Bearer {}", token.trim()))
             .header("Content-Type", "application/json")
             .header("User-Agent", "packsync-srv-cli/2.0")
-            .config()
-            .http_status_as_error(false)
-            .build()
             .send(&body[..])
             .map_err(|e| format!("POST {endpoint}: {e}"))?;
         let status = resp.status().as_u16();
-        let resp_body = resp.into_body().read_to_string().unwrap_or_default();
+        if (300..400).contains(&status) {
+            return Err(format!(
+                "POST {endpoint} returned HTTP {status} redirect (refusing to redirect authenticated proposal push)"
+            ));
+        }
+        let resp_body = resp
+            .into_body()
+            .with_config()
+            .limit(MAX_METADATA_FETCH_BYTES)
+            .read_to_string()
+            .unwrap_or_default();
         if status != 200 {
             return Err(format!("POST {endpoint} failed (HTTP {status}): {resp_body}"));
         }
@@ -3222,6 +3571,7 @@ mod tests {
                         label: e.label,
                         roles: vec!["client".into(), "pack".into(), "index".into()],
                         packs: Some(vec!["*".into()]),
+                        principals: None,
                         ed25519: e.ed25519,
                         ml_dsa_87: e.ml_dsa_87,
                     }
@@ -3321,6 +3671,7 @@ mod tests {
                 label: e.label,
                 roles: vec!["client".into(), "pack".into(), "index".into()],
                 packs: None,
+                principals: None,
                 ed25519: e.ed25519,
                 ml_dsa_87: e.ml_dsa_87,
             }],
@@ -3372,6 +3723,7 @@ mod tests {
                 label: e.label,
                 roles: roles.iter().map(|r| r.to_string()).collect(),
                 packs,
+                principals: None,
                 ed25519: e.ed25519,
                 ml_dsa_87: e.ml_dsa_87,
             }
@@ -3520,5 +3872,154 @@ mod tests {
         };
         let err = preview_client_proposal(&dir.path().join("data"), None, Some(origin), &prop, false).unwrap_err();
         assert!(err.contains("too many signatures"), "got: {err}");
+    }
+
+    #[test]
+    fn signed_principals_enforced_and_expired_keyset_blocks_client_release() {
+        let dir = tempfile::tempdir().unwrap();
+        let origin = "https://packs.example.com";
+        let data = dir.path().join("data");
+
+        let r1 = HybridKeyPair::generate(Some("r1".into())).unwrap();
+        let op1 = HybridKeyPair::generate(Some("op1".into())).unwrap();
+        let op2 = HybridKeyPair::generate(Some("op2".into())).unwrap();
+        let op1_new = HybridKeyPair::generate(Some("op1-new".into())).unwrap();
+
+        let root_env = make_root(origin, 1, 1, &[&r1], &[&r1]);
+        let pinned_path = dir.path().join("pinned-root.json");
+        atomic_write_json(&pinned_path, &root_env).unwrap();
+
+        // Preview unpinned Root v1 in prod mode must report ready_to_apply=false (matching apply)
+        let prop_r1 = ProposalFile {
+            format: PROPOSAL_FORMAT.into(),
+            kind: "root".into(),
+            ctx: CTX_ROOT.into(),
+            envelope: root_env.clone(),
+            core_jar_b64: None,
+        };
+        let prev_unpinned = preview_client_proposal(&data, None, Some(origin), &prop_r1, false).unwrap();
+        assert!(!prev_unpinned.ready_to_apply);
+        assert!(prev_unpinned.validation_error.as_deref().unwrap_or("").contains("PACKSYNC_ROOT_KEYS"));
+
+        // Apply with pinned root
+        apply_client_proposal(&data, Some(&pinned_path), Some(origin), &prop_r1, false, "test").unwrap();
+
+        // Build keyset with signed `principals` (including dual-key transition for sub:alice)
+        let mk_entry = |k: &HybridKeyPair, principals: Option<Vec<String>>| {
+            let e = k.public_entry();
+            OperationalKeyEntry {
+                key_id: e.key_id,
+                alg: e.alg,
+                label: e.label,
+                roles: vec!["client".into(), "pack".into(), "index".into()],
+                packs: Some(vec!["*".into()]),
+                principals,
+                ed25519: e.ed25519,
+                ml_dsa_87: e.ml_dsa_87,
+            }
+        };
+        let ks_payload = OperationalKeysetPayload {
+            schema: 1,
+            revision: 1,
+            origin: origin.into(),
+            generated: Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true),
+            expires: (Utc::now() + Duration::days(30)).to_rfc3339_opts(SecondsFormat::Secs, true),
+            thresholds: RoleThresholds { client: 1, pack: 1, index: 1 },
+            keys: vec![
+                mk_entry(&op1, Some(vec!["sub:alice-sub-1".into()])),
+                mk_entry(&op1_new, Some(vec!["sub:alice-sub-1".into()])),
+                mk_entry(&op2, Some(vec!["sub:bob-sub-2".into()])),
+            ],
+        };
+        let ks_env = sign_envelope(&serde_json::to_vec(&ks_payload).unwrap(), CTX_KEYS, &[&r1]).unwrap();
+        apply_client_proposal(
+            &data,
+            Some(&pinned_path),
+            Some(origin),
+            &ProposalFile { format: PROPOSAL_FORMAT.into(), kind: "keys".into(), ctx: CTX_KEYS.into(), envelope: ks_env, core_jar_b64: None },
+            false,
+            "test",
+        ).unwrap();
+
+        let loaded = load_verified_keyset_only(&data, Some(&pinned_path), Some(origin), true, false)
+            .unwrap()
+            .unwrap();
+        assert!(loaded.has_signed_principals());
+
+        let alice = crate::oidc::AuthIdentity {
+            sid: None,
+            sub: Some("alice-sub-1".into()),
+            user: "alice".into(),
+            email: None,
+            groups: vec!["maintainers".into()],
+            csrf_token: None,
+            via_cli_token: false,
+            cli_scope: None,
+        };
+        let unbound = crate::oidc::AuthIdentity {
+            sid: None,
+            sub: Some("eve-sub-9".into()),
+            user: "eve".into(),
+            email: None,
+            groups: vec!["maintainers".into()],
+            csrf_token: None,
+            via_cli_token: false,
+            cli_scope: None,
+        };
+        let alice_keys = loaded.required_keys_for_identity(&alice).unwrap().unwrap();
+        assert_eq!(alice_keys.len(), 2);
+        assert!(alice_keys.contains(&op1.key_id));
+        assert!(alice_keys.contains(&op1_new.key_id));
+        assert!(loaded.required_keys_for_identity(&unbound).is_err());
+
+        // Alice can verify manifests signed by either her old or new transition key, but NOT Bob's key
+        let mf_old = sign_envelope(b"{}", CTX_MANIFEST, &[&op1]).unwrap();
+        let mf_new = sign_envelope(b"{}", CTX_MANIFEST, &[&op1_new]).unwrap();
+        let mf_bob = sign_envelope(b"{}", CTX_MANIFEST, &[&op2]).unwrap();
+        assert!(loaded.verify_pack_manifest_envelope(&mf_old, "my-pack", Some(&alice_keys)).is_ok());
+        assert!(loaded.verify_pack_manifest_envelope(&mf_new, "my-pack", Some(&alice_keys)).is_ok());
+        assert!(loaded.verify_pack_manifest_envelope(&mf_bob, "my-pack", Some(&alice_keys)).is_err());
+
+        // Write an expired keys.json (1 hour in the past — tests both 24h blind-spot fix and release rejection)
+        let mut exp_ks = ks_payload.clone();
+        exp_ks.revision = 2;
+        exp_ks.expires = (Utc::now() - Duration::hours(1)).to_rfc3339_opts(SecondsFormat::Secs, true);
+        let exp_ks_env = sign_envelope(&serde_json::to_vec(&exp_ks).unwrap(), CTX_KEYS, &[&r1]).unwrap();
+        atomic_write_json(&keys_path(&data), &exp_ks_env).unwrap();
+
+        // Status JSON must report expired=true even when expired only 1 hour ago
+        let status = build_client_status_json(&data, Some(&pinned_path), Some(origin), false);
+        assert_eq!(status["keys"]["expired"], json!(true));
+        assert_eq!(status["keys"]["expiry_warning"], json!(true));
+
+        // Client release proposal signed under expired keys.json MUST be rejected by both preview and apply
+        let core_bytes = b"core-jar-under-expired-keys";
+        let core_sha = hex::encode(Sha256::digest(core_bytes));
+        let rel_payload = ClientReleasePayload {
+            schema: 1,
+            revision: 1,
+            version: "2.2.1".into(),
+            origin: origin.into(),
+            generated: Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true),
+            expires: (Utc::now() + Duration::days(30)).to_rfc3339_opts(SecondsFormat::Secs, true),
+            min_java: 17,
+            sha256: core_sha.clone(),
+            size: core_bytes.len() as u64,
+            url: format!("{origin}/files/{core_sha}"),
+            notes: None,
+        };
+        let rel_env = sign_envelope(&serde_json::to_vec(&rel_payload).unwrap(), CTX_CLIENT, &[&op1]).unwrap();
+        let rel_prop = ProposalFile {
+            format: PROPOSAL_FORMAT.into(),
+            kind: "client".into(),
+            ctx: CTX_CLIENT.into(),
+            envelope: rel_env,
+            core_jar_b64: Some(B64.encode(core_bytes)),
+        };
+        let prev_rel = preview_client_proposal(&data, Some(&pinned_path), Some(origin), &rel_prop, false).unwrap();
+        assert!(!prev_rel.ready_to_apply);
+        assert!(prev_rel.validation_error.as_deref().unwrap_or("").contains("expired"));
+        let err = apply_client_proposal(&data, Some(&pinned_path), Some(origin), &rel_prop, false, "test").unwrap_err();
+        assert!(err.contains("expired"), "got: {err}");
     }
 }

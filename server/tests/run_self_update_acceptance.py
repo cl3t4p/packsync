@@ -979,6 +979,12 @@ public class UnionUriTest {
         Path p2 = PacksyncMigrator.parseCodeSourceUri(u2);
         if (!modJar.equals(p2)) throw new AssertionError("jar:file mismatch: " + p2 + " vs " + modJar);
 
+        // Test RFC 3986 percent-decoding preserves literal '+' in directory names (unlike URLDecoder)
+        URI uPlus = URI.create("union:///tmp/Val%20di%20Foggia+Shaders/mods/packsync-migrator.jar%2342!/");
+        Path pPlus = PacksyncMigrator.parseCodeSourceUri(uPlus);
+        Path wantPlus = Path.of("/tmp/Val di Foggia+Shaders/mods/packsync-migrator.jar").toAbsolutePath().normalize();
+        if (!wantPlus.equals(pPlus)) throw new AssertionError("literal '+' corrupted: " + pPlus + " vs " + wantPlus);
+
         // Test Windows sun.java.command --gameDir parsing
         String gd = PacksyncMigrator.gameDirFromCommand("cpw.mods.bootstraplauncher.BootstrapLauncher --gameDir \\"C:\\\\Users\\\\Player Name\\\\minecraft\\" --assetsDir foo");
         if (!"C:\\\\Users\\\\Player Name\\\\minecraft".equals(gd)) throw new AssertionError("gameDirFromCommand mismatch: " + gd);
@@ -1063,7 +1069,36 @@ public class UnionUriTest {
             assert r_no_root.returncode != 0 and "PACKSYNC_ROOT_KEYS" in r_no_root.stderr, (r_no_root.stdout, r_no_root.stderr)
             print("[PASS] 24: Production packsync-srv serve refuses startup without PACKSYNC_ROOT_KEYS")
 
-            print("\nALL 24 SELF-UPDATE, MIGRATION & SECURITY REGRESSION TESTS PASSED!")
+            # ------------------------------------------------------------------
+            # 25. Offline local-only CLI commands (--help, hash) skip online update checks
+            # ------------------------------------------------------------------
+            offline_cache = tmp / "offline_cli_cache"
+            sample_hash_file = tmp / "sample-hash.bin"
+            sample_hash_file.write_bytes(b"packsync-offline-cli-check")
+            r_help = run([
+                JAVA,
+                f"-Dpacksync.root={pinned_root}",
+                f"-Dpacksync.cacheDir={offline_cache}",
+                "-Dpacksync.insecureDev=true",
+                "-Djava.awt.headless=true",
+                "-jar", str(BOOT_JAR),
+                "--help",
+            ])
+            assert "packsync " in r_help.stdout, r_help.stdout
+            r_hash = run([
+                JAVA,
+                f"-Dpacksync.root={pinned_root}",
+                f"-Dpacksync.cacheDir={offline_cache}",
+                "-Dpacksync.insecureDev=true",
+                "-Djava.awt.headless=true",
+                "-jar", str(BOOT_JAR),
+                "hash", str(sample_hash_file),
+            ])
+            assert sha256(sample_hash_file) in r_hash.stdout, r_hash.stdout
+            assert not (offline_cache / "core" / "keys.json").exists(), "local-only CLI commands should not fetch remote keys.json"
+            print("[PASS] 25: Offline local-only CLI commands (--help, hash) run without network self-update")
+
+            print("\nALL 25 SELF-UPDATE, MIGRATION & SECURITY REGRESSION TESTS PASSED!")
         finally:
             srv.close()
 

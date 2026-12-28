@@ -44,6 +44,10 @@ final class Http {
 
     private Http() {}
 
+    static void shutdown() {
+        WATCHDOG.shutdownNow();
+    }
+
     /** What was downloaded, and the address it came from after redirects. */
     record Document(URI uri, byte[] body) {}
 

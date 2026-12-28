@@ -101,7 +101,10 @@ public final class Installer {
             }
         } catch (IOException ignored) {
         }
-        return Settings.get("server");
+        String fromSettings = Settings.get("server");
+        if (fromSettings != null && !fromSettings.isBlank()) return fromSettings;
+        com.cl3t4p.packsync.bootapi.CoreContext ctx = CoreMain.activeContext();
+        return ctx != null && ctx.clientOrigin() != null && !ctx.clientOrigin().isBlank() ? ctx.clientOrigin() : null;
     }
 
     /** {@code https://packs.example.com} or a full {@code .../packs/index.json} URL. */
@@ -1156,7 +1159,7 @@ public final class Installer {
     }
 
     /** Optionally pre-seeds {@code <gameDir>/.packsync/core/} from installer's verified bootstrap cache. */
-    private static void preseedCoreCache(Path gameDir, Listener l) {
+    private static void preseedCoreCache(Path gameDir, Listener l) throws SecurityViolationException {
         com.cl3t4p.packsync.bootapi.CoreContext ctx = CoreMain.activeContext();
         if (ctx == null || ctx.extras() == null) return;
         String cacheDirStr = ctx.extras().get("coreCacheDir");
@@ -1194,10 +1197,14 @@ public final class Installer {
             if (sha != null && sha.matches("[0-9a-f]{64}")) {
                 Path sj = srcDir.resolve(sha + ".jar");
                 if (Files.isRegularFile(sj)) {
-                    Files.copy(sj, dstDir.resolve(sha + ".jar"), StandardCopyOption.REPLACE_EXISTING);
+                    Path dj = dstDir.resolve(sha + ".jar");
+                    Sync.assertNoSymlinkUnderRoot(gameDir, dj);
+                    Files.copy(sj, dj, StandardCopyOption.REPLACE_EXISTING);
                 }
             }
             if (l != null) l.log("Pre-seeded verified core cache in " + dstDir);
+        } catch (SecurityViolationException sec) {
+            throw sec;
         } catch (Exception ignored) {
         }
     }

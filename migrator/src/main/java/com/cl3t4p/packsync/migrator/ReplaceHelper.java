@@ -52,13 +52,15 @@ public final class ReplaceHelper {
             }
         }
 
+        if (gameDir == null && dst != null) {
+            gameDir = dst.toAbsolutePath().normalize().getParent();
+        }
+        if (logFile != null && (gameDir == null || !PathSafety.isSafeUnderRoot(gameDir, logFile))) {
+            logFile = null;
+        }
         if (src == null || dst == null || expectedSha == null || !expectedSha.matches("[0-9a-f]{64}")) {
             log(logFile, "ERROR: invalid helper arguments");
             return;
-        }
-        if (gameDir == null) gameDir = dst.toAbsolutePath().normalize().getParent();
-        if (logFile != null && !PathSafety.isSafeUnderRoot(gameDir, logFile)) {
-            logFile = null;
         }
 
         try {

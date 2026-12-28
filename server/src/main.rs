@@ -329,9 +329,15 @@ enum KeysetCmd {
         /// Optional comma-separated pack scope for added key(s) (e.g. "*" or "val-di-foggia")
         #[arg(long, value_delimiter = ',')]
         packs: Option<Vec<String>>,
+        /// Optional OIDC principal binding(s) for added key (e.g. "sub:<authentik_sub>")
+        #[arg(long = "principal", value_delimiter = ',')]
+        principals: Option<Vec<String>>,
         /// Revoke operational key_id(s) (repeatable)
         #[arg(long = "revoke")]
         revoke: Vec<String>,
+        /// Explicit keyset revision number (useful for offline recovery after emergency Root rotation)
+        #[arg(long)]
+        revision: Option<u64>,
         #[arg(long)]
         client_threshold: Option<usize>,
         #[arg(long)]
@@ -1898,7 +1904,9 @@ fn run() -> Result<(), String> {
                 add_pubs,
                 roles,
                 packs,
+                principals,
                 revoke,
+                revision,
                 client_threshold,
                 pack_threshold,
                 index_threshold,
@@ -1922,7 +1930,9 @@ fn run() -> Result<(), String> {
                     add_pubs,
                     roles,
                     packs,
+                    principals,
                     revoke,
+                    revision_override: revision,
                     client_threshold,
                     pack_threshold,
                     index_threshold,
@@ -2155,6 +2165,33 @@ fn run() -> Result<(), String> {
                     }
                 }
                 let bindings = AuthManager::parse_key_bindings(key_bindings.as_deref())?;
+                let dyn_keyset = client_trust::load_verified_keyset_only(
+                    &data,
+                    root_keys.as_deref(),
+                    public_origin.as_deref(),
+                    false,
+                    insecure_dev,
+                )
+                .ok()
+                .flatten();
+                let dyn_keys: Vec<HybridPublicKey> = dyn_keyset
+                    .as_ref()
+                    .map(|ks| ks.keys.iter().map(|(_, pk)| pk.clone()).collect())
+                    .unwrap_or_default();
+                if let Some(ref ks) = dyn_keyset
+                    && ks.has_signed_principals()
+                    && !bindings.is_empty()
+                {
+                    eprintln!(
+                        "INFO: signed /client/keys.json (rev {}) defines 'principals' bindings, which supersede legacy PACKSYNC_KEY_BINDINGS",
+                        ks.payload.revision
+                    );
+                }
+                let check_pool: &[HybridPublicKey] = if !dyn_keys.is_empty() {
+                    &dyn_keys
+                } else {
+                    &trusted_keys
+                };
                 for (principal, kid) in &bindings {
                     if !principal.starts_with("sub:") && !principal.starts_with("user:") {
                         eprintln!(
@@ -2167,26 +2204,11 @@ fn run() -> Result<(), String> {
                             "PACKSYNC_KEY_BINDINGS: invalid key_id '{kid}' for '{principal}' (expected 32 lowercase hex chars)"
                         ));
                     }
-                    let dyn_keys: Vec<HybridPublicKey> = client_trust::load_verified_keyset_only(
-                        &data,
-                        root_keys.as_deref(),
-                        public_origin.as_deref(),
-                        false,
-                        insecure_dev,
-                    )
-                    .ok()
-                    .flatten()
-                    .map(|ks| ks.keys.into_iter().map(|(_, pk)| pk).collect())
-                    .unwrap_or_default();
-                    let check_pool: &[HybridPublicKey] = if !dyn_keys.is_empty() {
-                        &dyn_keys
-                    } else {
-                        &trusted_keys
-                    };
                     if !check_pool.is_empty() && !check_pool.iter().any(|k| k.key_id == *kid) {
-                        return Err(format!(
-                            "PACKSYNC_KEY_BINDINGS: bound key_id '{kid}' for '{principal}' is not present in loaded trusted keys"
-                        ));
+                        eprintln!(
+                            "WARNING: PACKSYNC_KEY_BINDINGS bound key_id '{kid}' for '{principal}' is not present in active trusted keys \
+                             (may have been rotated out via /client/keys.json; move bindings to signed keys.json 'principals' or update .env)"
+                        );
                     }
                 }
                 if data.join(storage::DRAFT_BLOBS_DIR).is_dir() {

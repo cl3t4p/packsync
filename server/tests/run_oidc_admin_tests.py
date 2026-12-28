@@ -1433,15 +1433,15 @@ def main():
             f"State mismatch must NOT clear tx cookie: {hdrs_wrong_st}"
         )
 
-        # 14j. Startup PACKSYNC_KEY_BINDINGS fails fast on invalid or unknown key_id
+        # 14j. Startup PACKSYNC_KEY_BINDINGS fails fast on malformed key_id syntax (rotated-out valid hex warns instead of blocking startup)
         r_bad_bind = run([
             str(SRV), "serve", "--data", str(data), "--listen", f"127.0.0.1:{free_port()}",
             "--public-url", base, "--pub", str(pub_bundle),
             "--oidc-issuer", idp.issuer, "--oidc-client-id", "c",
             "--oidc-required-group", "packsync-maintainers",
-            "--key-bindings", "alice=00000000000000000000000000000000", "--insecure-dev",
+            "--key-bindings", "alice=not-valid-hex-key", "--insecure-dev",
         ], check=False)
-        assert r_bad_bind.returncode != 0 and "not present in loaded trusted keys" in r_bad_bind.stderr, r_bad_bind.stderr
+        assert r_bad_bind.returncode != 0 and "invalid key_id" in r_bad_bind.stderr, r_bad_bind.stderr
 
         # 14k. Restrictive permissions on publish.log (0600) and draft-blobs/ (0700)
         assert (os.stat(data / "publish.log").st_mode & 0o777) == 0o600, oct(os.stat(data / "publish.log").st_mode)
@@ -1741,6 +1741,221 @@ def main():
         )
         assert st_ta_pub == 403, f"trust-admin must be 403 on /api/admin/publish, got {st_ta_pub}"
 
+
+        # ------------------------------------------------------------------
+        # 14i. Signed keys.json principals, Root-rotation invalidation, cosign --push recovery,
+        #      and non-fatal warning on rotated-out PACKSYNC_KEY_BINDINGS at restart
+        # ------------------------------------------------------------------
+        print("[14i] Testing streamed proposal quota, signed principals, Root-rotation invalidation, cosign --push recovery & rotated binding warning...")
+        # Confirm streamed proposal upload honors --max-tmp-bytes=512 (no unbounded RAM buffering)
+        st_pq, _, b_pq = req_raw(
+            op_p, f"{base_p}/api/admin/client/proposal/preview", method="POST",
+            data=b"{" + b" " * 1024 + b"}",
+            headers={"Content-Type": "application/json", "X-CSRF-Token": csrf_p},
+        )
+        assert st_pq in (413, 507), (st_pq, b_pq)
+
+        # Restart with standard tmp quota for full Root/Keyset/Principal lifecycle tests
+        srv.terminate()
+        srv.wait(timeout=5)
+        port_p = free_port()
+        base_p = f"http://127.0.0.1:{port_p}"
+        srv = start_server(
+            data, port_p, pub_bundle, idp,
+            key_bindings=f"sub:alice-sub={alice_kid},sub:bob-sub={bob_kid}",
+        )
+        idp.next_user = {"sub": "alice-sub", "preferred_username": "alice", "email": "alice@example.com", "groups": ["packsync-maintainers"]}
+        _, op_p = make_opener()
+        oidc_login(op_p, base_p)
+        st_me0, _, me_p0 = req_raw(op_p, f"{base_p}/api/admin/me")
+        assert st_me0 == 200
+        csrf_p = json.loads(me_p0)["csrf_token"]
+        st_mt2, _, b_mt2 = req_raw(
+            op_p, f"{base_p}/api/admin/tokens", method="POST",
+            data=json.dumps({"label": "trust-recovery", "ttl_mins": 10, "scope": "trust-admin"}).encode(),
+            headers={"Content-Type": "application/json", "X-CSRF-Token": csrf_p},
+        )
+        assert st_mt2 == 200, (st_mt2, b_mt2)
+        tok_trust = json.loads(b_mt2)["token"]
+
+        alice_pub_single = tmp / "alice-single.pub.json"
+        bob_pub_single = tmp / "bob-single.pub.json"
+        alice_pub_single.write_text(json.dumps({"format": "packsync-keys-v1", "keys": [keys_json["keys"][0]]}))
+        bob_pub_single.write_text(json.dumps({"format": "packsync-keys-v1", "keys": [keys_json["keys"][1]]}))
+
+        r1_sk = tmp / "r1.key"
+        r1_pk = tmp / "r1.pub.json"
+        r2_sk = tmp / "r2.key"
+        r2_pk = tmp / "r2.pub.json"
+        r3_sk = tmp / "r3.key"
+        r3_pk = tmp / "r3.pub.json"
+        for sk, pk, lbl in [(r1_sk, r1_pk, "root-1"), (r2_sk, r2_pk, "root-2"), (r3_sk, r3_pk, "root-3")]:
+            run([str(SRV), "keygen", "--out", str(sk), "--pub-out", str(pk), "--label", lbl, "--passphrase-env", "PACKSYNC_TEST_PASS"])
+
+        r1_prop = tmp / "r1.psproposal"
+        r1_raw = tmp / "pinned-root-v1.json"
+        run([
+            str(SRV), "root", "init",
+            "--origin", base_p,
+            "--threshold", "1",
+            "--pub-key", str(r1_pk),
+            "--key", str(r1_sk),
+            "-o", str(r1_prop),
+            "--raw-out", str(r1_raw),
+            "--insecure-dev",
+            "--passphrase-env", "PACKSYNC_TEST_PASS",
+        ])
+        # Apply Root v1 via OIDC UI session (streamed proposal endpoint)
+        st_r1, _, body_r1 = req_raw(
+            op_p, f"{base_p}/api/admin/client/proposal/apply", method="POST",
+            data=r1_prop.read_bytes(),
+            headers={"Content-Type": "application/json", "X-CSRF-Token": csrf_p},
+        )
+        assert st_r1 == 200, (st_r1, body_r1)
+
+        # Commit keys.json rev 1 with signed `--principal sub:alice-sub` for Alice's key
+        ks1_prop = tmp / "ks1-principals.psproposal"
+        run([
+            str(SRV), "keyset", "propose",
+            "--origin", base_p,
+            "--add", str(alice_pub_single),
+            "--principal", "sub:alice-sub",
+            "--roles", "client,pack,index",
+            "--client-threshold", "1", "--pack-threshold", "1", "--index-threshold", "1",
+            "--expires-days", "30",
+            "--key", str(r1_sk),
+            "-o", str(ks1_prop),
+            "--insecure-dev",
+            "--passphrase-env", "PACKSYNC_TEST_PASS",
+        ])
+        st_k1, _, body_k1 = req_raw(
+            op_p, f"{base_p}/api/admin/client/proposal/apply", method="POST",
+            data=ks1_prop.read_bytes(),
+            headers={"Content-Type": "application/json", "X-CSRF-Token": csrf_p},
+        )
+        assert st_k1 == 200, (st_k1, body_k1)
+
+        # /api/admin/me and /api/admin/status must reflect signed principals from keys.json
+        st_me, _, body_me = req_raw(op_p, f"{base_p}/api/admin/me")
+        assert st_me == 200
+        me_j = json.loads(body_me)
+        assert me_j["bound_key_id"] == alice_kid, me_j
+        assert alice_kid in me_j["bound_key_ids"], me_j
+        st_st, _, body_st = req_raw(op_p, f"{base_p}/api/admin/status")
+        assert st_st == 200
+        st_j = json.loads(body_st)
+        assert st_j["dynamic_keys_active"] is True, st_j
+        assert st_j["signed_principals_active"] is True, st_j
+
+        # Seed local trust cache so cosign --push can operate with full verification
+        tcache_p = tmp / "trust-cache-oidc"
+        run([
+            str(SRV), "trust", "init",
+            "--server", base_p,
+            "--root-keys", str(r1_raw),
+            "--trust-cache", str(tcache_p),
+            "--insecure-dev",
+        ])
+
+        # Emergency Root rotation: replace r1 completely with r2 (so keys.json rev 1 is NO LONGER valid under Root v2!)
+        r2_prop = tmp / "r2-rotate.psproposal"
+        run([
+            str(SRV), "root", "propose",
+            "--server", base_p,
+            "--trust-cache", str(tcache_p),
+            "--replace-key", json.loads(r1_pk.read_text())["keys"][0]["key_id"],
+            "--with", str(r2_pk),
+            "--key", str(r1_sk),
+            "--extra-key", str(r2_sk),
+            "-o", str(r2_prop),
+            "--insecure-dev",
+            "--passphrase-env", "PACKSYNC_TEST_PASS",
+        ])
+        st_r2, _, body_r2 = req_raw(
+            op_p, f"{base_p}/api/admin/client/proposal/apply", method="POST",
+            data=r2_prop.read_bytes(),
+            headers={"Content-Type": "application/json", "X-CSRF-Token": csrf_p},
+        )
+        assert st_r2 == 200, (st_r2, body_r2)
+
+        # Server MUST have immediately invalidated in-memory keys (no stale keyset or static fallback!)
+        st_st2, _, body_st2 = req_raw(op_p, f"{base_p}/api/admin/status")
+        assert st_st2 == 200
+        st_j2 = json.loads(body_st2)
+        assert st_j2["dynamic_keys_active"] is False, st_j2
+        assert st_j2["trusted_keys"] == [], f"expected cleared trusted_keys after Root rotation, got {st_j2['trusted_keys']}"
+
+        # Recover via explicit --revision 2 + cosign --push (using trust-admin token) without deadlocking!
+        ks2_prop = tmp / "ks2-recover.psproposal"
+        run([
+            str(SRV), "keyset", "propose",
+            "--origin", base_p,
+            "--revision", "2",
+            "--add", str(bob_pub_single),
+            "--principal", "sub:bob-sub",
+            "--roles", "client,pack,index",
+            "--client-threshold", "1", "--pack-threshold", "1", "--index-threshold", "1",
+            "--expires-days", "30",
+            "--key", str(r3_sk),
+            "-o", str(ks2_prop),
+            "--insecure-dev",
+            "--passphrase-env", "PACKSYNC_TEST_PASS",
+        ])
+        run([
+            str(SRV), "cosign", str(ks2_prop),
+            "--key", str(r2_sk),
+            "--push",
+            "--server", base_p,
+            "--trust-cache", str(tcache_p),
+            "--token", tok_trust,
+            "--yes",
+            "--insecure-dev",
+            "--passphrase-env", "PACKSYNC_TEST_PASS",
+        ])
+        st_st3, _, body_st3 = req_raw(op_p, f"{base_p}/api/admin/status")
+        assert st_st3 == 200
+        st_j3 = json.loads(body_st3)
+        assert st_j3["dynamic_keys_active"] is True, st_j3
+        assert [k["key_id"] for k in st_j3["trusted_keys"]] == [bob_kid], st_j3
+
+        # Verify server starts cleanly with a WARNING (not crash) when legacy PACKSYNC_KEY_BINDINGS references rotated-out alice_kid
+        rotated_port = free_port()
+        rot_proc = subprocess.Popen(
+            [
+                str(SRV), "serve",
+                "--data", str(data),
+                "--listen", f"127.0.0.1:{rotated_port}",
+                "--public-url", base_p,
+                "--root-keys", str(r1_raw),
+                "--oidc-issuer", idp.issuer,
+                "--oidc-client-id", "packsync-test-client",
+                "--oidc-client-secret", "super-secret-client-secret",
+                "--oidc-required-group", "packsync-maintainers",
+                "--session-secret", "0123456789abcdef0123456789abcdef",
+                "--key-bindings", f"sub:alice-sub={alice_kid}",
+                "--insecure-dev",
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        try:
+            deadline = time.time() + 10.0
+            ready = False
+            while time.time() < deadline:
+                if rot_proc.poll() is not None:
+                    break
+                try:
+                    with socket.create_connection(("127.0.0.1", rotated_port), timeout=0.5):
+                        ready = True
+                        break
+                except OSError:
+                    time.sleep(0.1)
+            assert ready, f"server with rotated PACKSYNC_KEY_BINDINGS failed to start (rc={rot_proc.poll()})"
+        finally:
+            rot_proc.terminate()
+            _, rot_err = rot_proc.communicate(timeout=5)
+        assert "WARNING: PACKSYNC_KEY_BINDINGS bound key_id" in rot_err, rot_err
 
         # Graceful SIGTERM cleans leftover files in data/tmp/ (even while an SSE stream is open!)
         stale_tmp = data / "tmp" / ".sigterm-leftover"
