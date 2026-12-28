@@ -105,7 +105,7 @@ public final class Agent {
     }
 
     /** --gameDir from the game's command line; the launcher also uses it as the working directory. */
-    private static Path gameDir() {
+    static Path gameDir() {
         String override = System.getProperty("packsync.gameDir");
         if (override != null && !override.isBlank()) return Path.of(override).toAbsolutePath().normalize();
         String[] args = ProcessHandle.current().info().arguments().orElse(new String[0]);

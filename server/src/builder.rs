@@ -1658,6 +1658,8 @@ pub fn export_unsigned_from_draft_with_mode(
             expires: expires.clone(),
             files: entries,
             clean: rv.clean.clone(),
+            min_keys_revision: None,
+            min_client_revision: None,
         };
 
         let payload_bytes = serde_json::to_vec_pretty(&payload)
@@ -2713,6 +2715,8 @@ pub fn run_sign_proposal(opts: SignProposalOptions<'_>) -> Result<(), String> {
                     modrinth: false,
                     urls: BTreeMap::new(),
                     expires_days: None,
+                    min_keys_revision: None,
+                    min_client_revision: None,
                 };
                 let (deps_opt, deps_warn) = crate::packages::mrpack_dependencies(&pack_cfg);
                 if let Some(w) = deps_warn {

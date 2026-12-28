@@ -86,7 +86,8 @@ public final class Sync {
     private static final int MANIFEST_SECONDS = 120, FILE_SECONDS = 1800;
     private static final String STATE_DIR = ".packsync";
     private static final Set<String> MANIFEST_KEYS = Set.of(
-            "schema", "pack", "variant", "revision", "generated", "expires", "files", "clean");
+            "schema", "pack", "variant", "revision", "generated", "expires", "files", "clean",
+            "min_keys_revision", "min_client_revision");
     private static final Set<String> FILE_KEYS = Set.of("path", "sha256", "size", "url");
     private static final Pattern PACK_NAME_RE = Pattern.compile("^[a-z0-9]([a-z0-9._-]{0,62}[a-z0-9_-])?$");
     private static final Pattern VARIANT_NAME_RE = Pattern.compile("^[a-z0-9][a-z0-9_-]{0,63}$");
@@ -117,18 +118,29 @@ public final class Sync {
     private URI baseUri;
     private final Path root;
     private final Listener listener;
-    private final List<SignedPayload.TrustedKey> trustedKeys;
+    private final SignedPayload.Keyset keyset;
+    private final long verifiedKeysRevision;
+    private final long verifiedClientRevision;
 
     public Sync(URI manifestUri, Path gameDir, Listener listener) throws SecurityViolationException {
-        this(manifestUri, gameDir, listener, SignedPayload.loadTrustedKeys());
+        this(manifestUri, gameDir, listener, CoreMain.activeKeyset(),
+                CoreMain.activeContext() != null ? CoreMain.activeContext().verifiedKeysRevision() : 0L,
+                CoreMain.activeContext() != null ? CoreMain.activeContext().verifiedClientRevision() : 0L);
     }
 
     public Sync(URI manifestUri, Path gameDir, Listener listener, List<SignedPayload.TrustedKey> trustedKeys) {
+        this(manifestUri, gameDir, listener, new SignedPayload.Keyset(trustedKeys, 1, 1, 1), 0L, 0L);
+    }
+
+    public Sync(URI manifestUri, Path gameDir, Listener listener,
+                SignedPayload.Keyset keyset, long verifiedKeysRevision, long verifiedClientRevision) {
         this.manifestUri = manifestUri;
         this.baseUri = manifestUri;
         this.root = gameDir.toAbsolutePath().normalize();
         this.listener = listener != null ? listener : new Listener() {};
-        this.trustedKeys = trustedKeys;
+        this.keyset = keyset;
+        this.verifiedKeysRevision = verifiedKeysRevision;
+        this.verifiedClientRevision = verifiedClientRevision;
     }
 
     public Result run() throws IOException, InterruptedException {
@@ -181,7 +193,7 @@ public final class Sync {
 
         listener.status("Verifying manifest signature...");
         SignedPayload.Verified verified = SignedPayload.verifyAndParseObject(
-                rawEnvelope, SignedPayload.CTX_MANIFEST, trustedKeys);
+                rawEnvelope, SignedPayload.CTX_MANIFEST, keyset, "pack");
         Map<String, Object> manifest = verified.object;
         String pack = requireString(manifest, "pack", "manifest");
         String variant = requireString(manifest, "variant", "manifest");
@@ -189,6 +201,43 @@ public final class Sync {
             throw new SecurityViolationException("Invalid pack/variant scope in manifest: " + pack + "/" + variant);
         }
         verifyUrlScope(manifestUri, pack, variant);
+
+        // Verify per-pack key scoping from operational keyset
+        int scopedSigners = 0;
+        for (String kid : verified.verifiedKeyIds) {
+            SignedPayload.TrustedKey tk = keyset.findById(kid);
+            if (tk != null && tk.allowsPack(pack)) scopedSigners++;
+        }
+        if (scopedSigners < keyset.packThreshold) {
+            throw new SecurityViolationException(
+                    "Manifest for pack '" + pack + "' was not signed by enough keys authorized for this pack ("
+                            + scopedSigners + " < " + keyset.packThreshold + ")");
+        }
+
+        // Freeze-defense pinning: optional min_keys_revision and min_client_revision
+        Object minKeysObj = manifest.get("min_keys_revision");
+        if (minKeysObj != null) {
+            if (!(minKeysObj instanceof Long mkr) || mkr < 1L) {
+                throw new SecurityViolationException("Invalid min_keys_revision in manifest: " + minKeysObj);
+            }
+            if (verifiedKeysRevision < mkr) {
+                throw new SecurityViolationException(
+                        "Freeze defense: manifest requires operational keyset revision >= " + mkr
+                                + ", but client only verified revision " + verifiedKeysRevision);
+            }
+        }
+        Object minClientObj = manifest.get("min_client_revision");
+        if (minClientObj != null) {
+            if (!(minClientObj instanceof Long mcr) || mcr < 1L) {
+                throw new SecurityViolationException("Invalid min_client_revision in manifest: " + minClientObj);
+            }
+            if (verifiedClientRevision < mcr) {
+                throw new SecurityViolationException(
+                        "Freeze defense: manifest requires client core revision >= " + mcr
+                                + ", but client only verified revision " + verifiedClientRevision);
+            }
+        }
+
         String scopeKey = pack + "/" + variant;
         Log.info("Verified manifest " + scopeKey + " rev " + verified.revision
                 + " (Ed25519+ML-DSA-87 key " + verified.keyId + ")");
@@ -655,8 +704,11 @@ public final class Sync {
 
     /** Returns true if {@code target} points to the running packsync agent jar itself. */
     private static boolean isSelfJar(Path target) {
+        Path norm = target.toAbsolutePath().normalize();
+        Path bootSelf = CoreMain.activeSelfJar();
+        if (bootSelf != null && norm.equals(bootSelf.toAbsolutePath().normalize())) return true;
         Path self = Installer.selfJar();
-        return self != null && target.toAbsolutePath().normalize().equals(self.toAbsolutePath().normalize());
+        return self != null && norm.equals(self.toAbsolutePath().normalize());
     }
 
     /** Refuses to overwrite or delete the running packsync agent jar itself. */

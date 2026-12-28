@@ -1,4 +1,5 @@
 mod builder;
+mod client_trust;
 mod crypto;
 mod external;
 mod http;
@@ -236,6 +237,146 @@ enum SessionsCmd {
         with_tokens: bool,
         #[arg(long, env = "PACKSYNC_DATA_DIR", default_value = "data")]
         data: PathBuf,
+    },
+}
+
+#[derive(Subcommand)]
+enum RootCmd {
+    /// Initialize Root v1 metadata and sign a .psproposal (optionally also writing raw envelope)
+    Init {
+        #[arg(long)]
+        origin: String,
+        #[arg(long, default_value_t = 2)]
+        threshold: usize,
+        /// Maintainer public key JSON file(s) (repeatable)
+        #[arg(long = "pub-key")]
+        pub_keys: Vec<PathBuf>,
+        #[arg(long, env = "PACKSYNC_SIGNING_KEY")]
+        key: PathBuf,
+        #[arg(long = "extra-key")]
+        extra_keys: Vec<PathBuf>,
+        #[arg(short, long, default_value = "root-v1.psproposal")]
+        out: PathBuf,
+        /// Optional path to also write raw packsync-signed-v1 root envelope (for baking into packsync.jar)
+        #[arg(long)]
+        raw_out: Option<PathBuf>,
+        #[arg(long)]
+        insecure_dev: bool,
+        #[arg(long)]
+        passphrase_env: Option<String>,
+        #[arg(long)]
+        passphrase_file: Option<PathBuf>,
+    },
+    /// Propose a sequential Root v(N+1) key rotation (requires old AND new thresholds)
+    Propose {
+        #[arg(long)]
+        server: Option<String>,
+        #[arg(long)]
+        current_root: Option<PathBuf>,
+        #[arg(long)]
+        replace_key: Option<String>,
+        #[arg(long)]
+        with: Option<PathBuf>,
+        #[arg(long = "add")]
+        add_pubs: Vec<PathBuf>,
+        #[arg(long = "remove")]
+        remove_keys: Vec<String>,
+        #[arg(long)]
+        threshold: Option<usize>,
+        #[arg(long, env = "PACKSYNC_SIGNING_KEY")]
+        key: PathBuf,
+        #[arg(long = "extra-key")]
+        extra_keys: Vec<PathBuf>,
+        #[arg(short, long, default_value = "root-next.psproposal")]
+        out: PathBuf,
+        #[arg(long)]
+        insecure_dev: bool,
+        #[arg(long)]
+        passphrase_env: Option<String>,
+        #[arg(long)]
+        passphrase_file: Option<PathBuf>,
+    },
+}
+
+#[derive(Subcommand)]
+enum KeysetCmd {
+    /// Propose an updated operational /client/keys.json (signed by cold Root keys)
+    Propose {
+        #[arg(long)]
+        server: Option<String>,
+        #[arg(long)]
+        origin: Option<String>,
+        #[arg(long)]
+        current_keys: Option<PathBuf>,
+        /// Add or update operational public key JSON file(s) (repeatable)
+        #[arg(long = "add")]
+        add_pubs: Vec<PathBuf>,
+        /// Comma-separated roles for added key(s): client,pack,index
+        #[arg(long, value_delimiter = ',', default_values_t = vec!["client".to_string(), "pack".to_string(), "index".to_string()])]
+        roles: Vec<String>,
+        /// Optional comma-separated pack scope for added key(s) (e.g. "*" or "val-di-foggia")
+        #[arg(long, value_delimiter = ',')]
+        packs: Option<Vec<String>>,
+        /// Revoke operational key_id(s) (repeatable)
+        #[arg(long = "revoke")]
+        revoke: Vec<String>,
+        #[arg(long)]
+        client_threshold: Option<usize>,
+        #[arg(long)]
+        pack_threshold: Option<usize>,
+        #[arg(long)]
+        index_threshold: Option<usize>,
+        #[arg(long, default_value_t = 180)]
+        expires_days: u64,
+        #[arg(long, env = "PACKSYNC_SIGNING_KEY")]
+        key: PathBuf,
+        #[arg(long = "extra-key")]
+        extra_keys: Vec<PathBuf>,
+        #[arg(short, long, default_value = "keys.psproposal")]
+        out: PathBuf,
+        #[arg(long)]
+        insecure_dev: bool,
+        #[arg(long)]
+        passphrase_env: Option<String>,
+        #[arg(long)]
+        passphrase_file: Option<PathBuf>,
+    },
+}
+
+#[derive(Subcommand)]
+enum ClientCmd {
+    /// Propose a signed packsync-core.jar release (/client/release.json)
+    Propose {
+        core_jar: PathBuf,
+        #[arg(long)]
+        version: String,
+        #[arg(long, default_value_t = 17)]
+        min_java: u32,
+        #[arg(long, default_value_t = 180)]
+        expires_days: u64,
+        #[arg(long)]
+        notes: Option<String>,
+        #[arg(long)]
+        server: Option<String>,
+        #[arg(long)]
+        origin: Option<String>,
+        #[arg(long)]
+        revision: Option<u64>,
+        /// Do not embed packsync-core.jar inside the .psproposal (blob must already exist on server)
+        #[arg(long)]
+        no_embed_jar: bool,
+        #[arg(long, env = "PACKSYNC_SIGNING_KEY")]
+        key: PathBuf,
+        #[arg(long = "extra-key")]
+        extra_keys: Vec<PathBuf>,
+        #[arg(short, long, default_value = "client-release.psproposal")]
+        out: PathBuf,
+        #[arg(long)]
+        insecure_dev: bool,
+        #[arg(long)]
+        passphrase_env: Option<String>,
+        #[arg(long)]
+        passphrase_file: Option<PathBuf>,
     },
 }
 
@@ -530,12 +671,59 @@ enum Commands {
         passphrase_file: Option<PathBuf>,
     },
 
-    /// Verify all blobs on disk, manifest references, and Ed25519 + ML-DSA-87 signatures
+    /// Manage offline TUF-lite Root metadata (2-of-3 cold Root keys)
+    Root {
+        #[command(subcommand)]
+        sub: RootCmd,
+    },
+
+    /// Manage operational keyset (/client/keys.json) proposals
+    Keyset {
+        #[command(subcommand)]
+        sub: KeysetCmd,
+    },
+
+    /// Propose signed packsync-core.jar client releases (/client/release.json)
+    Client {
+        #[command(subcommand)]
+        sub: ClientCmd,
+    },
+
+    /// Review a sanitized diff of a .psproposal, append your co-signature, and optionally --push it
+    Cosign {
+        input: PathBuf,
+        #[arg(short, long)]
+        out: Option<PathBuf>,
+        #[arg(long, env = "PACKSYNC_SIGNING_KEY")]
+        key: PathBuf,
+        #[arg(long)]
+        push: bool,
+        #[arg(long)]
+        server: Option<String>,
+        #[arg(long)]
+        token: Option<String>,
+        #[arg(long)]
+        token_env: Option<String>,
+        #[arg(short = 'y', long)]
+        yes: bool,
+        #[arg(long)]
+        insecure_dev: bool,
+        #[arg(long)]
+        passphrase_env: Option<String>,
+        #[arg(long)]
+        passphrase_file: Option<PathBuf>,
+    },
+
+    /// Verify all blobs on disk, manifest references, client trust chain, and Ed25519 + ML-DSA-87 signatures
     Verify {
         #[arg(long, env = "PACKSYNC_DATA_DIR", default_value = "data")]
         data: PathBuf,
         #[arg(long = "pub")]
         pub_keys: Option<PathBuf>,
+        #[arg(long = "root-keys", env = "PACKSYNC_ROOT_KEYS")]
+        root_keys: Option<PathBuf>,
+        #[arg(long)]
+        insecure_dev: bool,
     },
 
     /// Garbage-collect blobs unreferenced for at least --grace-secs (minimum 3600s)
@@ -558,6 +746,9 @@ enum Commands {
         public_url: Option<String>,
         #[arg(long = "pub", env = "PACKSYNC_PUB_KEYS")]
         pub_keys: Option<PathBuf>,
+        /// Optional pinned initial packsync-root.json for verifying dynamic /client/root/* & /client/keys.json
+        #[arg(long = "root-keys", env = "PACKSYNC_ROOT_KEYS")]
+        root_keys: Option<PathBuf>,
         #[arg(long, env = "OIDC_ISSUER_URL")]
         oidc_issuer: Option<String>,
         #[arg(long, env = "OIDC_CLIENT_ID")]
@@ -1550,12 +1741,175 @@ fn run() -> Result<(), String> {
             };
             run_unpublish(&data, &pack, &refs, trusted.as_deref())
         }
-        Commands::Verify { data, pub_keys } => {
+        Commands::Root { sub } => match sub {
+            RootCmd::Init {
+                origin,
+                threshold,
+                pub_keys,
+                key,
+                extra_keys,
+                out,
+                raw_out,
+                insecure_dev,
+                passphrase_env,
+                passphrase_file,
+            } => {
+                let loaded = load_keys(&key, &extra_keys, passphrase_env.as_deref(), passphrase_file.as_deref())?;
+                let refs: Vec<&HybridKeyPair> = loaded.iter().collect();
+                client_trust::run_root_init(client_trust::RootInitOptions {
+                    origin,
+                    threshold,
+                    pub_files: pub_keys,
+                    signers: refs,
+                    out,
+                    raw_envelope_out: raw_out,
+                    insecure_dev,
+                })
+            }
+            RootCmd::Propose {
+                server,
+                current_root,
+                replace_key,
+                with,
+                add_pubs,
+                remove_keys,
+                threshold,
+                key,
+                extra_keys,
+                out,
+                insecure_dev,
+                passphrase_env,
+                passphrase_file,
+            } => {
+                let loaded = load_keys(&key, &extra_keys, passphrase_env.as_deref(), passphrase_file.as_deref())?;
+                let refs: Vec<&HybridKeyPair> = loaded.iter().collect();
+                client_trust::run_root_propose(client_trust::RootProposeOptions {
+                    server,
+                    current_root,
+                    replace_key,
+                    with_pub: with,
+                    add_pubs,
+                    remove_keys,
+                    threshold,
+                    signers: refs,
+                    out,
+                    insecure_dev,
+                })
+            }
+        },
+        Commands::Keyset { sub } => match sub {
+            KeysetCmd::Propose {
+                server,
+                origin,
+                current_keys,
+                add_pubs,
+                roles,
+                packs,
+                revoke,
+                client_threshold,
+                pack_threshold,
+                index_threshold,
+                expires_days,
+                key,
+                extra_keys,
+                out,
+                insecure_dev,
+                passphrase_env,
+                passphrase_file,
+            } => {
+                let loaded = load_keys(&key, &extra_keys, passphrase_env.as_deref(), passphrase_file.as_deref())?;
+                let refs: Vec<&HybridKeyPair> = loaded.iter().collect();
+                client_trust::run_keyset_propose(client_trust::KeysetProposeOptions {
+                    server,
+                    origin,
+                    current_keys,
+                    add_pubs,
+                    roles,
+                    packs,
+                    revoke,
+                    client_threshold,
+                    pack_threshold,
+                    index_threshold,
+                    expires_days,
+                    signers: refs,
+                    out,
+                    insecure_dev,
+                })
+            }
+        },
+        Commands::Client { sub } => match sub {
+            ClientCmd::Propose {
+                core_jar,
+                version,
+                min_java,
+                expires_days,
+                notes,
+                server,
+                origin,
+                revision,
+                no_embed_jar,
+                key,
+                extra_keys,
+                out,
+                insecure_dev,
+                passphrase_env,
+                passphrase_file,
+            } => {
+                let loaded = load_keys(&key, &extra_keys, passphrase_env.as_deref(), passphrase_file.as_deref())?;
+                let refs: Vec<&HybridKeyPair> = loaded.iter().collect();
+                client_trust::run_client_propose(client_trust::ClientProposeOptions {
+                    core_jar,
+                    version,
+                    min_java,
+                    expires_days,
+                    notes,
+                    server,
+                    origin,
+                    revision_override: revision,
+                    embed_jar: !no_embed_jar,
+                    signers: refs,
+                    out,
+                    insecure_dev,
+                })
+            }
+        },
+        Commands::Cosign {
+            input,
+            out,
+            key,
+            push,
+            server,
+            token,
+            token_env,
+            yes,
+            insecure_dev,
+            passphrase_env,
+            passphrase_file,
+        } => {
+            let loaded = load_keys(&key, &[], passphrase_env.as_deref(), passphrase_file.as_deref())?;
+            let tok = resolve_token(token, token_env)?;
+            client_trust::run_cosign(client_trust::CosignOptions {
+                input,
+                out,
+                signer: &loaded[0],
+                push,
+                server,
+                token: tok,
+                yes,
+                insecure_dev,
+            })
+        }
+        Commands::Verify {
+            data,
+            pub_keys,
+            root_keys,
+            insecure_dev,
+        } => {
             let keys = match pub_keys {
                 Some(p) => Some(load_public_keys(&p)?),
                 None => None,
             };
-            run_verify(&data, keys.as_deref())
+            run_verify(&data, keys.as_deref(), root_keys.as_deref(), insecure_dev)
         }
         Commands::Gc { data, grace_secs, dry_run } => run_gc(&data, grace_secs, dry_run),
         Commands::Serve {
@@ -1563,6 +1917,7 @@ fn run() -> Result<(), String> {
             listen,
             public_url,
             pub_keys,
+            root_keys,
             oidc_issuer,
             oidc_client_id,
             oidc_client_secret,
@@ -1582,6 +1937,7 @@ fn run() -> Result<(), String> {
             cli_token_retention_days,
             insecure_dev,
         } => {
+            let public_origin = public_url.as_deref().and_then(storage::canonical_origin_key);
             let parsed_trusted_proxies = http::parse_trusted_proxies(trusted_proxies.as_deref())?;
             let oidc_client_secret = resolve_secret_opt(
                 oidc_client_secret,
@@ -1686,6 +2042,8 @@ fn run() -> Result<(), String> {
                 auth,
                 trusted_keys,
                 pub_keys_path: effective_pub_path,
+                pinned_root_path: root_keys,
+                public_origin,
                 allow_key_management,
                 max_draft_blob_bytes,
                 max_tmp_bytes,

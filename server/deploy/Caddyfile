@@ -53,11 +53,11 @@ packs.nocturn9x.space {
         path_regexp ^/files/[0-9a-f]{64}$
     }
     @public_catalog_bad {
-        path_regexp ^(/|/packs/index\.json|/packsync-installer\.jar|/packs/[a-z0-9][a-z0-9._-]*/[a-z0-9][a-z0-9_-]*/(manifest\.json|pack\.mrpack|prism\.zip))$
+        path_regexp ^(/|/packs/index\.json|/packsync-installer\.jar|/packs/[a-z0-9][a-z0-9._-]*/[a-z0-9][a-z0-9_-]*/(manifest\.json|pack\.mrpack|prism\.zip)|/client/root/[1-9][0-9]*\.json|/client/keys\.json|/client/release\.json)$
         not method GET HEAD
     }
     @public_catalog_text {
-        path_regexp ^(/|/packs/index\.json|/packs/[a-z0-9][a-z0-9._-]*/[a-z0-9][a-z0-9_-]*/manifest\.json)$
+        path_regexp ^(/|/packs/index\.json|/packs/[a-z0-9][a-z0-9._-]*/[a-z0-9][a-z0-9_-]*/manifest\.json|/client/root/[1-9][0-9]*\.json|/client/keys\.json|/client/release\.json)$
     }
     @public_catalog_archives {
         path_regexp ^(/packsync-installer\.jar|/packs/[a-z0-9][a-z0-9._-]*/[a-z0-9][a-z0-9_-]*/(pack\.mrpack|prism\.zip))$
@@ -66,7 +66,7 @@ packs.nocturn9x.space {
         path_regexp ^/(auth/|admin(/app\.js)?$)
     }
     @large_uploads {
-        path_regexp ^/api/admin/(blobs/[0-9a-f]{64}|bundle/(preview|apply))$
+        path_regexp ^/api/admin/(blobs/[0-9a-f]{64}|bundle/(preview|apply)|client/proposal/(preview|apply))$
     }
     @draft_upload {
         path /api/admin/drafts/upload

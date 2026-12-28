@@ -318,7 +318,7 @@
     <button class="tab" data-tab="builder">Pack Builder</button>
     <button class="tab" data-tab="publish">Publish Release</button>
     <button class="tab" data-tab="tokens">CLI Push Tokens</button>
-    <button class="tab" data-tab="keys">Trusted Keys</button>
+    <button class="tab" data-tab="keys">Client &amp; Keys</button>
     <button class="tab" data-tab="storage">Storage &amp; Audit</button>
   </nav>
 </header>
@@ -522,6 +522,27 @@
 
   <!-- KEYS -->
   <section id="tab-keys" class="panel">
+    <div class="card">
+      <div class="card-head">
+        <h2 style="margin:0">Self-Update Client &amp; Dynamic Trust (TUF-lite)</h2>
+        <button class="btn sm" data-action="refresh-client-trust">Refresh</button>
+      </div>
+      <div id="clientTrustBanner"></div>
+      <div id="clientTrustStatus"><span class="muted">Loading client trust status…</span></div>
+    </div>
+
+    <div class="card">
+      <h3>Upload Co-Signed Proposal (<code>.psproposal</code>)</h3>
+      <p class="muted">
+        Upload an offline co-signed <code>.psproposal</code> for Root rotation (<code>packsync-root-v1</code>), operational keyset update (<code>packsync-keys-v1</code>), or <code>packsync-core.jar</code> release (<code>packsync-client-v1</code>). The server verifies all Ed25519 + ML-DSA-87 thresholds before committing.
+      </p>
+      <div id="proposalDropzone" class="dropzone" tabindex="0">
+        <b>Drop a co-signed <code>.psproposal</code> file here</b> or click to choose
+        <input id="proposalInput" type="file" accept=".psproposal,.json" style="display:none">
+      </div>
+      <div id="proposalPreviewBox" style="margin-top:0.75rem"></div>
+    </div>
+
     <div class="card">
       <div class="card-head">
         <h2 style="margin:0">Trusted Maintainer Keys (<code>packsync-keys.json</code>)</h2>

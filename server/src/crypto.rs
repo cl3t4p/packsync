@@ -10,6 +10,7 @@ use fips204::traits::{KeyGen, SerDes, Signer as _, Verifier as _};
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::collections::HashSet;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
@@ -18,6 +19,9 @@ use zeroize::Zeroizing;
 
 pub const CTX_MANIFEST: &str = "packsync-manifest-v1";
 pub const CTX_INDEX: &str = "packsync-index-v1";
+pub const CTX_ROOT: &str = "packsync-root-v1";
+pub const CTX_KEYS: &str = "packsync-keys-v1";
+pub const CTX_CLIENT: &str = "packsync-client-v1";
 pub const ENVELOPE_FORMAT: &str = "packsync-signed-v1";
 pub const KEYSET_FORMAT: &str = "packsync-keys-v1";
 pub const PRIVKEY_FORMAT: &str = "packsync-privkey-v1";
@@ -500,6 +504,100 @@ pub fn verify_envelope(
     verify_envelope_for_key(envelope, ctx, trusted, None)
 }
 
+/// Appends a hybrid Ed25519 + ML-DSA-87 signature to an existing `packsync-signed-v1` envelope
+/// over its exact decoded `payload_b64` bytes. Rejects duplicate `key_id` entries.
+pub fn append_signature(
+    envelope: &mut SignedEnvelope,
+    ctx: &str,
+    signer: &HybridKeyPair,
+) -> Result<(), String> {
+    if envelope.format != ENVELOPE_FORMAT {
+        return Err(format!("unsupported envelope format '{}'", envelope.format));
+    }
+    if envelope
+        .signatures
+        .iter()
+        .any(|s| s.key_id.eq_ignore_ascii_case(&signer.key_id))
+    {
+        return Err(format!(
+            "envelope is already signed by key '{}'",
+            signer.key_id
+        ));
+    }
+    if envelope.signatures.len() >= MAX_SIGNATURES_PER_ENVELOPE {
+        return Err(format!(
+            "envelope already has maximum allowed signatures ({MAX_SIGNATURES_PER_ENVELOPE})"
+        ));
+    }
+    let payload = B64
+        .decode(&envelope.payload_b64)
+        .map_err(|e| format!("invalid payload_b64: {e}"))?;
+    let sig = signer.sign(&payload, ctx)?;
+    envelope.signatures.push(sig);
+    Ok(())
+}
+
+/// Verifies a signed envelope with threshold semantics:
+/// - Rejects empty signature arrays, excessive signature counts, and duplicate `key_id` entries.
+/// - For each signature matching `allowed_keys`, verifies both Ed25519 and ML-DSA-87 (logical AND).
+/// - Requires at least `threshold` distinct verified `key_id`s (`threshold >= 1`).
+pub fn verify_envelope_threshold(
+    envelope: &SignedEnvelope,
+    expected_ctx: &str,
+    allowed_keys: &[HybridPublicKey],
+    threshold: usize,
+) -> Result<(Vec<u8>, Vec<String>), String> {
+    if threshold == 0 {
+        return Err("signature threshold must be at least 1".into());
+    }
+    if allowed_keys.is_empty() {
+        return Err("no allowed signing keys configured".into());
+    }
+    if envelope.format != ENVELOPE_FORMAT {
+        return Err(format!("unsupported envelope format '{}'", envelope.format));
+    }
+    let payload = B64
+        .decode(&envelope.payload_b64)
+        .map_err(|e| format!("invalid payload_b64: {e}"))?;
+    if envelope.signatures.is_empty() {
+        return Err("signed envelope has no signatures".into());
+    }
+    if envelope.signatures.len() > MAX_SIGNATURES_PER_ENVELOPE {
+        return Err(format!(
+            "signed envelope has too many signatures ({} > {MAX_SIGNATURES_PER_ENVELOPE})",
+            envelope.signatures.len()
+        ));
+    }
+    let mut seen_key_ids = HashSet::new();
+    let mut verified_key_ids = Vec::new();
+    let mut last_err: Option<String> = None;
+    for sig in &envelope.signatures {
+        let kid_norm = sig.key_id.to_ascii_lowercase();
+        if !seen_key_ids.insert(kid_norm) {
+            return Err(format!(
+                "duplicate signature key_id '{}' in signed envelope",
+                sig.key_id
+            ));
+        }
+        if let Some(pk) = allowed_keys.iter().find(|k| k.key_id == sig.key_id) {
+            match pk.verify_entry(&payload, expected_ctx, sig) {
+                Ok(()) => verified_key_ids.push(pk.key_id.clone()),
+                Err(e) => last_err = Some(format!("key {}: {e}", sig.key_id)),
+            }
+        }
+    }
+    if verified_key_ids.len() < threshold {
+        let detail = last_err
+            .map(|e| format!(" ({e})"))
+            .unwrap_or_default();
+        return Err(format!(
+            "insufficient valid signatures for context '{expected_ctx}': got {}, need {threshold}{detail}",
+            verified_key_ids.len()
+        ));
+    }
+    Ok((payload, verified_key_ids))
+}
+
 /// Verifies a signed envelope against `trusted` keys, optionally requiring a specific `required_key_id`
 /// (which also handles dual-signed envelopes during key rotation cleanly).
 pub fn verify_envelope_for_key(
@@ -522,6 +620,15 @@ pub fn verify_envelope_for_key(
             "signed envelope has too many signatures ({} > {MAX_SIGNATURES_PER_ENVELOPE})",
             envelope.signatures.len()
         ));
+    }
+    let mut seen_key_ids = HashSet::new();
+    for sig in &envelope.signatures {
+        if !seen_key_ids.insert(sig.key_id.to_ascii_lowercase()) {
+            return Err(format!(
+                "duplicate signature key_id '{}' in signed envelope",
+                sig.key_id
+            ));
+        }
     }
     let mut last_err = "no signature matched a trusted key".to_string();
     let mut verified_other_key: Option<String> = None;
@@ -603,6 +710,39 @@ mod tests {
         bloated.signatures = vec![env.signatures[0].clone(); MAX_SIGNATURES_PER_ENVELOPE + 1];
         let err = verify_envelope(&bloated, CTX_MANIFEST, &[pk]).unwrap_err();
         assert!(err.contains("too many signatures"), "got: {err}");
+    }
+
+    #[test]
+    fn threshold_rejects_duplicate_and_cross_context() {
+        let k1 = HybridKeyPair::generate(Some("m1".into())).unwrap();
+        let k2 = HybridKeyPair::generate(Some("m2".into())).unwrap();
+        let k3 = HybridKeyPair::generate(Some("m3".into())).unwrap();
+        let pks = vec![
+            k1.to_public().unwrap(),
+            k2.to_public().unwrap(),
+            k3.to_public().unwrap(),
+        ];
+        let payload = br#"{"schema":1,"version":1}"#;
+
+        // 1 valid signature duplicated twice MUST fail threshold=2
+        let mut env = sign_envelope(payload, CTX_CLIENT, &[&k1]).unwrap();
+        assert!(verify_envelope_threshold(&env, CTX_CLIENT, &pks, 2).is_err());
+        let dup_sig = env.signatures[0].clone();
+        env.signatures.push(dup_sig);
+        let err = verify_envelope_threshold(&env, CTX_CLIENT, &pks, 2).unwrap_err();
+        assert!(err.contains("duplicate signature"), "got: {err}");
+
+        // Valid 2-of-3 co-signing via append_signature
+        let mut env2 = sign_envelope(payload, CTX_CLIENT, &[&k1]).unwrap();
+        assert!(append_signature(&mut env2, CTX_CLIENT, &k1).is_err());
+        append_signature(&mut env2, CTX_CLIENT, &k2).unwrap();
+        let (decoded, signers) = verify_envelope_threshold(&env2, CTX_CLIENT, &pks, 2).unwrap();
+        assert_eq!(decoded, payload);
+        assert_eq!(signers.len(), 2);
+
+        // Domain separation: manifest envelope replayed as CTX_CLIENT must fail
+        let mf_env = sign_envelope(payload, CTX_MANIFEST, &[&k1, &k2]).unwrap();
+        assert!(verify_envelope_threshold(&mf_env, CTX_CLIENT, &pks, 2).is_err());
     }
 
     #[test]

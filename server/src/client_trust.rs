@@ -1,0 +1,2437 @@
+use crate::builder::sanitize_terminal_str;
+use crate::crypto::{
+    CTX_CLIENT, CTX_KEYS, CTX_ROOT, ENVELOPE_FORMAT, HybridKeyPair, HybridPublicKey,
+    PublicKeyEntry, SignedEnvelope, append_signature, parse_public_keys_json, sign_envelope,
+    verify_envelope_threshold,
+};
+use crate::storage::{
+    AuditLogEntry, PublishLock, append_audit_log, atomic_write_bytes, atomic_write_json,
+    canonical_origin_key, sha256_file,
+};
+use crate::validate::{SHA256_RE, is_valid_pack_name, validate_public_base_url};
+use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
+use chrono::{DateTime, Duration, SecondsFormat, Utc};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::fs;
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+
+pub const PROPOSAL_FORMAT: &str = "packsync-proposal-v1";
+pub const MAX_ROOT_CHAIN_HOPS: usize = 64;
+pub const MAX_CORE_JAR_BYTES: u64 = 64 * 1024 * 1024; // 64 MiB
+pub const EXPIRY_WARNING_DAYS: i64 = 30;
+pub const MAX_EXPIRES_DAYS: u64 = 3650; // 10 years
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RootPayload {
+    pub schema: u32,
+    pub version: u64,
+    pub generated: String,
+    pub origin: String,
+    pub threshold: usize,
+    pub keys: Vec<PublicKeyEntry>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RoleThresholds {
+    pub client: usize,
+    pub pack: usize,
+    pub index: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OperationalKeyEntry {
+    pub key_id: String,
+    pub alg: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    pub roles: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub packs: Option<Vec<String>>,
+    pub ed25519: String,
+    pub ml_dsa_87: String,
+}
+
+impl OperationalKeyEntry {
+    pub fn to_public_entry(&self) -> PublicKeyEntry {
+        PublicKeyEntry {
+            key_id: self.key_id.clone(),
+            alg: self.alg.clone(),
+            label: self.label.clone(),
+            ed25519: self.ed25519.clone(),
+            ml_dsa_87: self.ml_dsa_87.clone(),
+        }
+    }
+
+    pub fn to_hybrid_public_key(&self) -> Result<HybridPublicKey, String> {
+        HybridPublicKey::from_entry(&self.to_public_entry())
+    }
+
+    pub fn has_role(&self, role: &str) -> bool {
+        self.roles.iter().any(|r| r == role)
+    }
+
+    /// Returns true if this operational key is scoped to publish `pack_name`.
+    #[allow(dead_code)]
+    pub fn allows_pack(&self, pack_name: &str) -> bool {
+        if !self.has_role("pack") {
+            return false;
+        }
+        match &self.packs {
+            None => true,
+            Some(list) => list.iter().any(|p| p == "*" || p == pack_name),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OperationalKeysetPayload {
+    pub schema: u32,
+    pub revision: u64,
+    pub origin: String,
+    pub generated: String,
+    pub expires: String,
+    pub thresholds: RoleThresholds,
+    pub keys: Vec<OperationalKeyEntry>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ClientReleasePayload {
+    pub schema: u32,
+    pub revision: u64,
+    pub version: String,
+    pub origin: String,
+    pub generated: String,
+    pub expires: String,
+    pub min_java: u32,
+    pub sha256: String,
+    pub size: u64,
+    pub url: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub notes: Option<String>,
+}
+
+/// Offline co-signing proposal file (`.psproposal`) passed between maintainers and uploaded to `/api/admin/client/proposal/*`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProposalFile {
+    pub format: String,
+    pub kind: String, // "root" | "keys" | "client"
+    pub ctx: String,
+    #[allow(dead_code)]
+    pub envelope: SignedEnvelope,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub core_jar_b64: Option<String>,
+}
+
+#[derive(Clone)]
+pub struct VerifiedRoot {
+    pub payload: RootPayload,
+    pub keys: Vec<HybridPublicKey>,
+    pub envelope: SignedEnvelope,
+}
+
+#[derive(Clone)]
+pub struct VerifiedKeyset {
+    pub payload: OperationalKeysetPayload,
+    pub keys: Vec<(OperationalKeyEntry, HybridPublicKey)>,
+    pub signers: Vec<String>,
+}
+
+impl VerifiedKeyset {
+    pub fn keys_for_role(&self, role: &str) -> Vec<HybridPublicKey> {
+        self.keys
+            .iter()
+            .filter(|(e, _)| e.has_role(role))
+            .map(|(_, pk)| pk.clone())
+            .collect()
+    }
+
+    #[allow(dead_code)]
+    pub fn pack_keys_for(&self, pack_name: &str) -> Vec<HybridPublicKey> {
+        self.keys
+            .iter()
+            .filter(|(e, _)| e.allows_pack(pack_name))
+            .map(|(_, pk)| pk.clone())
+            .collect()
+    }
+}
+
+#[derive(Clone)]
+pub struct VerifiedClientRelease {
+    pub payload: ClientReleasePayload,
+    pub signers: Vec<String>,
+}
+
+// =============================================================================
+// Path Helpers & Pinned Root Loading
+// =============================================================================
+
+pub fn client_dir(data_dir: &Path) -> PathBuf {
+    data_dir.join("client")
+}
+
+pub fn root_dir(data_dir: &Path) -> PathBuf {
+    client_dir(data_dir).join("root")
+}
+
+pub fn root_version_path(data_dir: &Path, version: u64) -> PathBuf {
+    root_dir(data_dir).join(format!("{version}.json"))
+}
+
+pub fn keys_path(data_dir: &Path) -> PathBuf {
+    client_dir(data_dir).join("keys.json")
+}
+
+pub fn release_path(data_dir: &Path) -> PathBuf {
+    client_dir(data_dir).join("release.json")
+}
+
+pub fn prev_release_sha_path(data_dir: &Path) -> PathBuf {
+    client_dir(data_dir).join(".prev_release_sha256")
+}
+
+/// Parses a pinned root JSON file, which may be either a signed `packsync-signed-v1` envelope
+/// (matching `/client/root/1.json`) or a raw `RootPayload` JSON object.
+pub fn parse_pinned_root(raw: &str, insecure_dev: bool) -> Result<VerifiedRoot, String> {
+    if let Ok(env) = serde_json::from_str::<SignedEnvelope>(raw)
+        && env.format == ENVELOPE_FORMAT
+    {
+        let payload_bytes = B64
+            .decode(&env.payload_b64)
+            .map_err(|e| format!("invalid root payload_b64: {e}"))?;
+        let payload: RootPayload = serde_json::from_slice(&payload_bytes)
+            .map_err(|e| format!("parse pinned root payload: {e}"))?;
+        let keys = validate_root_payload(&payload, None, insecure_dev)?;
+        verify_envelope_threshold(&env, CTX_ROOT, &keys, payload.threshold)
+            .map_err(|e| format!("pinned root self-signature verification failed: {e}"))?;
+        return Ok(VerifiedRoot {
+            payload,
+            keys,
+            envelope: env,
+        });
+    }
+    let payload: RootPayload =
+        serde_json::from_str(raw).map_err(|e| format!("parse pinned root JSON: {e}"))?;
+    let keys = validate_root_payload(&payload, None, insecure_dev)?;
+    let bytes = serde_json::to_vec(&payload).map_err(|e| format!("serialize root: {e}"))?;
+    Ok(VerifiedRoot {
+        payload,
+        keys,
+        envelope: SignedEnvelope {
+            format: ENVELOPE_FORMAT.to_string(),
+            payload_b64: B64.encode(&bytes),
+            signatures: Vec::new(),
+        },
+    })
+}
+
+pub fn load_pinned_root_file(path: &Path, insecure_dev: bool) -> Result<VerifiedRoot, String> {
+    let raw = fs::read_to_string(path)
+        .map_err(|e| format!("read pinned root {}: {e}", path.display()))?;
+    parse_pinned_root(&raw, insecure_dev)
+}
+
+// =============================================================================
+// Strict Payload Validators
+// =============================================================================
+
+fn normalize_and_check_origin(
+    origin: &str,
+    expected_origin: Option<&str>,
+    insecure_dev: bool,
+) -> Result<String, String> {
+    let validated = validate_public_base_url(origin, insecure_dev)?;
+    let canon = canonical_origin_key(&validated)
+        .ok_or_else(|| format!("invalid origin URL '{origin}'"))?;
+    if validated != canon {
+        return Err(format!(
+            "origin '{origin}' must be a bare scheme://host[:port] origin without path/query (expected '{canon}')"
+        ));
+    }
+    if let Some(exp) = expected_origin {
+        let exp_canon = canonical_origin_key(exp)
+            .ok_or_else(|| format!("invalid expected origin '{exp}'"))?;
+        if canon != exp_canon {
+            return Err(format!(
+                "origin mismatch: payload has '{canon}', expected '{exp_canon}'"
+            ));
+        }
+    }
+    Ok(canon)
+}
+
+fn parse_required_rfc3339(ts: &str, field: &str) -> Result<DateTime<Utc>, String> {
+    DateTime::parse_from_rfc3339(ts)
+        .map(|dt| dt.with_timezone(&Utc))
+        .map_err(|e| format!("invalid RFC3339 timestamp for '{field}' ('{ts}'): {e}"))
+}
+
+pub fn validate_root_payload(
+    payload: &RootPayload,
+    expected_origin: Option<&str>,
+    insecure_dev: bool,
+) -> Result<Vec<HybridPublicKey>, String> {
+    if payload.schema != 1 {
+        return Err(format!(
+            "unsupported root schema {} (expected 1)",
+            payload.schema
+        ));
+    }
+    if payload.version < 1 {
+        return Err("root version must be >= 1".into());
+    }
+    parse_required_rfc3339(&payload.generated, "generated")?;
+    normalize_and_check_origin(&payload.origin, expected_origin, insecure_dev)?;
+    if payload.threshold < 1 {
+        return Err("root threshold must be >= 1".into());
+    }
+    if payload.keys.len() < payload.threshold {
+        return Err(format!(
+            "root has {} key(s), fewer than threshold {}",
+            payload.keys.len(),
+            payload.threshold
+        ));
+    }
+    let mut seen = HashSet::new();
+    let mut keys = Vec::with_capacity(payload.keys.len());
+    for entry in &payload.keys {
+        let pk = HybridPublicKey::from_entry(entry)?;
+        if !seen.insert(pk.key_id.clone()) {
+            return Err(format!("duplicate key_id '{}' in root metadata", pk.key_id));
+        }
+        keys.push(pk);
+    }
+    Ok(keys)
+}
+
+pub fn verify_root_transition(
+    current: &VerifiedRoot,
+    next_env: &SignedEnvelope,
+    expected_origin: Option<&str>,
+    insecure_dev: bool,
+) -> Result<VerifiedRoot, String> {
+    // 1. Verify envelope against current root keys & threshold
+    let (payload_bytes, _old_signers) =
+        verify_envelope_threshold(next_env, CTX_ROOT, &current.keys, current.payload.threshold)
+            .map_err(|e| format!("root handoff verification against v{} failed: {e}", current.payload.version))?;
+
+    // 2. Parse & validate inner RootPayload
+    let next_payload: RootPayload = serde_json::from_slice(&payload_bytes)
+        .map_err(|e| format!("parse next root payload: {e}"))?;
+    if next_payload.version != current.payload.version + 1 {
+        return Err(format!(
+            "non-sequential root version: got v{}, expected v{}",
+            next_payload.version,
+            current.payload.version + 1
+        ));
+    }
+    let origin_check = expected_origin.unwrap_or(&current.payload.origin);
+    let next_keys = validate_root_payload(&next_payload, Some(origin_check), insecure_dev)?;
+
+    // 3. Verify envelope against next root keys & threshold (proves maintainers hold new keys)
+    verify_envelope_threshold(next_env, CTX_ROOT, &next_keys, next_payload.threshold).map_err(
+        |e| {
+            format!(
+                "root self-verification against new v{} keys failed: {e}",
+                next_payload.version
+            )
+        },
+    )?;
+
+    Ok(VerifiedRoot {
+        payload: next_payload,
+        keys: next_keys,
+        envelope: next_env.clone(),
+    })
+}
+
+/// Walks the immutable Root chain on disk (`data/client/root/1.json`, `2.json`, ...) starting from
+/// `pinned_root` (or `data/client/root/1.json` if `pinned_root` is `None`).
+/// Returns `Ok(None)` if neither a pinned root nor `data/client/root/1.json` exists.
+pub fn load_verified_root_chain(
+    data_dir: &Path,
+    pinned_root_path: Option<&Path>,
+    expected_origin: Option<&str>,
+    insecure_dev: bool,
+) -> Result<Option<VerifiedRoot>, String> {
+    let rdir = root_dir(data_dir);
+    let mut current = if let Some(pin_path) = pinned_root_path {
+        let pinned = load_pinned_root_file(pin_path, insecure_dev)?;
+        if let Some(exp) = expected_origin {
+            normalize_and_check_origin(&pinned.payload.origin, Some(exp), insecure_dev)?;
+        }
+        // If root/<pinned.version>.json exists on disk, ensure it matches pinned root payload
+        let on_disk_v = root_version_path(data_dir, pinned.payload.version);
+        if on_disk_v.is_file() {
+            let raw = fs::read_to_string(&on_disk_v)
+                .map_err(|e| format!("read {}: {e}", on_disk_v.display()))?;
+            let disk_root = parse_pinned_root(&raw, insecure_dev)?;
+            if disk_root.payload.version != pinned.payload.version
+                || disk_root.payload.threshold != pinned.payload.threshold
+                || disk_root.payload.origin != pinned.payload.origin
+                || disk_root
+                    .keys
+                    .iter()
+                    .map(|k| &k.key_id)
+                    .collect::<BTreeSet<_>>()
+                    != pinned
+                        .keys
+                        .iter()
+                        .map(|k| &k.key_id)
+                        .collect::<BTreeSet<_>>()
+            {
+                return Err(format!(
+                    "data/client/root/{}.json does not match pinned root {}",
+                    pinned.payload.version,
+                    pin_path.display()
+                ));
+            }
+        }
+        pinned
+    } else {
+        let v1 = root_version_path(data_dir, 1);
+        if !v1.is_file() {
+            return Ok(None);
+        }
+        let raw = fs::read_to_string(&v1).map_err(|e| format!("read {}: {e}", v1.display()))?;
+        let r1 = parse_pinned_root(&raw, insecure_dev)?;
+        if r1.payload.version != 1 {
+            return Err(format!(
+                "{} has version {}, expected 1",
+                v1.display(),
+                r1.payload.version
+            ));
+        }
+        if let Some(exp) = expected_origin {
+            normalize_and_check_origin(&r1.payload.origin, Some(exp), insecure_dev)?;
+        }
+        r1
+    };
+
+    for _ in 0..MAX_ROOT_CHAIN_HOPS {
+        let next_ver = current.payload.version + 1;
+        let next_path = root_version_path(data_dir, next_ver);
+        if !next_path.is_file() {
+            break;
+        }
+        let raw = fs::read_to_string(&next_path)
+            .map_err(|e| format!("read {}: {e}", next_path.display()))?;
+        let env: SignedEnvelope = serde_json::from_str(&raw)
+            .map_err(|e| format!("parse {}: {e}", next_path.display()))?;
+        current = verify_root_transition(&current, &env, expected_origin, insecure_dev)?;
+    }
+
+    // Ensure no higher root file exists beyond a gap or hop cap
+    if rdir.is_dir() {
+        for entry in fs::read_dir(&rdir).map_err(|e| format!("read {}: {e}", rdir.display()))? {
+            let entry = entry.map_err(|e| format!("read root dir entry: {e}"))?;
+            let fname = entry.file_name().to_string_lossy().into_owned();
+            if fname.starts_with('.') {
+                continue;
+            }
+            let Some(stem) = fname.strip_suffix(".json") else {
+                return Err(format!("unexpected file in data/client/root/: {fname}"));
+            };
+            let ver: u64 = stem
+                .parse()
+                .map_err(|_| format!("non-numeric root filename in data/client/root/: {fname}"))?;
+            if ver < 1 || ver > current.payload.version {
+                return Err(format!(
+                    "discontinuous root file data/client/root/{fname} (chain ended at v{})",
+                    current.payload.version
+                ));
+            }
+        }
+    }
+
+    Ok(Some(current))
+}
+
+pub fn verify_keyset_envelope(
+    env: &SignedEnvelope,
+    current_root: &VerifiedRoot,
+    expected_origin: Option<&str>,
+    min_revision: u64,
+    check_expiry: bool,
+    insecure_dev: bool,
+) -> Result<VerifiedKeyset, String> {
+    let (payload_bytes, signers) = verify_envelope_threshold(
+        env,
+        CTX_KEYS,
+        &current_root.keys,
+        current_root.payload.threshold,
+    )
+    .map_err(|e| format!("keyset verification against root v{} failed: {e}", current_root.payload.version))?;
+
+    let payload: OperationalKeysetPayload = serde_json::from_slice(&payload_bytes)
+        .map_err(|e| format!("parse keyset payload: {e}"))?;
+
+    if payload.schema != 1 {
+        return Err(format!(
+            "unsupported keyset schema {} (expected 1)",
+            payload.schema
+        ));
+    }
+    if payload.revision < 1 {
+        return Err("keyset revision must be >= 1".into());
+    }
+    if payload.revision < min_revision {
+        return Err(format!(
+            "keyset rollback rejected: revision {} < minimum {}",
+            payload.revision, min_revision
+        ));
+    }
+    let origin_check = expected_origin.unwrap_or(&current_root.payload.origin);
+    normalize_and_check_origin(&payload.origin, Some(origin_check), insecure_dev)?;
+    parse_required_rfc3339(&payload.generated, "generated")?;
+    let expires = parse_required_rfc3339(&payload.expires, "expires")?;
+    if check_expiry && Utc::now() > expires {
+        return Err(format!(
+            "keyset expired at {} (refusing stale/frozen operational keys)",
+            payload.expires
+        ));
+    }
+    if payload.thresholds.client < 1 || payload.thresholds.pack < 1 || payload.thresholds.index < 1 {
+        return Err("all keyset role thresholds (client, pack, index) must be >= 1".into());
+    }
+
+    let mut seen = HashSet::new();
+    let mut keys = Vec::with_capacity(payload.keys.len());
+    let mut client_count = 0usize;
+    let mut pack_count = 0usize;
+    let mut index_count = 0usize;
+
+    for entry in &payload.keys {
+        let pk = entry.to_hybrid_public_key()?;
+        if !seen.insert(pk.key_id.clone()) {
+            return Err(format!("duplicate key_id '{}' in keyset", pk.key_id));
+        }
+        if entry.roles.is_empty() {
+            return Err(format!("operational key '{}' has no roles", pk.key_id));
+        }
+        let mut seen_roles = HashSet::new();
+        for role in &entry.roles {
+            if !matches!(role.as_str(), "client" | "pack" | "index") {
+                return Err(format!(
+                    "unknown operational key role '{}' on key '{}'",
+                    role, pk.key_id
+                ));
+            }
+            if !seen_roles.insert(role.as_str()) {
+                return Err(format!(
+                    "duplicate role '{}' on key '{}'",
+                    role, pk.key_id
+                ));
+            }
+        }
+        if let Some(packs) = &entry.packs {
+            for p in packs {
+                if p != "*" && !is_valid_pack_name(p) {
+                    return Err(format!(
+                        "invalid pack scope '{}' on key '{}'",
+                        p, pk.key_id
+                    ));
+                }
+            }
+        }
+        if entry.has_role("client") {
+            client_count += 1;
+        }
+        if entry.has_role("pack") {
+            pack_count += 1;
+        }
+        if entry.has_role("index") {
+            index_count += 1;
+        }
+        keys.push((entry.clone(), pk));
+    }
+
+    if client_count < payload.thresholds.client {
+        return Err(format!(
+            "keyset has {client_count} 'client' key(s), fewer than threshold {}",
+            payload.thresholds.client
+        ));
+    }
+    if pack_count < payload.thresholds.pack {
+        return Err(format!(
+            "keyset has {pack_count} 'pack' key(s), fewer than threshold {}",
+            payload.thresholds.pack
+        ));
+    }
+    if index_count < payload.thresholds.index {
+        return Err(format!(
+            "keyset has {index_count} 'index' key(s), fewer than threshold {}",
+            payload.thresholds.index
+        ));
+    }
+
+    Ok(VerifiedKeyset {
+        payload,
+        keys,
+        signers,
+    })
+}
+
+pub fn verify_client_release_envelope(
+    env: &SignedEnvelope,
+    keyset: &VerifiedKeyset,
+    expected_origin: Option<&str>,
+    min_revision: u64,
+    check_expiry: bool,
+    insecure_dev: bool,
+) -> Result<VerifiedClientRelease, String> {
+    let client_keys = keyset.keys_for_role("client");
+    let (payload_bytes, signers) = verify_envelope_threshold(
+        env,
+        CTX_CLIENT,
+        &client_keys,
+        keyset.payload.thresholds.client,
+    )
+    .map_err(|e| format!("client release verification failed: {e}"))?;
+
+    let payload: ClientReleasePayload = serde_json::from_slice(&payload_bytes)
+        .map_err(|e| format!("parse client release payload: {e}"))?;
+
+    if payload.schema != 1 {
+        return Err(format!(
+            "unsupported client release schema {} (expected 1)",
+            payload.schema
+        ));
+    }
+    if payload.revision < 1 {
+        return Err("client release revision must be >= 1".into());
+    }
+    if payload.revision < min_revision {
+        return Err(format!(
+            "client release rollback rejected: revision {} < minimum {}",
+            payload.revision, min_revision
+        ));
+    }
+    if payload.version.trim().is_empty() || payload.version.len() > 64 {
+        return Err("client release version must be 1..64 non-empty characters".into());
+    }
+    let origin_check = expected_origin.unwrap_or(&keyset.payload.origin);
+    normalize_and_check_origin(&payload.origin, Some(origin_check), insecure_dev)?;
+    parse_required_rfc3339(&payload.generated, "generated")?;
+    let expires = parse_required_rfc3339(&payload.expires, "expires")?;
+    if check_expiry && Utc::now() > expires {
+        return Err(format!(
+            "client release expired at {} (refusing stale/frozen release)",
+            payload.expires
+        ));
+    }
+    if payload.min_java < 17 {
+        return Err(format!(
+            "client release min_java {} must be >= 17",
+            payload.min_java
+        ));
+    }
+    if !SHA256_RE.is_match(&payload.sha256) {
+        return Err(format!("invalid client release sha256 '{}'", payload.sha256));
+    }
+    if payload.size == 0 || payload.size > MAX_CORE_JAR_BYTES {
+        return Err(format!(
+            "client release size {} out of bounds (1..={MAX_CORE_JAR_BYTES})",
+            payload.size
+        ));
+    }
+    validate_public_base_url(&payload.url, insecure_dev)?;
+    if let Some(url_origin) = canonical_origin_key(&payload.url)
+        && url_origin != payload.origin
+    {
+        return Err(format!(
+            "client release url origin '{url_origin}' does not match release origin '{}'",
+            payload.origin
+        ));
+    }
+
+    Ok(VerifiedClientRelease { payload, signers })
+}
+
+// =============================================================================
+// On-Disk State Loading, GC Roots, & Verify Integration
+// =============================================================================
+
+pub struct LoadedClientTrust {
+    pub root: Option<VerifiedRoot>,
+    pub keyset: Option<VerifiedKeyset>,
+    pub release: Option<VerifiedClientRelease>,
+}
+
+pub fn load_client_trust_state(
+    data_dir: &Path,
+    pinned_root_path: Option<&Path>,
+    expected_origin: Option<&str>,
+    check_expiry: bool,
+    insecure_dev: bool,
+) -> Result<LoadedClientTrust, String> {
+    let root = load_verified_root_chain(data_dir, pinned_root_path, expected_origin, insecure_dev)?;
+    let kp = keys_path(data_dir);
+    let rp = release_path(data_dir);
+
+    let keyset = if kp.is_file() {
+        let Some(ref r) = root else {
+            return Err("data/client/keys.json exists without any verified root metadata".into());
+        };
+        let raw = fs::read_to_string(&kp).map_err(|e| format!("read {}: {e}", kp.display()))?;
+        let env: SignedEnvelope =
+            serde_json::from_str(&raw).map_err(|e| format!("parse {}: {e}", kp.display()))?;
+        Some(verify_keyset_envelope(
+            &env,
+            r,
+            expected_origin,
+            1,
+            check_expiry,
+            insecure_dev,
+        )?)
+    } else {
+        None
+    };
+
+    let release = if rp.is_file() {
+        let Some(ref ks) = keyset else {
+            return Err(
+                "data/client/release.json exists without verified data/client/keys.json".into(),
+            );
+        };
+        let raw = fs::read_to_string(&rp).map_err(|e| format!("read {}: {e}", rp.display()))?;
+        let env: SignedEnvelope =
+            serde_json::from_str(&raw).map_err(|e| format!("parse {}: {e}", rp.display()))?;
+        Some(verify_client_release_envelope(
+            &env,
+            ks,
+            expected_origin,
+            1,
+            check_expiry,
+            insecure_dev,
+        )?)
+    } else {
+        None
+    };
+
+    Ok(LoadedClientTrust {
+        root,
+        keyset,
+        release,
+    })
+}
+
+/// Collects live client-core blob SHA-256 hashes (current release + previous release grace pin)
+/// so `packsync-srv gc` never deletes an active or rolling-back `packsync-core.jar`.
+pub fn collect_client_release_blobs(data_dir: &Path) -> HashSet<String> {
+    let mut out = HashSet::new();
+    let rp = release_path(data_dir);
+    if rp.is_file()
+        && let Ok((_, val)) = crate::storage::decode_envelope_payload(&rp)
+        && let Some(sha) = val.get("sha256").and_then(Value::as_str)
+        && SHA256_RE.is_match(sha)
+    {
+        out.insert(sha.to_string());
+    }
+    let prev = prev_release_sha_path(data_dir);
+    if prev.is_file()
+        && let Ok(raw) = fs::read_to_string(&prev)
+    {
+        let trimmed = raw.trim();
+        if SHA256_RE.is_match(trimmed) {
+            out.insert(trimmed.to_string());
+        }
+    }
+    out
+}
+
+/// Verifies `data/client/` (Root chain, keys.json, release.json, and release blob hash/size) for `packsync-srv verify`.
+pub fn verify_client_trust_on_disk(
+    data_dir: &Path,
+    pinned_root_path: Option<&Path>,
+    expected_origin: Option<&str>,
+    insecure_dev: bool,
+) -> Vec<String> {
+    let mut errors = Vec::new();
+    let cdir = client_dir(data_dir);
+    if !cdir.is_dir() && pinned_root_path.is_none() {
+        return errors;
+    }
+    match load_client_trust_state(data_dir, pinned_root_path, expected_origin, true, insecure_dev) {
+        Ok(state) => {
+            if let Some(ref rel) = state.release {
+                let blob = data_dir.join("blobs").join(&rel.payload.sha256);
+                if !blob.is_file() {
+                    errors.push(format!(
+                        "client release v{} (rev {}) references missing blob {}",
+                        rel.payload.version, rel.payload.revision, rel.payload.sha256
+                    ));
+                } else {
+                    match sha256_file(&blob) {
+                        Ok((actual, sz)) => {
+                            if actual != rel.payload.sha256 {
+                                errors.push(format!(
+                                    "CORRUPT client core blob {}: actual sha256 is {actual}",
+                                    rel.payload.sha256
+                                ));
+                            } else if sz != rel.payload.size {
+                                errors.push(format!(
+                                    "client core blob {} size mismatch: disk={sz}, release={}",
+                                    rel.payload.sha256, rel.payload.size
+                                ));
+                            }
+                        }
+                        Err(e) => errors.push(format!("cannot hash client core blob: {e}")),
+                    }
+                }
+            }
+        }
+        Err(e) => errors.push(format!("client trust verification failed: {e}")),
+    }
+    errors
+}
+
+fn days_until(ts: &str) -> Option<i64> {
+    let dt = DateTime::parse_from_rfc3339(ts).ok()?.with_timezone(&Utc);
+    Some(dt.signed_duration_since(Utc::now()).num_days())
+}
+
+pub fn build_client_status_json(
+    data_dir: &Path,
+    pinned_root_path: Option<&Path>,
+    expected_origin: Option<&str>,
+    insecure_dev: bool,
+) -> Value {
+    match load_client_trust_state(
+        data_dir,
+        pinned_root_path,
+        expected_origin,
+        false,
+        insecure_dev,
+    ) {
+        Ok(state) => {
+            let root_json = state.root.as_ref().map(|r| {
+                json!({
+                    "version": r.payload.version,
+                    "origin": r.payload.origin,
+                    "generated": r.payload.generated,
+                    "threshold": r.payload.threshold,
+                    "keys": r.payload.keys.iter().map(|k| json!({
+                        "key_id": k.key_id,
+                        "label": k.label,
+                        "alg": k.alg,
+                    })).collect::<Vec<_>>(),
+                })
+            });
+            let keys_json = state.keyset.as_ref().map(|ks| {
+                let days = days_until(&ks.payload.expires);
+                json!({
+                    "revision": ks.payload.revision,
+                    "origin": ks.payload.origin,
+                    "generated": ks.payload.generated,
+                    "expires": ks.payload.expires,
+                    "days_remaining": days,
+                    "expiry_warning": days.map(|d| d < EXPIRY_WARNING_DAYS).unwrap_or(true),
+                    "expired": days.map(|d| d < 0).unwrap_or(false),
+                    "thresholds": ks.payload.thresholds,
+                    "signers": ks.signers,
+                    "keys": ks.payload.keys.iter().map(|k| json!({
+                        "key_id": k.key_id,
+                        "label": k.label,
+                        "roles": k.roles,
+                        "packs": k.packs,
+                    })).collect::<Vec<_>>(),
+                })
+            });
+            let release_json = state.release.as_ref().map(|rel| {
+                let days = days_until(&rel.payload.expires);
+                let blob_present = data_dir.join("blobs").join(&rel.payload.sha256).is_file();
+                json!({
+                    "revision": rel.payload.revision,
+                    "version": rel.payload.version,
+                    "origin": rel.payload.origin,
+                    "generated": rel.payload.generated,
+                    "expires": rel.payload.expires,
+                    "days_remaining": days,
+                    "expiry_warning": days.map(|d| d < EXPIRY_WARNING_DAYS).unwrap_or(true),
+                    "expired": days.map(|d| d < 0).unwrap_or(false),
+                    "min_java": rel.payload.min_java,
+                    "sha256": rel.payload.sha256,
+                    "size": rel.payload.size,
+                    "url": rel.payload.url,
+                    "notes": rel.payload.notes,
+                    "blob_present": blob_present,
+                    "signers": rel.signers,
+                })
+            });
+            json!({
+                "configured": state.root.is_some(),
+                "error": null,
+                "root": root_json,
+                "keys": keys_json,
+                "release": release_json,
+            })
+        }
+        Err(e) => json!({
+            "configured": false,
+            "error": e,
+            "root": null,
+            "keys": null,
+            "release": null,
+        }),
+    }
+}
+
+// =============================================================================
+// Proposal Preview & Atomic Commit (Server-Side, Zero Private Keys)
+// =============================================================================
+
+#[derive(Debug, Serialize)]
+pub struct ProposalPreview {
+    pub kind: String,
+    pub ctx: String,
+    pub ready_to_apply: bool,
+    pub verified_signers: Vec<String>,
+    pub required_threshold: usize,
+    pub missing_signatures: usize,
+    pub validation_error: Option<String>,
+    pub summary: Value,
+    pub diff: Value,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ProposalApplyResult {
+    pub kind: String,
+    pub committed_path: String,
+    pub version_or_revision: u64,
+    pub verified_signers: Vec<String>,
+    pub summary: Value,
+}
+
+fn validate_proposal_header(prop: &ProposalFile) -> Result<(), String> {
+    if prop.format != PROPOSAL_FORMAT {
+        return Err(format!(
+            "unsupported proposal format '{}' (expected '{PROPOSAL_FORMAT}')",
+            prop.format
+        ));
+    }
+    let expected_ctx = match prop.kind.as_str() {
+        "root" => CTX_ROOT,
+        "keys" => CTX_KEYS,
+        "client" => CTX_CLIENT,
+        other => return Err(format!("unsupported proposal kind '{other}'")),
+    };
+    if prop.ctx != expected_ctx {
+        return Err(format!(
+            "proposal ctx '{}' does not match kind '{}' (expected '{expected_ctx}')",
+            prop.ctx, prop.kind
+        ));
+    }
+    if prop.envelope.format != ENVELOPE_FORMAT {
+        return Err(format!(
+            "unsupported envelope format '{}'",
+            prop.envelope.format
+        ));
+    }
+    Ok(())
+}
+
+fn count_valid_signers(
+    env: &SignedEnvelope,
+    ctx: &str,
+    allowed_keys: &[HybridPublicKey],
+) -> Result<Vec<String>, String> {
+    let payload = B64
+        .decode(&env.payload_b64)
+        .map_err(|e| format!("invalid payload_b64: {e}"))?;
+    let mut seen = HashSet::new();
+    let mut verified = Vec::new();
+    for sig in &env.signatures {
+        if !seen.insert(sig.key_id.to_ascii_lowercase()) {
+            return Err(format!(
+                "duplicate signature key_id '{}' in envelope",
+                sig.key_id
+            ));
+        }
+        if let Some(pk) = allowed_keys.iter().find(|k| k.key_id == sig.key_id)
+            && pk.verify_entry(&payload, ctx, sig).is_ok()
+        {
+            verified.push(pk.key_id.clone());
+        }
+    }
+    Ok(verified)
+}
+
+pub fn preview_client_proposal(
+    data_dir: &Path,
+    pinned_root_path: Option<&Path>,
+    expected_origin: Option<&str>,
+    prop: &ProposalFile,
+    insecure_dev: bool,
+) -> Result<ProposalPreview, String> {
+    validate_proposal_header(prop)?;
+    let state = load_client_trust_state(
+        data_dir,
+        pinned_root_path,
+        expected_origin,
+        false,
+        insecure_dev,
+    )?;
+    let payload_bytes = B64
+        .decode(&prop.envelope.payload_b64)
+        .map_err(|e| format!("invalid payload_b64: {e}"))?;
+
+    match prop.kind.as_str() {
+        "root" => {
+            let next: RootPayload = serde_json::from_slice(&payload_bytes)
+                .map_err(|e| format!("parse root proposal payload: {e}"))?;
+            let next_keys = validate_root_payload(&next, expected_origin, insecure_dev)?;
+            if next.version == 1 {
+                if root_version_path(data_dir, 1).is_file() {
+                    return Err("root v1 already exists and is immutable".into());
+                }
+                let valid = count_valid_signers(&prop.envelope, CTX_ROOT, &next_keys)?;
+                let missing = next.threshold.saturating_sub(valid.len());
+                let validation_error = if missing > 0 {
+                    Some(format!(
+                        "needs {missing} more root signature(s) ({}/{})",
+                        valid.len(),
+                        next.threshold
+                    ))
+                } else {
+                    None
+                };
+                Ok(ProposalPreview {
+                    kind: "root".into(),
+                    ctx: CTX_ROOT.into(),
+                    ready_to_apply: missing == 0,
+                    verified_signers: valid,
+                    required_threshold: next.threshold,
+                    missing_signatures: missing,
+                    validation_error,
+                    summary: json!({
+                        "version": next.version,
+                        "origin": next.origin,
+                        "threshold": next.threshold,
+                        "keys": next.keys.iter().map(|k| json!({"key_id": k.key_id, "label": k.label})).collect::<Vec<_>>(),
+                    }),
+                    diff: json!({
+                        "initial": true,
+                        "added_keys": next.keys.iter().map(|k| json!({"key_id": k.key_id, "label": k.label})).collect::<Vec<_>>(),
+                        "removed_keys": [],
+                    }),
+                })
+            } else {
+                let Some(cur) = state.root else {
+                    return Err("cannot rotate root before root v1 is initialized".into());
+                };
+                if next.version != cur.payload.version + 1 {
+                    return Err(format!(
+                        "root version must be {} (got {})",
+                        cur.payload.version + 1,
+                        next.version
+                    ));
+                }
+                let valid_old = count_valid_signers(&prop.envelope, CTX_ROOT, &cur.keys)?;
+                let valid_new = count_valid_signers(&prop.envelope, CTX_ROOT, &next_keys)?;
+                let miss_old = cur.payload.threshold.saturating_sub(valid_old.len());
+                let miss_new = next.threshold.saturating_sub(valid_new.len());
+                let mut all_valid: BTreeSet<String> = valid_old.iter().cloned().collect();
+                all_valid.extend(valid_new.iter().cloned());
+
+                let old_ids: HashMap<&str, Option<&str>> = cur
+                    .payload
+                    .keys
+                    .iter()
+                    .map(|k| (k.key_id.as_str(), k.label.as_deref()))
+                    .collect();
+                let new_ids: HashMap<&str, Option<&str>> = next
+                    .keys
+                    .iter()
+                    .map(|k| (k.key_id.as_str(), k.label.as_deref()))
+                    .collect();
+                let added: Vec<Value> = next
+                    .keys
+                    .iter()
+                    .filter(|k| !old_ids.contains_key(k.key_id.as_str()))
+                    .map(|k| json!({"key_id": k.key_id, "label": k.label}))
+                    .collect();
+                let removed: Vec<Value> = cur
+                    .payload
+                    .keys
+                    .iter()
+                    .filter(|k| !new_ids.contains_key(k.key_id.as_str()))
+                    .map(|k| json!({"key_id": k.key_id, "label": k.label}))
+                    .collect();
+
+                let err = if miss_old > 0 || miss_new > 0 {
+                    Some(format!(
+                        "old root signatures: {}/{}, new root signatures: {}/{}",
+                        valid_old.len(),
+                        cur.payload.threshold,
+                        valid_new.len(),
+                        next.threshold
+                    ))
+                } else {
+                    None
+                };
+
+                Ok(ProposalPreview {
+                    kind: "root".into(),
+                    ctx: CTX_ROOT.into(),
+                    ready_to_apply: err.is_none(),
+                    verified_signers: all_valid.into_iter().collect(),
+                    required_threshold: cur.payload.threshold.max(next.threshold),
+                    missing_signatures: miss_old.max(miss_new),
+                    validation_error: err,
+                    summary: json!({
+                        "from_version": cur.payload.version,
+                        "version": next.version,
+                        "origin": next.origin,
+                        "threshold": next.threshold,
+                    }),
+                    diff: json!({
+                        "threshold_before": cur.payload.threshold,
+                        "threshold_after": next.threshold,
+                        "added_keys": added,
+                        "removed_keys": removed,
+                    }),
+                })
+            }
+        }
+        "keys" => {
+            let Some(cur_root) = state.root else {
+                return Err("cannot preview/apply keys.json before root v1 is initialized".into());
+            };
+            let next: OperationalKeysetPayload = serde_json::from_slice(&payload_bytes)
+                .map_err(|e| format!("parse keys proposal payload: {e}"))?;
+            let min_rev = state
+                .keyset
+                .as_ref()
+                .map(|k| k.payload.revision + 1)
+                .unwrap_or(1);
+            let valid = count_valid_signers(&prop.envelope, CTX_KEYS, &cur_root.keys)?;
+            let missing = cur_root.payload.threshold.saturating_sub(valid.len());
+            let mut validation_error = if missing > 0 {
+                Some(format!(
+                    "needs {missing} more root signature(s) ({}/{})",
+                    valid.len(),
+                    cur_root.payload.threshold
+                ))
+            } else {
+                verify_keyset_envelope(
+                    &prop.envelope,
+                    &cur_root,
+                    expected_origin,
+                    min_rev,
+                    true,
+                    insecure_dev,
+                )
+                .err()
+            };
+            if validation_error.is_none() && next.revision < min_rev {
+                validation_error = Some(format!(
+                    "keyset revision {} must be >= {min_rev}",
+                    next.revision
+                ));
+            }
+            let diff = diff_keysets(state.keyset.as_ref().map(|k| &k.payload), &next);
+            Ok(ProposalPreview {
+                kind: "keys".into(),
+                ctx: CTX_KEYS.into(),
+                ready_to_apply: validation_error.is_none(),
+                verified_signers: valid,
+                required_threshold: cur_root.payload.threshold,
+                missing_signatures: missing,
+                validation_error,
+                summary: json!({
+                    "revision": next.revision,
+                    "origin": next.origin,
+                    "expires": next.expires,
+                    "days_remaining": days_until(&next.expires),
+                    "thresholds": next.thresholds,
+                    "key_count": next.keys.len(),
+                }),
+                diff,
+            })
+        }
+        "client" => {
+            let Some(cur_keys) = state.keyset else {
+                return Err("cannot preview/apply release.json before keys.json is initialized".into());
+            };
+            let next: ClientReleasePayload = serde_json::from_slice(&payload_bytes)
+                .map_err(|e| format!("parse client release proposal payload: {e}"))?;
+            let min_rev = state
+                .release
+                .as_ref()
+                .map(|r| r.payload.revision + 1)
+                .unwrap_or(1);
+            let client_keys = cur_keys.keys_for_role("client");
+            let valid = count_valid_signers(&prop.envelope, CTX_CLIENT, &client_keys)?;
+            let missing = cur_keys
+                .payload
+                .thresholds
+                .client
+                .saturating_sub(valid.len());
+            let mut validation_error = if missing > 0 {
+                Some(format!(
+                    "needs {missing} more client-key signature(s) ({}/{})",
+                    valid.len(),
+                    cur_keys.payload.thresholds.client
+                ))
+            } else {
+                verify_client_release_envelope(
+                    &prop.envelope,
+                    &cur_keys,
+                    expected_origin,
+                    min_rev,
+                    true,
+                    insecure_dev,
+                )
+                .err()
+            };
+
+            let blob_on_disk = data_dir.join("blobs").join(&next.sha256).is_file();
+            let blob_embedded = prop.core_jar_b64.is_some();
+            if validation_error.is_none() && !blob_on_disk && !blob_embedded {
+                validation_error = Some(format!(
+                    "core JAR blob {} is neither already uploaded to /files/ nor attached in proposal",
+                    next.sha256
+                ));
+            }
+            if validation_error.is_none()
+                && let Some(ref b64) = prop.core_jar_b64
+            {
+                match B64.decode(b64) {
+                    Ok(bytes) => {
+                        let got_sha = hex::encode(Sha256::digest(&bytes));
+                        if got_sha != next.sha256 || bytes.len() as u64 != next.size {
+                            validation_error = Some(format!(
+                                "attached core JAR mismatch: got sha256={got_sha} size={}, expected sha256={} size={}",
+                                bytes.len(),
+                                next.sha256,
+                                next.size
+                            ));
+                        }
+                    }
+                    Err(e) => {
+                        validation_error = Some(format!("invalid core_jar_b64: {e}"));
+                    }
+                }
+            }
+
+            let prev = state.release.as_ref().map(|r| &r.payload);
+            Ok(ProposalPreview {
+                kind: "client".into(),
+                ctx: CTX_CLIENT.into(),
+                ready_to_apply: validation_error.is_none(),
+                verified_signers: valid,
+                required_threshold: cur_keys.payload.thresholds.client,
+                missing_signatures: missing,
+                validation_error,
+                summary: json!({
+                    "revision": next.revision,
+                    "version": next.version,
+                    "origin": next.origin,
+                    "expires": next.expires,
+                    "days_remaining": days_until(&next.expires),
+                    "min_java": next.min_java,
+                    "sha256": next.sha256,
+                    "size": next.size,
+                    "notes": next.notes,
+                    "blob_ready": blob_on_disk || blob_embedded,
+                }),
+                diff: json!({
+                    "previous_revision": prev.map(|p| p.revision),
+                    "previous_version": prev.map(|p| p.version.as_str()),
+                    "previous_sha256": prev.map(|p| p.sha256.as_str()),
+                    "new_revision": next.revision,
+                    "new_version": next.version,
+                    "new_sha256": next.sha256,
+                }),
+            })
+        }
+        other => Err(format!("unsupported proposal kind '{other}'")),
+    }
+}
+
+fn diff_keysets(prev: Option<&OperationalKeysetPayload>, next: &OperationalKeysetPayload) -> Value {
+    let prev_map: HashMap<&str, &OperationalKeyEntry> = prev
+        .map(|p| p.keys.iter().map(|k| (k.key_id.as_str(), k)).collect())
+        .unwrap_or_default();
+    let next_map: HashMap<&str, &OperationalKeyEntry> = next
+        .keys
+        .iter()
+        .map(|k| (k.key_id.as_str(), k))
+        .collect();
+
+    let mut added = Vec::new();
+    let mut changed = Vec::new();
+    let mut removed = Vec::new();
+
+    for k in &next.keys {
+        match prev_map.get(k.key_id.as_str()) {
+            None => added.push(json!({
+                "key_id": k.key_id,
+                "label": k.label,
+                "roles": k.roles,
+                "packs": k.packs,
+            })),
+            Some(old) => {
+                if old.roles != k.roles || old.packs != k.packs || old.label != k.label {
+                    changed.push(json!({
+                        "key_id": k.key_id,
+                        "label_before": old.label,
+                        "label_after": k.label,
+                        "roles_before": old.roles,
+                        "roles_after": k.roles,
+                        "packs_before": old.packs,
+                        "packs_after": k.packs,
+                    }));
+                }
+            }
+        }
+    }
+    if let Some(p) = prev {
+        for old in &p.keys {
+            if !next_map.contains_key(old.key_id.as_str()) {
+                removed.push(json!({
+                    "key_id": old.key_id,
+                    "label": old.label,
+                    "roles": old.roles,
+                }));
+            }
+        }
+    }
+    json!({
+        "previous_revision": prev.map(|p| p.revision),
+        "new_revision": next.revision,
+        "added_keys": added,
+        "changed_keys": changed,
+        "removed_keys": removed,
+    })
+}
+
+pub fn apply_client_proposal(
+    data_dir: &Path,
+    pinned_root_path: Option<&Path>,
+    expected_origin: Option<&str>,
+    prop: &ProposalFile,
+    insecure_dev: bool,
+    actor: &str,
+) -> Result<ProposalApplyResult, String> {
+    validate_proposal_header(prop)?;
+    let _lock = PublishLock::acquire(data_dir)?;
+    let state = load_client_trust_state(
+        data_dir,
+        pinned_root_path,
+        expected_origin,
+        false,
+        insecure_dev,
+    )?;
+    let payload_bytes = B64
+        .decode(&prop.envelope.payload_b64)
+        .map_err(|e| format!("invalid payload_b64: {e}"))?;
+
+    match prop.kind.as_str() {
+        "root" => {
+            let next: RootPayload = serde_json::from_slice(&payload_bytes)
+                .map_err(|e| format!("parse root payload: {e}"))?;
+            let (verified_signers, dest) = if next.version == 1 {
+                let dest = root_version_path(data_dir, 1);
+                if dest.is_file() {
+                    return Err("root v1 already exists and is immutable".into());
+                }
+                let next_keys = validate_root_payload(&next, expected_origin, insecure_dev)?;
+                let (_, signers) =
+                    verify_envelope_threshold(&prop.envelope, CTX_ROOT, &next_keys, next.threshold)?;
+                if let Some(pin_path) = pinned_root_path {
+                    let pinned = load_pinned_root_file(pin_path, insecure_dev)?;
+                    if pinned.payload.version != 1
+                        || pinned.payload.threshold != next.threshold
+                        || pinned.payload.origin != next.origin
+                        || pinned.keys.iter().map(|k| &k.key_id).collect::<BTreeSet<_>>()
+                            != next_keys.iter().map(|k| &k.key_id).collect::<BTreeSet<_>>()
+                    {
+                        return Err(
+                            "root v1 proposal does not match server's pinned packsync-root.json"
+                                .into(),
+                        );
+                    }
+                }
+                (signers, dest)
+            } else {
+                let Some(cur) = state.root else {
+                    return Err("cannot rotate root before root v1 is initialized".into());
+                };
+                let verified =
+                    verify_root_transition(&cur, &prop.envelope, expected_origin, insecure_dev)?;
+                let dest = root_version_path(data_dir, verified.payload.version);
+                if dest.is_file() {
+                    return Err(format!(
+                        "root v{} already exists and is immutable",
+                        verified.payload.version
+                    ));
+                }
+                let (_, old_signers) = verify_envelope_threshold(
+                    &prop.envelope,
+                    CTX_ROOT,
+                    &cur.keys,
+                    cur.payload.threshold,
+                )?;
+                let (_, new_signers) = verify_envelope_threshold(
+                    &prop.envelope,
+                    CTX_ROOT,
+                    &verified.keys,
+                    verified.payload.threshold,
+                )?;
+                let mut all: BTreeSet<String> = old_signers.into_iter().collect();
+                all.extend(new_signers);
+                (all.into_iter().collect(), dest)
+            };
+
+            atomic_write_json(&dest, &prop.envelope)?;
+            let summary = json!({
+                "version": next.version,
+                "origin": next.origin,
+                "threshold": next.threshold,
+                "key_ids": next.keys.iter().map(|k| &k.key_id).collect::<Vec<_>>(),
+            });
+            append_audit_log(
+                data_dir,
+                &AuditLogEntry {
+                    timestamp: Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true),
+                    user: actor.to_string(),
+                    action: "client-root-update".into(),
+                    key_ids: verified_signers.clone(),
+                    details: summary.clone(),
+                },
+            )?;
+            Ok(ProposalApplyResult {
+                kind: "root".into(),
+                committed_path: format!("/client/root/{}.json", next.version),
+                version_or_revision: next.version,
+                verified_signers,
+                summary,
+            })
+        }
+        "keys" => {
+            let Some(cur_root) = state.root else {
+                return Err("cannot commit keys.json before root v1 is initialized".into());
+            };
+            let min_rev = state
+                .keyset
+                .as_ref()
+                .map(|k| k.payload.revision + 1)
+                .unwrap_or(1);
+            let verified = verify_keyset_envelope(
+                &prop.envelope,
+                &cur_root,
+                expected_origin,
+                min_rev,
+                true,
+                insecure_dev,
+            )?;
+            let dest = keys_path(data_dir);
+            atomic_write_json(&dest, &prop.envelope)?;
+            let summary = json!({
+                "revision": verified.payload.revision,
+                "origin": verified.payload.origin,
+                "expires": verified.payload.expires,
+                "thresholds": verified.payload.thresholds,
+                "key_ids": verified.payload.keys.iter().map(|k| &k.key_id).collect::<Vec<_>>(),
+            });
+            append_audit_log(
+                data_dir,
+                &AuditLogEntry {
+                    timestamp: Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true),
+                    user: actor.to_string(),
+                    action: "client-keys-update".into(),
+                    key_ids: verified.signers.clone(),
+                    details: summary.clone(),
+                },
+            )?;
+            Ok(ProposalApplyResult {
+                kind: "keys".into(),
+                committed_path: "/client/keys.json".into(),
+                version_or_revision: verified.payload.revision,
+                verified_signers: verified.signers,
+                summary,
+            })
+        }
+        "client" => {
+            let Some(cur_keys) = state.keyset else {
+                return Err("cannot commit release.json before keys.json is initialized".into());
+            };
+            let min_rev = state
+                .release
+                .as_ref()
+                .map(|r| r.payload.revision + 1)
+                .unwrap_or(1);
+            let verified = verify_client_release_envelope(
+                &prop.envelope,
+                &cur_keys,
+                expected_origin,
+                min_rev,
+                true,
+                insecure_dev,
+            )?;
+            let blobs_dir = data_dir.join("blobs");
+            fs::create_dir_all(&blobs_dir)
+                .map_err(|e| format!("create blobs dir {}: {e}", blobs_dir.display()))?;
+            let blob_dest = blobs_dir.join(&verified.payload.sha256);
+
+            if let Some(ref jar_b64) = prop.core_jar_b64 {
+                let jar_bytes = B64
+                    .decode(jar_b64)
+                    .map_err(|e| format!("decode core_jar_b64: {e}"))?;
+                if jar_bytes.len() as u64 != verified.payload.size {
+                    return Err(format!(
+                        "attached core JAR size mismatch: got {}, signed {}",
+                        jar_bytes.len(),
+                        verified.payload.size
+                    ));
+                }
+                let got_sha = hex::encode(Sha256::digest(&jar_bytes));
+                if got_sha != verified.payload.sha256 {
+                    return Err(format!(
+                        "attached core JAR sha256 mismatch: got {got_sha}, signed {}",
+                        verified.payload.sha256
+                    ));
+                }
+                if !blob_dest.is_file() {
+                    atomic_write_bytes(&blob_dest, &jar_bytes)?;
+                }
+            } else {
+                if !blob_dest.is_file() {
+                    return Err(format!(
+                        "missing core JAR blob {} (attach JAR in proposal or upload via /api/admin/blobs/{})",
+                        verified.payload.sha256, verified.payload.sha256
+                    ));
+                }
+                let (actual_sha, actual_size) = sha256_file(&blob_dest)?;
+                if actual_sha != verified.payload.sha256 || actual_size != verified.payload.size {
+                    return Err(format!(
+                        "on-disk blob {} does not match signed release metadata",
+                        verified.payload.sha256
+                    ));
+                }
+            }
+
+            // Record previous release sha256 for GC grace protection
+            if let Some(ref prev_rel) = state.release
+                && prev_rel.payload.sha256 != verified.payload.sha256
+            {
+                let _ = atomic_write_bytes(
+                    &prev_release_sha_path(data_dir),
+                    format!("{}\n", prev_rel.payload.sha256).as_bytes(),
+                );
+            }
+
+            let dest = release_path(data_dir);
+            atomic_write_json(&dest, &prop.envelope)?;
+            let summary = json!({
+                "revision": verified.payload.revision,
+                "version": verified.payload.version,
+                "sha256": verified.payload.sha256,
+                "size": verified.payload.size,
+                "min_java": verified.payload.min_java,
+                "expires": verified.payload.expires,
+                "notes": verified.payload.notes,
+            });
+            append_audit_log(
+                data_dir,
+                &AuditLogEntry {
+                    timestamp: Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true),
+                    user: actor.to_string(),
+                    action: "client-release-update".into(),
+                    key_ids: verified.signers.clone(),
+                    details: summary.clone(),
+                },
+            )?;
+            Ok(ProposalApplyResult {
+                kind: "client".into(),
+                committed_path: "/client/release.json".into(),
+                version_or_revision: verified.payload.revision,
+                verified_signers: verified.signers,
+                summary,
+            })
+        }
+        other => Err(format!("unsupported proposal kind '{other}'")),
+    }
+}
+
+// =============================================================================
+// Offline Co-Signing CLI Workflows (root / keyset / client propose + cosign)
+// =============================================================================
+
+fn read_single_or_bundle_pubkeys(paths: &[PathBuf]) -> Result<Vec<PublicKeyEntry>, String> {
+    let mut out = Vec::new();
+    for p in paths {
+        let raw = fs::read_to_string(p)
+            .map_err(|e| format!("read public key {}: {e}", p.display()))?;
+        let pks = parse_public_keys_json(&raw)?;
+        for pk in pks {
+            out.push(pk.to_entry());
+        }
+    }
+    Ok(out)
+}
+
+fn fetch_remote_json<T: for<'de> Deserialize<'de>>(url: &str) -> Result<Option<T>, String> {
+    let resp = ureq::get(url)
+        .header("User-Agent", "packsync-srv-cli/2.0")
+        .config()
+        .http_status_as_error(false)
+        .build()
+        .call()
+        .map_err(|e| format!("GET {url}: {e}"))?;
+    let status = resp.status().as_u16();
+    if status == 404 {
+        return Ok(None);
+    }
+    if status != 200 {
+        return Err(format!("GET {url} returned HTTP {status}"));
+    }
+    let body = resp
+        .into_body()
+        .read_to_string()
+        .map_err(|e| format!("read {url}: {e}"))?;
+    let parsed: T = serde_json::from_str(&body).map_err(|e| format!("parse {url}: {e}"))?;
+    Ok(Some(parsed))
+}
+
+fn fetch_latest_remote_root(server_origin: &str) -> Result<Option<RootPayload>, String> {
+    let mut latest: Option<RootPayload> = None;
+    for ver in 1..=(MAX_ROOT_CHAIN_HOPS as u64) {
+        let url = format!("{server_origin}/client/root/{ver}.json");
+        let Some(env) = fetch_remote_json::<SignedEnvelope>(&url)? else {
+            break;
+        };
+        let bytes = B64
+            .decode(&env.payload_b64)
+            .map_err(|e| format!("decode root v{ver}: {e}"))?;
+        let payload: RootPayload =
+            serde_json::from_slice(&bytes).map_err(|e| format!("parse root v{ver}: {e}"))?;
+        latest = Some(payload);
+    }
+    Ok(latest)
+}
+
+fn fetch_remote_keyset(server_origin: &str) -> Result<Option<OperationalKeysetPayload>, String> {
+    let url = format!("{server_origin}/client/keys.json");
+    let Some(env) = fetch_remote_json::<SignedEnvelope>(&url)? else {
+        return Ok(None);
+    };
+    let bytes = B64
+        .decode(&env.payload_b64)
+        .map_err(|e| format!("decode keys.json: {e}"))?;
+    let payload: OperationalKeysetPayload =
+        serde_json::from_slice(&bytes).map_err(|e| format!("parse keys.json: {e}"))?;
+    Ok(Some(payload))
+}
+
+fn fetch_remote_release(server_origin: &str) -> Result<Option<ClientReleasePayload>, String> {
+    let url = format!("{server_origin}/client/release.json");
+    let Some(env) = fetch_remote_json::<SignedEnvelope>(&url)? else {
+        return Ok(None);
+    };
+    let bytes = B64
+        .decode(&env.payload_b64)
+        .map_err(|e| format!("decode release.json: {e}"))?;
+    let payload: ClientReleasePayload =
+        serde_json::from_slice(&bytes).map_err(|e| format!("parse release.json: {e}"))?;
+    Ok(Some(payload))
+}
+
+fn validate_expires_days(days: u64) -> Result<String, String> {
+    if days == 0 || days > MAX_EXPIRES_DAYS {
+        return Err(format!(
+            "--expires-days must be between 1 and {MAX_EXPIRES_DAYS} (got {days})"
+        ));
+    }
+    let dt = Utc::now() + Duration::days(days as i64);
+    Ok(dt.to_rfc3339_opts(SecondsFormat::Secs, true))
+}
+
+pub struct RootInitOptions<'a> {
+    pub origin: String,
+    pub threshold: usize,
+    pub pub_files: Vec<PathBuf>,
+    pub signers: Vec<&'a HybridKeyPair>,
+    pub out: PathBuf,
+    pub raw_envelope_out: Option<PathBuf>,
+    pub insecure_dev: bool,
+}
+
+pub fn run_root_init(opts: RootInitOptions<'_>) -> Result<(), String> {
+    let origin = normalize_and_check_origin(&opts.origin, None, opts.insecure_dev)?;
+    let mut keys = read_single_or_bundle_pubkeys(&opts.pub_files)?;
+    for s in &opts.signers {
+        let entry = s.public_entry();
+        if !keys.iter().any(|k| k.key_id == entry.key_id) {
+            keys.push(entry);
+        }
+    }
+    let payload = RootPayload {
+        schema: 1,
+        version: 1,
+        generated: Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true),
+        origin,
+        threshold: opts.threshold,
+        keys,
+    };
+    validate_root_payload(&payload, None, opts.insecure_dev)?;
+    let payload_bytes =
+        serde_json::to_vec_pretty(&payload).map_err(|e| format!("serialize root v1: {e}"))?;
+    let env = sign_envelope(&payload_bytes, CTX_ROOT, &opts.signers)?;
+    let proposal = ProposalFile {
+        format: PROPOSAL_FORMAT.into(),
+        kind: "root".into(),
+        ctx: CTX_ROOT.into(),
+        envelope: env.clone(),
+        core_jar_b64: None,
+    };
+    atomic_write_json(&opts.out, &proposal)?;
+    if let Some(raw_out) = opts.raw_envelope_out {
+        atomic_write_json(&raw_out, &env)?;
+    }
+    println!(
+        "Created Root v1 proposal {} ({} key(s), threshold {}, {}/{} signature(s))",
+        opts.out.display(),
+        payload.keys.len(),
+        payload.threshold,
+        env.signatures.len(),
+        payload.threshold
+    );
+    Ok(())
+}
+
+pub struct RootProposeOptions<'a> {
+    pub server: Option<String>,
+    pub current_root: Option<PathBuf>,
+    pub replace_key: Option<String>,
+    pub with_pub: Option<PathBuf>,
+    pub add_pubs: Vec<PathBuf>,
+    pub remove_keys: Vec<String>,
+    pub threshold: Option<usize>,
+    pub signers: Vec<&'a HybridKeyPair>,
+    pub out: PathBuf,
+    pub insecure_dev: bool,
+}
+
+pub fn run_root_propose(opts: RootProposeOptions<'_>) -> Result<(), String> {
+    let cur = if let Some(ref path) = opts.current_root {
+        load_pinned_root_file(path, opts.insecure_dev)?.payload
+    } else if let Some(ref srv) = opts.server {
+        let origin = normalize_and_check_origin(srv, None, opts.insecure_dev)?;
+        fetch_latest_remote_root(&origin)?
+            .ok_or_else(|| format!("no /client/root/1.json found on {origin}"))?
+    } else {
+        return Err("either --server or --current-root is required".into());
+    };
+
+    let mut keys = cur.keys.clone();
+    if let Some(ref old_id) = opts.replace_key {
+        let with_path = opts
+            .with_pub
+            .as_ref()
+            .ok_or_else(|| "--replace-key requires --with <pub.json>".to_string())?;
+        let new_entries = read_single_or_bundle_pubkeys(std::slice::from_ref(with_path))?;
+        if new_entries.len() != 1 {
+            return Err("--with must contain exactly 1 public key".into());
+        }
+        let before = keys.len();
+        keys.retain(|k| !k.key_id.eq_ignore_ascii_case(old_id));
+        if keys.len() == before {
+            return Err(format!("key_id '{old_id}' not found in current root"));
+        }
+        keys.push(new_entries.into_iter().next().unwrap());
+    }
+    for rem in &opts.remove_keys {
+        let before = keys.len();
+        keys.retain(|k| !k.key_id.eq_ignore_ascii_case(rem));
+        if keys.len() == before {
+            return Err(format!("key_id '{rem}' not found in current root"));
+        }
+    }
+    for entry in read_single_or_bundle_pubkeys(&opts.add_pubs)? {
+        if !keys.iter().any(|k| k.key_id == entry.key_id) {
+            keys.push(entry);
+        }
+    }
+
+    let next = RootPayload {
+        schema: 1,
+        version: cur.version + 1,
+        generated: Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true),
+        origin: cur.origin.clone(),
+        threshold: opts.threshold.unwrap_or(cur.threshold),
+        keys,
+    };
+    validate_root_payload(&next, Some(&cur.origin), opts.insecure_dev)?;
+    let payload_bytes =
+        serde_json::to_vec_pretty(&next).map_err(|e| format!("serialize root proposal: {e}"))?;
+    let env = sign_envelope(&payload_bytes, CTX_ROOT, &opts.signers)?;
+    let proposal = ProposalFile {
+        format: PROPOSAL_FORMAT.into(),
+        kind: "root".into(),
+        ctx: CTX_ROOT.into(),
+        envelope: env,
+        core_jar_b64: None,
+    };
+    atomic_write_json(&opts.out, &proposal)?;
+    println!(
+        "Created Root v{} rotation proposal {} ({} key(s), threshold {})",
+        next.version,
+        opts.out.display(),
+        next.keys.len(),
+        next.threshold
+    );
+    Ok(())
+}
+
+pub struct KeysetProposeOptions<'a> {
+    pub server: Option<String>,
+    pub origin: Option<String>,
+    pub current_keys: Option<PathBuf>,
+    pub add_pubs: Vec<PathBuf>,
+    pub roles: Vec<String>,
+    pub packs: Option<Vec<String>>,
+    pub revoke: Vec<String>,
+    pub client_threshold: Option<usize>,
+    pub pack_threshold: Option<usize>,
+    pub index_threshold: Option<usize>,
+    pub expires_days: u64,
+    pub signers: Vec<&'a HybridKeyPair>,
+    pub out: PathBuf,
+    pub insecure_dev: bool,
+}
+
+pub fn run_keyset_propose(opts: KeysetProposeOptions<'_>) -> Result<(), String> {
+    let cur: Option<OperationalKeysetPayload> = if let Some(ref path) = opts.current_keys {
+        let (_, val) = crate::storage::decode_envelope_payload(path)?;
+        Some(serde_json::from_value(val).map_err(|e| format!("parse {}: {e}", path.display()))?)
+    } else if let Some(ref srv) = opts.server {
+        let origin = normalize_and_check_origin(srv, None, opts.insecure_dev)?;
+        fetch_remote_keyset(&origin)?
+    } else {
+        None
+    };
+
+    let origin = if let Some(ref o) = opts.origin {
+        normalize_and_check_origin(o, None, opts.insecure_dev)?
+    } else if let Some(ref c) = cur {
+        c.origin.clone()
+    } else if let Some(ref srv) = opts.server {
+        normalize_and_check_origin(srv, None, opts.insecure_dev)?
+    } else {
+        return Err("specify --server or --origin".into());
+    };
+
+    let mut keys = cur.as_ref().map(|c| c.keys.clone()).unwrap_or_default();
+    for rev_id in &opts.revoke {
+        let before = keys.len();
+        keys.retain(|k| !k.key_id.eq_ignore_ascii_case(rev_id));
+        if keys.len() == before {
+            return Err(format!("key_id '{rev_id}' not found in current keyset"));
+        }
+    }
+
+    let add_roles = if opts.roles.is_empty() {
+        vec!["client".into(), "pack".into(), "index".into()]
+    } else {
+        opts.roles.clone()
+    };
+    for entry in read_single_or_bundle_pubkeys(&opts.add_pubs)? {
+        keys.retain(|k| k.key_id != entry.key_id);
+        keys.push(OperationalKeyEntry {
+            key_id: entry.key_id,
+            alg: entry.alg,
+            label: entry.label,
+            roles: add_roles.clone(),
+            packs: opts.packs.clone(),
+            ed25519: entry.ed25519,
+            ml_dsa_87: entry.ml_dsa_87,
+        });
+    }
+
+    let prev_thr = cur.as_ref().map(|c| &c.thresholds);
+    let thresholds = RoleThresholds {
+        client: opts
+            .client_threshold
+            .or_else(|| prev_thr.map(|t| t.client))
+            .unwrap_or(2),
+        pack: opts
+            .pack_threshold
+            .or_else(|| prev_thr.map(|t| t.pack))
+            .unwrap_or(1),
+        index: opts
+            .index_threshold
+            .or_else(|| prev_thr.map(|t| t.index))
+            .unwrap_or(1),
+    };
+    let next_rev = cur.as_ref().map(|c| c.revision + 1).unwrap_or(1);
+    let expires = validate_expires_days(opts.expires_days)?;
+
+    let next = OperationalKeysetPayload {
+        schema: 1,
+        revision: next_rev,
+        origin,
+        generated: Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true),
+        expires,
+        thresholds,
+        keys,
+    };
+
+    // Quick structural self-check before signing
+    let client_n = next.keys.iter().filter(|k| k.has_role("client")).count();
+    let pack_n = next.keys.iter().filter(|k| k.has_role("pack")).count();
+    let index_n = next.keys.iter().filter(|k| k.has_role("index")).count();
+    if client_n < next.thresholds.client {
+        return Err(format!(
+            "keyset has {client_n} 'client' key(s), fewer than threshold {}",
+            next.thresholds.client
+        ));
+    }
+    if pack_n < next.thresholds.pack {
+        return Err(format!(
+            "keyset has {pack_n} 'pack' key(s), fewer than threshold {}",
+            next.thresholds.pack
+        ));
+    }
+    if index_n < next.thresholds.index {
+        return Err(format!(
+            "keyset has {index_n} 'index' key(s), fewer than threshold {}",
+            next.thresholds.index
+        ));
+    }
+
+    let payload_bytes =
+        serde_json::to_vec_pretty(&next).map_err(|e| format!("serialize keyset proposal: {e}"))?;
+    let env = sign_envelope(&payload_bytes, CTX_KEYS, &opts.signers)?;
+    let proposal = ProposalFile {
+        format: PROPOSAL_FORMAT.into(),
+        kind: "keys".into(),
+        ctx: CTX_KEYS.into(),
+        envelope: env,
+        core_jar_b64: None,
+    };
+    atomic_write_json(&opts.out, &proposal)?;
+    println!(
+        "Created operational keyset rev {} proposal {} ({} key(s), expires {})",
+        next.revision,
+        opts.out.display(),
+        next.keys.len(),
+        next.expires
+    );
+    Ok(())
+}
+
+pub struct ClientProposeOptions<'a> {
+    pub core_jar: PathBuf,
+    pub version: String,
+    pub min_java: u32,
+    pub expires_days: u64,
+    pub notes: Option<String>,
+    pub server: Option<String>,
+    pub origin: Option<String>,
+    pub revision_override: Option<u64>,
+    pub embed_jar: bool,
+    pub signers: Vec<&'a HybridKeyPair>,
+    pub out: PathBuf,
+    pub insecure_dev: bool,
+}
+
+pub fn run_client_propose(opts: ClientProposeOptions<'_>) -> Result<(), String> {
+    if !opts.core_jar.is_file() {
+        return Err(format!("core JAR '{}' not found", opts.core_jar.display()));
+    }
+    let (sha256, size) = sha256_file(&opts.core_jar)?;
+    if size == 0 || size > MAX_CORE_JAR_BYTES {
+        return Err(format!(
+            "core JAR size {size} out of allowed bounds (1..={MAX_CORE_JAR_BYTES})"
+        ));
+    }
+
+    let origin = if let Some(ref o) = opts.origin {
+        normalize_and_check_origin(o, None, opts.insecure_dev)?
+    } else if let Some(ref srv) = opts.server {
+        normalize_and_check_origin(srv, None, opts.insecure_dev)?
+    } else {
+        return Err("specify --server or --origin".into());
+    };
+
+    let revision = if let Some(r) = opts.revision_override {
+        r
+    } else if let Some(ref srv) = opts.server {
+        let srv_origin = normalize_and_check_origin(srv, None, opts.insecure_dev)?;
+        fetch_remote_release(&srv_origin)?
+            .map(|r| r.revision + 1)
+            .unwrap_or(1)
+    } else {
+        1
+    };
+
+    let expires = validate_expires_days(opts.expires_days)?;
+    let url = format!("{origin}/files/{sha256}");
+    let next = ClientReleasePayload {
+        schema: 1,
+        revision,
+        version: opts.version,
+        origin,
+        generated: Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true),
+        expires,
+        min_java: opts.min_java,
+        sha256: sha256.clone(),
+        size,
+        url,
+        notes: opts.notes,
+    };
+
+    let payload_bytes =
+        serde_json::to_vec_pretty(&next).map_err(|e| format!("serialize client release: {e}"))?;
+    let env = sign_envelope(&payload_bytes, CTX_CLIENT, &opts.signers)?;
+    let core_jar_b64 = if opts.embed_jar {
+        let raw = fs::read(&opts.core_jar)
+            .map_err(|e| format!("read {}: {e}", opts.core_jar.display()))?;
+        Some(B64.encode(raw))
+    } else {
+        None
+    };
+
+    let proposal = ProposalFile {
+        format: PROPOSAL_FORMAT.into(),
+        kind: "client".into(),
+        ctx: CTX_CLIENT.into(),
+        envelope: env,
+        core_jar_b64,
+    };
+    atomic_write_json(&opts.out, &proposal)?;
+    println!(
+        "Created client release v{} (rev {}) proposal {} (sha256 {}, {} bytes)",
+        next.version,
+        next.revision,
+        opts.out.display(),
+        sha256,
+        size
+    );
+    Ok(())
+}
+
+pub struct CosignOptions<'a> {
+    pub input: PathBuf,
+    pub out: Option<PathBuf>,
+    pub signer: &'a HybridKeyPair,
+    pub push: bool,
+    pub server: Option<String>,
+    pub token: Option<String>,
+    pub yes: bool,
+    pub insecure_dev: bool,
+}
+
+/// Renders a sanitized (ANSI/BiDi-stripped) summary & diff of a `.psproposal`, prompts for confirmation,
+/// appends the maintainer's hybrid signature, writes the updated file, and optionally pushes to `/api/admin/client/proposal/apply`.
+pub fn run_cosign(opts: CosignOptions<'_>) -> Result<(), String> {
+    let raw = fs::read_to_string(&opts.input)
+        .map_err(|e| format!("read {}: {e}", opts.input.display()))?;
+    let mut prop: ProposalFile = serde_json::from_str(&raw)
+        .map_err(|e| format!("parse {}: {e}", opts.input.display()))?;
+    validate_proposal_header(&prop)?;
+
+    let payload_bytes = B64
+        .decode(&prop.envelope.payload_b64)
+        .map_err(|e| format!("decode payload_b64: {e}"))?;
+
+    println!("=== packsync Co-Sign Proposal Review ===");
+    println!("  File:       {}", sanitize_terminal_str(&opts.input.display().to_string()));
+    println!("  Kind:       {}", sanitize_terminal_str(&prop.kind));
+    println!("  Context:    {}", sanitize_terminal_str(&prop.ctx));
+    println!(
+        "  Existing signatures ({}): {}",
+        prop.envelope.signatures.len(),
+        prop.envelope
+            .signatures
+            .iter()
+            .map(|s| sanitize_terminal_str(&s.key_id))
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
+    println!(
+        "  Your key:   {} ({})",
+        sanitize_terminal_str(&opts.signer.key_id),
+        sanitize_terminal_str(opts.signer.label.as_deref().unwrap_or("unlabeled"))
+    );
+
+    let srv_origin = match &opts.server {
+        Some(s) => Some(normalize_and_check_origin(s, None, opts.insecure_dev)?),
+        None => None,
+    };
+
+    match prop.kind.as_str() {
+        "root" => {
+            let next: RootPayload = serde_json::from_slice(&payload_bytes)
+                .map_err(|e| format!("parse root payload: {e}"))?;
+            println!("  Version:    v{}", next.version);
+            println!("  Origin:     {}", sanitize_terminal_str(&next.origin));
+            println!("  Threshold:  {} of {}", next.threshold, next.keys.len());
+            let prev = srv_origin
+                .as_deref()
+                .and_then(|o| fetch_latest_remote_root(o).ok().flatten());
+            let prev_ids: HashSet<&str> = prev
+                .as_ref()
+                .map(|p| p.keys.iter().map(|k| k.key_id.as_str()).collect())
+                .unwrap_or_default();
+            for k in &next.keys {
+                let marker = if prev.is_some() && !prev_ids.contains(k.key_id.as_str()) {
+                    "+"
+                } else {
+                    " "
+                };
+                println!(
+                    "    {marker} {} ({})",
+                    sanitize_terminal_str(&k.key_id),
+                    sanitize_terminal_str(k.label.as_deref().unwrap_or("unlabeled"))
+                );
+            }
+            if let Some(p) = prev {
+                let next_ids: HashSet<&str> = next.keys.iter().map(|k| k.key_id.as_str()).collect();
+                for k in &p.keys {
+                    if !next_ids.contains(k.key_id.as_str()) {
+                        println!(
+                            "    - {} ({}) [REMOVED]",
+                            sanitize_terminal_str(&k.key_id),
+                            sanitize_terminal_str(k.label.as_deref().unwrap_or("unlabeled"))
+                        );
+                    }
+                }
+            }
+        }
+        "keys" => {
+            let next: OperationalKeysetPayload = serde_json::from_slice(&payload_bytes)
+                .map_err(|e| format!("parse keyset payload: {e}"))?;
+            println!("  Revision:   {}", next.revision);
+            println!("  Origin:     {}", sanitize_terminal_str(&next.origin));
+            println!("  Expires:    {}", sanitize_terminal_str(&next.expires));
+            println!(
+                "  Thresholds: client={}, pack={}, index={}",
+                next.thresholds.client, next.thresholds.pack, next.thresholds.index
+            );
+            let prev = srv_origin
+                .as_deref()
+                .and_then(|o| fetch_remote_keyset(o).ok().flatten());
+            let prev_ids: HashSet<&str> = prev
+                .as_ref()
+                .map(|p| p.keys.iter().map(|k| k.key_id.as_str()).collect())
+                .unwrap_or_default();
+            for k in &next.keys {
+                let marker = if prev.is_some() && !prev_ids.contains(k.key_id.as_str()) {
+                    "+"
+                } else {
+                    " "
+                };
+                println!(
+                    "    {marker} {} ({}) roles=[{}] packs={}",
+                    sanitize_terminal_str(&k.key_id),
+                    sanitize_terminal_str(k.label.as_deref().unwrap_or("unlabeled")),
+                    sanitize_terminal_str(&k.roles.join(",")),
+                    sanitize_terminal_str(
+                        &k.packs
+                            .as_ref()
+                            .map(|ps| ps.join(","))
+                            .unwrap_or_else(|| "*".into())
+                    )
+                );
+            }
+            if let Some(p) = prev {
+                let next_ids: HashSet<&str> = next.keys.iter().map(|k| k.key_id.as_str()).collect();
+                for k in &p.keys {
+                    if !next_ids.contains(k.key_id.as_str()) {
+                        println!(
+                            "    - {} ({}) [REVOKED]",
+                            sanitize_terminal_str(&k.key_id),
+                            sanitize_terminal_str(k.label.as_deref().unwrap_or("unlabeled"))
+                        );
+                    }
+                }
+            }
+        }
+        "client" => {
+            let next: ClientReleasePayload = serde_json::from_slice(&payload_bytes)
+                .map_err(|e| format!("parse client release payload: {e}"))?;
+            println!("  Revision:   {}", next.revision);
+            println!("  Version:    {}", sanitize_terminal_str(&next.version));
+            println!("  Origin:     {}", sanitize_terminal_str(&next.origin));
+            println!("  Min Java:   {}", next.min_java);
+            println!("  Expires:    {}", sanitize_terminal_str(&next.expires));
+            println!("  SHA-256:    {}", sanitize_terminal_str(&next.sha256));
+            println!("  Size:       {} bytes", next.size);
+            println!("  URL:        {}", sanitize_terminal_str(&next.url));
+            if let Some(ref notes) = next.notes {
+                println!("  Notes:      {}", sanitize_terminal_str(notes));
+            }
+            if let Some(ref b64) = prop.core_jar_b64 {
+                let bytes = B64
+                    .decode(b64)
+                    .map_err(|e| format!("decode attached core_jar_b64: {e}"))?;
+                let got_sha = hex::encode(Sha256::digest(&bytes));
+                if got_sha != next.sha256 || bytes.len() as u64 != next.size {
+                    return Err(format!(
+                        "SECURITY ERROR: attached core JAR does not match signed metadata (got {got_sha}, {} bytes)",
+                        bytes.len()
+                    ));
+                }
+                println!("  Attachment: verified embedded packsync-core.jar (SHA-256 & size match)");
+            }
+        }
+        _ => unreachable!(),
+    }
+
+    if !opts.yes {
+        print!("Sign this proposal with key {}? [y/N]: ", opts.signer.key_id);
+        io::stdout().flush().map_err(|e| e.to_string())?;
+        let mut answer = String::new();
+        io::stdin()
+            .read_line(&mut answer)
+            .map_err(|e| format!("read confirmation: {e}"))?;
+        let a = answer.trim().to_ascii_lowercase();
+        if a != "y" && a != "yes" {
+            return Err("co-signing cancelled by user".into());
+        }
+    }
+
+    append_signature(&mut prop.envelope, &prop.ctx, opts.signer)?;
+    let out_path = opts.out.unwrap_or(opts.input);
+    atomic_write_json(&out_path, &prop)?;
+    println!(
+        "Appended signature from {} -> {} ({} signature(s) total)",
+        opts.signer.key_id,
+        out_path.display(),
+        prop.envelope.signatures.len()
+    );
+
+    if opts.push {
+        let server = srv_origin
+            .ok_or_else(|| "--push requires --server https://your.server".to_string())?;
+        let token = opts
+            .token
+            .filter(|t| !t.trim().is_empty())
+            .ok_or_else(|| "--push requires --token or --token-env".to_string())?;
+        let endpoint = format!("{server}/api/admin/client/proposal/apply");
+        let body = serde_json::to_vec(&prop).map_err(|e| format!("serialize proposal: {e}"))?;
+        let resp = ureq::post(&endpoint)
+            .header("Authorization", &format!("Bearer {}", token.trim()))
+            .header("Content-Type", "application/json")
+            .header("User-Agent", "packsync-srv-cli/2.0")
+            .config()
+            .http_status_as_error(false)
+            .build()
+            .send(&body[..])
+            .map_err(|e| format!("POST {endpoint}: {e}"))?;
+        let status = resp.status().as_u16();
+        let resp_body = resp.into_body().read_to_string().unwrap_or_default();
+        if status != 200 {
+            return Err(format!("POST {endpoint} failed (HTTP {status}): {resp_body}"));
+        }
+        println!("Pushed & committed proposal to {endpoint}: {resp_body}");
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_root(origin: &str, ver: u64, threshold: usize, signers: &[&HybridKeyPair], keys: &[&HybridKeyPair]) -> SignedEnvelope {
+        let payload = RootPayload {
+            schema: 1,
+            version: ver,
+            generated: Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true),
+            origin: origin.to_string(),
+            threshold,
+            keys: keys.iter().map(|k| k.public_entry()).collect(),
+        };
+        let bytes = serde_json::to_vec_pretty(&payload).unwrap();
+        sign_envelope(&bytes, CTX_ROOT, signers).unwrap()
+    }
+
+    #[test]
+    fn full_root_chain_keyset_and_release_lifecycle() {
+        let dir = tempfile::tempdir().unwrap();
+        let origin = "https://packs.example.com";
+
+        // 3 cold root keys + 3 operational keys
+        let r1 = HybridKeyPair::generate(Some("r1".into())).unwrap();
+        let r2 = HybridKeyPair::generate(Some("r2".into())).unwrap();
+        let r3 = HybridKeyPair::generate(Some("r3".into())).unwrap();
+        let r4 = HybridKeyPair::generate(Some("r4-new".into())).unwrap();
+
+        let op1 = HybridKeyPair::generate(Some("op1".into())).unwrap();
+        let op2 = HybridKeyPair::generate(Some("op2".into())).unwrap();
+        let op3 = HybridKeyPair::generate(Some("op3".into())).unwrap();
+
+        // 1. Commit Root v1 (2-of-3)
+        let root1_env = make_root(origin, 1, 2, &[&r1, &r2], &[&r1, &r2, &r3]);
+        let prop_r1 = ProposalFile {
+            format: PROPOSAL_FORMAT.into(),
+            kind: "root".into(),
+            ctx: CTX_ROOT.into(),
+            envelope: root1_env.clone(),
+            core_jar_b64: None,
+        };
+        let pinned_path = dir.path().join("pinned-root.json");
+        atomic_write_json(&pinned_path, &root1_env).unwrap();
+
+        let data = dir.path().join("data");
+        apply_client_proposal(&data, Some(&pinned_path), Some(origin), &prop_r1, false, "test").unwrap();
+
+        // 2. Rotate Root v1 -> v2 (replace r3 with r4). Must fail with only old signers if new threshold not met!
+        let bad_r2_env = make_root(origin, 2, 2, &[&r1, &r3], &[&r1, &r2, &r4]);
+        let bad_prop = ProposalFile {
+            format: PROPOSAL_FORMAT.into(),
+            kind: "root".into(),
+            ctx: CTX_ROOT.into(),
+            envelope: bad_r2_env,
+            core_jar_b64: None,
+        };
+        assert!(apply_client_proposal(&data, Some(&pinned_path), Some(origin), &bad_prop, false, "test").is_err());
+
+        // Valid rotation signed by r1 + r2 (satisfies both old 2-of-3 and new 2-of-3)
+        let good_r2_env = make_root(origin, 2, 2, &[&r1, &r2], &[&r1, &r2, &r4]);
+        let prop_r2 = ProposalFile {
+            format: PROPOSAL_FORMAT.into(),
+            kind: "root".into(),
+            ctx: CTX_ROOT.into(),
+            envelope: good_r2_env,
+            core_jar_b64: None,
+        };
+        apply_client_proposal(&data, Some(&pinned_path), Some(origin), &prop_r2, false, "test").unwrap();
+
+        // 3. Commit keys.json rev 1 signed by v2 roots (r2 + r4)
+        let ks_payload = OperationalKeysetPayload {
+            schema: 1,
+            revision: 1,
+            origin: origin.into(),
+            generated: Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true),
+            expires: (Utc::now() + Duration::days(180)).to_rfc3339_opts(SecondsFormat::Secs, true),
+            thresholds: RoleThresholds {
+                client: 2,
+                pack: 1,
+                index: 1,
+            },
+            keys: [&op1, &op2, &op3]
+                .iter()
+                .map(|k| {
+                    let e = k.public_entry();
+                    OperationalKeyEntry {
+                        key_id: e.key_id,
+                        alg: e.alg,
+                        label: e.label,
+                        roles: vec!["client".into(), "pack".into(), "index".into()],
+                        packs: Some(vec!["*".into()]),
+                        ed25519: e.ed25519,
+                        ml_dsa_87: e.ml_dsa_87,
+                    }
+                })
+                .collect(),
+        };
+        let ks_env = sign_envelope(&serde_json::to_vec_pretty(&ks_payload).unwrap(), CTX_KEYS, &[&r2, &r4]).unwrap();
+        let prop_ks = ProposalFile {
+            format: PROPOSAL_FORMAT.into(),
+            kind: "keys".into(),
+            ctx: CTX_KEYS.into(),
+            envelope: ks_env,
+            core_jar_b64: None,
+        };
+        apply_client_proposal(&data, Some(&pinned_path), Some(origin), &prop_ks, false, "test").unwrap();
+
+        // 4. Commit client release rev 1 signed by 2-of-3 operational client keys (op1 + op2)
+        let core_bytes = b"fake-packsync-core-jar-content";
+        let core_sha = hex::encode(Sha256::digest(core_bytes));
+        let rel_payload = ClientReleasePayload {
+            schema: 1,
+            revision: 1,
+            version: "2.2.0".into(),
+            origin: origin.into(),
+            generated: Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true),
+            expires: (Utc::now() + Duration::days(180)).to_rfc3339_opts(SecondsFormat::Secs, true),
+            min_java: 17,
+            sha256: core_sha.clone(),
+            size: core_bytes.len() as u64,
+            url: format!("{origin}/files/{core_sha}"),
+            notes: Some("Initial self-updating core".into()),
+        };
+        let mut rel_env = sign_envelope(&serde_json::to_vec_pretty(&rel_payload).unwrap(), CTX_CLIENT, &[&op1]).unwrap();
+        // Single signature must fail threshold 2
+        let prop_rel_1sig = ProposalFile {
+            format: PROPOSAL_FORMAT.into(),
+            kind: "client".into(),
+            ctx: CTX_CLIENT.into(),
+            envelope: rel_env.clone(),
+            core_jar_b64: Some(B64.encode(core_bytes)),
+        };
+        let prev = preview_client_proposal(&data, Some(&pinned_path), Some(origin), &prop_rel_1sig, false).unwrap();
+        assert!(!prev.ready_to_apply);
+        assert_eq!(prev.missing_signatures, 1);
+
+        // Co-sign with op2 -> succeeds
+        append_signature(&mut rel_env, CTX_CLIENT, &op2).unwrap();
+        let prop_rel_2sig = ProposalFile {
+            format: PROPOSAL_FORMAT.into(),
+            kind: "client".into(),
+            ctx: CTX_CLIENT.into(),
+            envelope: rel_env.clone(),
+            core_jar_b64: Some(B64.encode(core_bytes)),
+        };
+        apply_client_proposal(&data, Some(&pinned_path), Some(origin), &prop_rel_2sig, false, "test").unwrap();
+
+        // Rollback (same revision 1) must be rejected
+        assert!(apply_client_proposal(&data, Some(&pinned_path), Some(origin), &prop_rel_2sig, false, "test").is_err());
+
+        // On-disk verification must pass cleanly
+        let errs = verify_client_trust_on_disk(&data, Some(&pinned_path), Some(origin), false);
+        assert!(errs.is_empty(), "unexpected errors: {errs:?}");
+
+        // GC live roots must include the client core blob
+        let gc_roots = collect_client_release_blobs(&data);
+        assert!(gc_roots.contains(&core_sha));
+
+        // Corrupting the blob on disk must be caught by verify
+        fs::write(data.join("blobs").join(&core_sha), b"tampered").unwrap();
+        let errs2 = verify_client_trust_on_disk(&data, Some(&pinned_path), Some(origin), false);
+        assert!(errs2.iter().any(|e| e.contains("CORRUPT client core blob")));
+    }
+
+    #[test]
+    fn expired_keyset_rejected() {
+        let origin = "https://packs.example.com";
+        let r1 = HybridKeyPair::generate(Some("r1".into())).unwrap();
+        let op1 = HybridKeyPair::generate(Some("op1".into())).unwrap();
+        let root_env = make_root(origin, 1, 1, &[&r1], &[&r1]);
+        let root = parse_pinned_root(&serde_json::to_string(&root_env).unwrap(), false).unwrap();
+
+        let e = op1.public_entry();
+        let expired_ks = OperationalKeysetPayload {
+            schema: 1,
+            revision: 1,
+            origin: origin.into(),
+            generated: (Utc::now() - Duration::days(200)).to_rfc3339_opts(SecondsFormat::Secs, true),
+            expires: (Utc::now() - Duration::days(1)).to_rfc3339_opts(SecondsFormat::Secs, true),
+            thresholds: RoleThresholds {
+                client: 1,
+                pack: 1,
+                index: 1,
+            },
+            keys: vec![OperationalKeyEntry {
+                key_id: e.key_id,
+                alg: e.alg,
+                label: e.label,
+                roles: vec!["client".into(), "pack".into(), "index".into()],
+                packs: None,
+                ed25519: e.ed25519,
+                ml_dsa_87: e.ml_dsa_87,
+            }],
+        };
+        let env = sign_envelope(&serde_json::to_vec(&expired_ks).unwrap(), CTX_KEYS, &[&r1]).unwrap();
+        let err = verify_keyset_envelope(&env, &root, Some(origin), 1, true, false).err().unwrap();
+        assert!(err.contains("expired"), "got: {err}");
+    }
+}

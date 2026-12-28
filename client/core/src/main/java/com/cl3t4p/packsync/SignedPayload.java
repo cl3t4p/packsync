@@ -1,8 +1,8 @@
 package com.cl3t4p.packsync;
 
-import org.bouncycastle.crypto.params.ParametersWithContext;
 import org.bouncycastle.crypto.params.MLDSAParameters;
 import org.bouncycastle.crypto.params.MLDSAPublicKeyParameters;
+import org.bouncycastle.crypto.params.ParametersWithContext;
 import org.bouncycastle.crypto.signers.MLDSASigner;
 
 import java.io.IOException;
@@ -21,15 +21,22 @@ import java.time.OffsetDateTime;
 import java.time.format.DateTimeParseException;
 import java.util.ArrayList;
 import java.util.Base64;
+import java.util.Collections;
+import java.util.HashSet;
 import java.util.HexFormat;
+import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 
 /**
  * Verifies hybrid Ed25519 + ML-DSA-87 (FIPS 204) signed envelopes ({@code packsync-signed-v1})
- * against pinned public keys baked into {@code /packsync-keys.json} (or {@code -Dpacksync.keys=<file>}).
+ * against either a verified dynamic operational keyset ({@code /client/keys.json}) or legacy
+ * pinned public keys ({@code /packsync-keys.json} / {@code -Dpacksync.keys=<file>}).
  *
- * Both Ed25519 and ML-DSA-87 must verify (logical AND) over the exact decoded payload bytes.
+ * Both Ed25519 and ML-DSA-87 must verify (logical AND) over the exact decoded payload bytes,
+ * and duplicate {@code key_id} entries within the same envelope are strictly rejected.
  */
 public final class SignedPayload {
     public static final String CTX_MANIFEST = "packsync-manifest-v1";
@@ -47,34 +54,93 @@ public final class SignedPayload {
 
     /** ASN.1 X.509 SubjectPublicKeyInfo prefix for a 32-byte raw Ed25519 public key. */
     private static final byte[] ED25519_SPKI_PREFIX = HexFormat.of().parseHex("302a300506032b6570032100");
+    private static final Set<String> ALL_ROLES = Set.of("client", "pack", "index");
 
     public static final class TrustedKey {
         public final String keyId;
         public final String label;
+        public final Set<String> roles;
+        /** Null means wildcard ("*") — allowed for all packs. */
+        public final Set<String> packs;
         final PublicKey ed25519Pub;
         final MLDSAPublicKeyParameters mlDsa87Pub;
 
-        TrustedKey(String keyId, String label, PublicKey ed25519Pub, MLDSAPublicKeyParameters mlDsa87Pub) {
+        TrustedKey(String keyId, String label, Set<String> roles, Set<String> packs,
+                   PublicKey ed25519Pub, MLDSAPublicKeyParameters mlDsa87Pub) {
             this.keyId = keyId;
             this.label = label;
+            this.roles = Collections.unmodifiableSet(new LinkedHashSet<>(roles));
+            this.packs = packs == null ? null : Collections.unmodifiableSet(new LinkedHashSet<>(packs));
             this.ed25519Pub = ed25519Pub;
             this.mlDsa87Pub = mlDsa87Pub;
+        }
+
+        public boolean hasRole(String role) {
+            return roles.contains(role);
+        }
+
+        public boolean allowsPack(String packName) {
+            if (!hasRole("pack")) return false;
+            return packs == null || packs.contains("*") || packs.contains(packName);
+        }
+    }
+
+    public static final class Keyset {
+        public final List<TrustedKey> keys;
+        public final int clientThreshold;
+        public final int packThreshold;
+        public final int indexThreshold;
+
+        public Keyset(List<TrustedKey> keys, int clientThreshold, int packThreshold, int indexThreshold) {
+            this.keys = Collections.unmodifiableList(new ArrayList<>(keys));
+            this.clientThreshold = Math.max(1, clientThreshold);
+            this.packThreshold = Math.max(1, packThreshold);
+            this.indexThreshold = Math.max(1, indexThreshold);
+        }
+
+        public List<TrustedKey> keysForRole(String role) {
+            if (role == null) return keys;
+            List<TrustedKey> out = new ArrayList<>();
+            for (TrustedKey k : keys) {
+                if (k.hasRole(role)) out.add(k);
+            }
+            return out;
+        }
+
+        public int thresholdForRole(String role) {
+            if ("client".equals(role)) return clientThreshold;
+            if ("pack".equals(role)) return packThreshold;
+            if ("index".equals(role)) return indexThreshold;
+            return 1;
+        }
+
+        public TrustedKey findById(String keyId) {
+            for (TrustedKey k : keys) {
+                if (k.keyId.equals(keyId)) return k;
+            }
+            return null;
         }
     }
 
     public static final class Verified {
         public final Map<String, Object> object;
         public final String keyId;
+        public final List<String> verifiedKeyIds;
         public final long revision;
 
-        Verified(Map<String, Object> object, String keyId, long revision) {
+        Verified(Map<String, Object> object, List<String> verifiedKeyIds, long revision) {
             this.object = object;
-            this.keyId = keyId;
+            this.verifiedKeyIds = Collections.unmodifiableList(new ArrayList<>(verifiedKeyIds));
+            this.keyId = verifiedKeyIds.get(0);
             this.revision = revision;
         }
     }
 
     private SignedPayload() {}
+
+    public static Keyset loadDefaultKeyset() throws SecurityViolationException {
+        return new Keyset(loadTrustedKeys(), 1, 1, 1);
+    }
 
     /** Loads trusted keys from {@code -Dpacksync.keys=<path>} if set, else embedded {@code /packsync-keys.json}. */
     public static List<TrustedKey> loadTrustedKeys() throws SecurityViolationException {
@@ -94,8 +160,8 @@ public final class SignedPayload {
             try (InputStream in = SignedPayload.class.getResourceAsStream(KEYS_RESOURCE)) {
                 if (in == null) {
                     throw new SecurityViolationException(
-                            "No trusted signing keys found: packsync.jar was built without " + KEYS_RESOURCE
-                                    + " (or pass -Dpacksync.keys=<path>)");
+                            "No trusted signing keys found: neither verified /client/keys.json nor " + KEYS_RESOURCE
+                                    + " is available (or pass -Dpacksync.keys=<path>)");
                 }
                 jsonText = new String(in.readAllBytes(), StandardCharsets.UTF_8);
             } catch (IOException e) {
@@ -121,38 +187,129 @@ public final class SignedPayload {
         }
         List<TrustedKey> out = new ArrayList<>();
         for (Object item : list) {
-            if (!(item instanceof Map<?, ?> m)) {
-                throw new SecurityViolationException("Malformed key entry in " + source);
-            }
-            String keyId = str(m.get("key_id"));
-            String alg = str(m.get("alg"));
-            String label = str(m.get("label"));
-            String edB64 = str(m.get("ed25519"));
-            String mlB64 = str(m.get("ml_dsa_87"));
-            if (keyId == null || !HYBRID_ALG.equals(alg) || edB64 == null || mlB64 == null) {
-                throw new SecurityViolationException("Invalid or unsupported key entry in " + source);
-            }
-            byte[] edBytes = decodeBase64(edB64, "ed25519 public key");
-            byte[] mlBytes = decodeBase64(mlB64, "ml_dsa_87 public key");
-            if (edBytes.length != ED25519_PK_LEN || mlBytes.length != MLDSA87_PK_LEN) {
-                throw new SecurityViolationException("Invalid key length in " + source + " for key " + keyId);
-            }
-            String computed = computeKeyId(edBytes, mlBytes);
-            if (!computed.equals(keyId)) {
-                throw new SecurityViolationException(
-                        "Key ID mismatch in " + source + ": declared " + keyId + ", computed " + computed);
-            }
-            PublicKey edPub = decodeEd25519PublicKey(edBytes);
-            MLDSAPublicKeyParameters mlPub = new MLDSAPublicKeyParameters(MLDSAParameters.ml_dsa_87, mlBytes);
-            out.add(new TrustedKey(computed, label, edPub, mlPub));
+            out.add(parseKeyEntry(item, source, ALL_ROLES, null));
         }
         return out;
     }
 
+    /** Parses the inner JSON payload of a verified dynamic {@code /client/keys.json} operational keyset. */
+    public static Keyset parseDynamicKeyset(String jsonText, String source) throws SecurityViolationException {
+        Map<String, Object> root;
+        try {
+            root = Json.parseObjectStrict(jsonText);
+        } catch (IllegalArgumentException e) {
+            throw new SecurityViolationException("Malformed dynamic keyset (" + source + "): " + e.getMessage(), e);
+        }
+        Object schemaObj = root.get("schema");
+        if (!(schemaObj instanceof Long sn) || sn != 1L) {
+            throw new SecurityViolationException("Unsupported dynamic keyset schema in " + source + ": " + schemaObj);
+        }
+        Object thrObj = root.get("thresholds");
+        if (!(thrObj instanceof Map<?, ?> tm)) {
+            throw new SecurityViolationException("Dynamic keyset missing thresholds in " + source);
+        }
+        int clientThr = requirePosInt(tm.get("client"), "thresholds.client", source);
+        int packThr = requirePosInt(tm.get("pack"), "thresholds.pack", source);
+        int indexThr = requirePosInt(tm.get("index"), "thresholds.index", source);
+
+        Object rawKeys = root.get("keys");
+        if (!(rawKeys instanceof List<?> list) || list.isEmpty()) {
+            throw new SecurityViolationException("Dynamic keyset (" + source + ") contains no keys");
+        }
+        List<TrustedKey> out = new ArrayList<>();
+        Set<String> seenIds = new HashSet<>();
+        for (Object item : list) {
+            if (!(item instanceof Map<?, ?> m)) {
+                throw new SecurityViolationException("Malformed key entry in " + source);
+            }
+            Object rolesObj = m.get("roles");
+            if (!(rolesObj instanceof List<?> rList) || rList.isEmpty()) {
+                throw new SecurityViolationException("Dynamic key missing roles in " + source);
+            }
+            Set<String> roles = new LinkedHashSet<>();
+            for (Object r : rList) {
+                if (!(r instanceof String rs) || !ALL_ROLES.contains(rs)) {
+                    throw new SecurityViolationException("Invalid role '" + r + "' in " + source);
+                }
+                roles.add(rs);
+            }
+            Set<String> packs = null;
+            Object packsObj = m.get("packs");
+            if (packsObj != null) {
+                if (!(packsObj instanceof List<?> pList)) {
+                    throw new SecurityViolationException("Invalid packs field in " + source);
+                }
+                packs = new LinkedHashSet<>();
+                for (Object p : pList) {
+                    if (!(p instanceof String ps) || ps.isBlank()) {
+                        throw new SecurityViolationException("Invalid pack scope entry in " + source);
+                    }
+                    packs.add(ps);
+                }
+            }
+            TrustedKey tk = parseKeyEntry(item, source, roles, packs);
+            if (!seenIds.add(tk.keyId)) {
+                throw new SecurityViolationException("Duplicate key_id '" + tk.keyId + "' in " + source);
+            }
+            out.add(tk);
+        }
+        return new Keyset(out, clientThr, packThr, indexThr);
+    }
+
+    private static int requirePosInt(Object o, String field, String source) throws SecurityViolationException {
+        if (!(o instanceof Long l) || l < 1L || l > Integer.MAX_VALUE) {
+            throw new SecurityViolationException("Invalid " + field + " in " + source + ": " + o);
+        }
+        return (int) l.longValue();
+    }
+
+    private static TrustedKey parseKeyEntry(Object item, String source, Set<String> roles, Set<String> packs)
+            throws SecurityViolationException {
+        if (!(item instanceof Map<?, ?> m)) {
+            throw new SecurityViolationException("Malformed key entry in " + source);
+        }
+        String keyId = str(m.get("key_id"));
+        String alg = str(m.get("alg"));
+        String label = str(m.get("label"));
+        String edB64 = str(m.get("ed25519"));
+        String mlB64 = str(m.get("ml_dsa_87"));
+        if (keyId == null || !HYBRID_ALG.equals(alg) || edB64 == null || mlB64 == null) {
+            throw new SecurityViolationException("Invalid or unsupported key entry in " + source);
+        }
+        byte[] edBytes = decodeBase64(edB64, "ed25519 public key");
+        byte[] mlBytes = decodeBase64(mlB64, "ml_dsa_87 public key");
+        if (edBytes.length != ED25519_PK_LEN || mlBytes.length != MLDSA87_PK_LEN) {
+            throw new SecurityViolationException("Invalid key length in " + source + " for key " + keyId);
+        }
+        String computed = computeKeyId(edBytes, mlBytes);
+        if (!computed.equals(keyId)) {
+            throw new SecurityViolationException(
+                    "Key ID mismatch in " + source + ": declared " + keyId + ", computed " + computed);
+        }
+        PublicKey edPub = decodeEd25519PublicKey(edBytes);
+        MLDSAPublicKeyParameters mlPub = new MLDSAPublicKeyParameters(MLDSAParameters.ml_dsa_87, mlBytes);
+        return new TrustedKey(computed, label, roles, packs, edPub, mlPub);
+    }
+
     public static Verified verifyAndParseObject(String rawEnvelopeJson, String expectedCtx, List<TrustedKey> trustedKeys)
             throws SecurityViolationException {
-        if (trustedKeys == null || trustedKeys.isEmpty()) {
+        return verifyAndParseObject(rawEnvelopeJson, expectedCtx, new Keyset(trustedKeys, 1, 1, 1), null);
+    }
+
+    public static Verified verifyAndParseObject(
+            String rawEnvelopeJson,
+            String expectedCtx,
+            Keyset keyset,
+            String requiredRole
+    ) throws SecurityViolationException {
+        if (keyset == null) {
             throw new SecurityViolationException("No trusted signing keys configured");
+        }
+        List<TrustedKey> allowedKeys = keyset.keysForRole(requiredRole);
+        int threshold = keyset.thresholdForRole(requiredRole);
+        if (allowedKeys.isEmpty()) {
+            throw new SecurityViolationException(
+                    "No trusted signing keys configured for role '" + requiredRole + "'");
         }
         Map<String, Object> env;
         try {
@@ -185,17 +342,27 @@ public final class SignedPayload {
             throw new SecurityViolationException("Context string too long");
         }
 
-        String verifiedKeyId = null;
+        Set<String> seenKeyIds = new HashSet<>();
+        List<String> verifiedKeyIds = new ArrayList<>();
         String lastFailure = "no signature matched any trusted key";
 
         for (Object item : sigList) {
-            if (!(item instanceof Map<?, ?> sm)) continue;
+            if (!(item instanceof Map<?, ?> sm)) {
+                throw new SecurityViolationException("Malformed signature entry in signed envelope");
+            }
             String kid = str(sm.get("key_id"));
             String alg = str(sm.get("alg"));
-            if (kid == null || !HYBRID_ALG.equals(alg)) continue;
+            if (kid == null) {
+                throw new SecurityViolationException("Signature entry missing key_id");
+            }
+            if (!seenKeyIds.add(kid.toLowerCase(Locale.ROOT))) {
+                throw new SecurityViolationException(
+                        "Duplicate signature key_id '" + kid + "' in signed envelope");
+            }
+            if (!HYBRID_ALG.equals(alg)) continue;
 
             TrustedKey key = null;
-            for (TrustedKey tk : trustedKeys) {
+            for (TrustedKey tk : allowedKeys) {
                 if (tk.keyId.equals(kid)) {
                     key = tk;
                     break;
@@ -227,15 +394,17 @@ public final class SignedPayload {
             boolean edOk = verifyEd25519(key.ed25519Pub, ctxBytes, rawPayload, edSig);
             boolean mlOk = verifyMlDsa87(key.mlDsa87Pub, ctxBytes, rawPayload, mlSig);
             if (edOk && mlOk) {
-                verifiedKeyId = key.keyId;
-                break;
+                verifiedKeyIds.add(key.keyId);
+            } else {
+                lastFailure = "hybrid signature verification failed for key " + kid
+                        + " (ed25519=" + edOk + ", ml-dsa-87=" + mlOk + ")";
             }
-            lastFailure = "hybrid signature verification failed for key " + kid
-                    + " (ed25519=" + edOk + ", ml-dsa-87=" + mlOk + ")";
         }
 
-        if (verifiedKeyId == null) {
-            throw new SecurityViolationException("Signature verification failed: " + lastFailure);
+        if (verifiedKeyIds.size() < threshold) {
+            throw new SecurityViolationException(
+                    "Signature verification failed: got " + verifiedKeyIds.size()
+                            + " valid signature(s), require " + threshold + " (" + lastFailure + ")");
         }
 
         Map<String, Object> inner;
@@ -272,7 +441,7 @@ public final class SignedPayload {
             }
         }
 
-        return new Verified(inner, verifiedKeyId, revision);
+        return new Verified(inner, verifiedKeyIds, revision);
     }
 
     private static boolean verifyEd25519(PublicKey pub, byte[] ctx, byte[] payload, byte[] sigBytes) {

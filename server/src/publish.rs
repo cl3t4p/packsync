@@ -40,6 +40,10 @@ pub struct ManifestPayload {
     pub files: Vec<ManifestFileEntry>,
     #[serde(skip_serializing_if = "Vec::is_empty", default)]
     pub clean: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub min_keys_revision: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub min_client_revision: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -422,6 +426,8 @@ pub fn run_publish(opts: PublishOptions<'_>) -> Result<(), String> {
                 expires: expires.clone(),
                 files: entries,
                 clean: plan.variants[vn].clean.clone(),
+                min_keys_revision: plan.pack.min_keys_revision,
+                min_client_revision: plan.pack.min_client_revision,
             };
             let payload_bytes = serde_json::to_vec_pretty(&payload)
                 .map_err(|e| format!("serialize manifest {name}/{vn}: {e}"))?;

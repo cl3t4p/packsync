@@ -1838,6 +1838,8 @@ fn prepare_offline_release(
                 expires: expires.clone(),
                 files: entries,
                 clean: variants[vn].clean.clone(),
+                min_keys_revision: pack.min_keys_revision,
+                min_client_revision: pack.min_client_revision,
             };
             let payload_bytes = serde_json::to_vec_pretty(&payload)
                 .map_err(|e| format!("serialize manifest {name}/{vn}: {e}"))?;
@@ -2304,6 +2306,8 @@ mod tests {
                     url: format!("https://packs.example.com/files/{mod_sha}"),
                 }],
                 clean: vec!["mods".into()],
+                min_keys_revision: None,
+                min_client_revision: None,
             };
             let mf_bytes = serde_json::to_vec_pretty(&mf).unwrap();
             let mf_env = sign_envelope(&mf_bytes, CTX_MANIFEST, &[kp]).unwrap();
@@ -2564,6 +2568,8 @@ mod tests {
                 url: format!("https://packs.example.com/files/{mod_sha}"),
             }],
             clean: vec!["mods".into()],
+            min_keys_revision: None,
+            min_client_revision: None,
         };
         let mf_bytes = serde_json::to_vec_pretty(&mf).unwrap();
         let mf_env = sign_envelope(&mf_bytes, CTX_MANIFEST, &[&kp]).unwrap();

@@ -51,6 +51,12 @@ pub struct PackConfig {
     /// Optional manifest expiry in days (opt-in; omitted/null means no expiry).
     #[serde(default)]
     pub expires_days: Option<u64>,
+    /// Optional freeze-defense pin: minimum verified operational keys.json revision required.
+    #[serde(default)]
+    pub min_keys_revision: Option<u64>,
+    /// Optional freeze-defense pin: minimum verified client core release revision required.
+    #[serde(default)]
+    pub min_client_revision: Option<u64>,
 }
 
 fn default_include() -> Vec<String> {
@@ -544,6 +550,8 @@ mod tests {
             modrinth: false,
             urls: BTreeMap::new(),
             expires_days: None,
+            min_keys_revision: None,
+            min_client_revision: None,
         };
         let err = resolve_variants(&pack).unwrap_err();
         assert!(err.contains("cycle"), "got: {err}");

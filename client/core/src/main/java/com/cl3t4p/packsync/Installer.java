@@ -631,6 +631,7 @@ public final class Installer {
             if (self != null && !self.equals(target.toAbsolutePath())) {
                 Files.copy(self, target, StandardCopyOption.REPLACE_EXISTING);
                 l.log("Copied packsync.jar to " + target);
+                preseedCoreCache(game, l);
             } else if (self == null) {
                 throw new IOException("Can't find my own jar file: run the installer with java -jar packsync.jar");
             }
@@ -932,6 +933,7 @@ public final class Installer {
         if (self == null) throw new IOException("Can't find my own jar file: run the installer with java -jar packsync.jar");
         Path target = game.resolve("packsync.jar");
         if (!self.equals(target.toAbsolutePath())) Files.copy(self, target, StandardCopyOption.REPLACE_EXISTING);
+        preseedCoreCache(game, l);
 
         if (o.syncNow) {
             l.status("Downloading mods...");
@@ -1143,11 +1145,43 @@ public final class Installer {
     // ------------------------------------------------------------------ helpers
 
     static Path selfJar() {
+        Path bootSelf = CoreMain.activeSelfJar();
+        if (bootSelf != null && Files.isRegularFile(bootSelf)) return bootSelf.toAbsolutePath();
         try {
             Path p = Path.of(Installer.class.getProtectionDomain().getCodeSource().getLocation().toURI());
             return Files.isRegularFile(p) ? p.toAbsolutePath() : null;
         } catch (Exception e) {
             return null;
+        }
+    }
+
+    /** Optionally pre-seeds {@code <gameDir>/.packsync/core/} from installer's verified bootstrap cache. */
+    private static void preseedCoreCache(Path gameDir, Listener l) {
+        com.cl3t4p.packsync.bootapi.CoreContext ctx = CoreMain.activeContext();
+        if (ctx == null || ctx.extras() == null) return;
+        String cacheDirStr = ctx.extras().get("coreCacheDir");
+        if (cacheDirStr == null || cacheDirStr.isBlank()) return;
+        Path srcDir = Path.of(cacheDirStr);
+        if (!Files.isDirectory(srcDir)) return;
+        Path dstDir = gameDir.resolve(".packsync").resolve("core");
+        try {
+            Sync.assertNoSymlinkUnderRoot(gameDir, dstDir);
+            Files.createDirectories(dstDir);
+            for (String name : List.of("root.json", "keys.json", "state.json")) {
+                Path sf = srcDir.resolve(name);
+                if (Files.isRegularFile(sf)) {
+                    Files.copy(sf, dstDir.resolve(name), StandardCopyOption.REPLACE_EXISTING);
+                }
+            }
+            String sha = ctx.coreSha256();
+            if (sha != null && sha.matches("[0-9a-f]{64}")) {
+                Path sj = srcDir.resolve(sha + ".jar");
+                if (Files.isRegularFile(sj)) {
+                    Files.copy(sj, dstDir.resolve(sha + ".jar"), StandardCopyOption.REPLACE_EXISTING);
+                }
+            }
+            if (l != null) l.log("Pre-seeded verified core cache in " + dstDir);
+        } catch (Exception ignored) {
         }
     }
 

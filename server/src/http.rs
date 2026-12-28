@@ -9,7 +9,7 @@ use crate::packages::{INDEX_HTML_SCRIPT_CSP_HASH, escape_html, render_index_html
 use crate::remote::{
     PublishCommitRequest, apply_commit_request, apply_psbundle_file, preview_psbundle_file,
 };
-use crate::storage::{AuditLogEntry, DRAFT_BLOBS_DIR, append_audit_log, decode_envelope_payload, dir_total_bytes, fsync_dir, gc_data_report, verify_data_report};
+use crate::storage::{AuditLogEntry, DRAFT_BLOBS_DIR, append_audit_log, decode_envelope_payload, dir_total_bytes, fsync_dir, gc_data_report};
 use crate::validate::{SHA256_RE, is_valid_pack_name, is_valid_variant_name};
 use axum::{
     Extension, Json, Router,
@@ -257,6 +257,8 @@ pub struct ServeConfig {
     pub auth: Option<Arc<AuthManager>>,
     pub trusted_keys: Vec<HybridPublicKey>,
     pub pub_keys_path: Option<PathBuf>,
+    pub pinned_root_path: Option<PathBuf>,
+    pub public_origin: Option<String>,
     pub allow_key_management: bool,
     pub max_draft_blob_bytes: u64,
     pub max_tmp_bytes: u64,
@@ -272,6 +274,8 @@ struct AppState {
     auth: Option<Arc<AuthManager>>,
     trusted_keys: Arc<std::sync::RwLock<Vec<HybridPublicKey>>>,
     pub_keys_path: Option<PathBuf>,
+    pinned_root_path: Option<PathBuf>,
+    public_origin: Option<String>,
     allow_key_management: bool,
     max_draft_blob_bytes: u64,
     max_tmp_bytes: u64,
@@ -508,6 +512,36 @@ impl AppState {
         self.trusted_keys.read().map(|g| g.clone()).unwrap_or_default()
     }
 
+    fn refresh_dynamic_keys_from_disk(&self) -> Result<bool, String> {
+        let kp = crate::client_trust::keys_path(&self.data_dir);
+        if !kp.is_file() {
+            return Ok(false);
+        }
+        let state = crate::client_trust::load_client_trust_state(
+            &self.data_dir,
+            self.pinned_root_path.as_deref(),
+            self.public_origin.as_deref(),
+            true,
+            self.insecure_dev,
+        )?;
+        let Some(ks) = state.keyset else {
+            return Ok(false);
+        };
+        let mut active: Vec<HybridPublicKey> = Vec::new();
+        for (entry, pk) in ks.keys {
+            if entry.has_role("pack") || entry.has_role("index") {
+                active.push(pk);
+            }
+        }
+        if active.is_empty() {
+            return Err("verified keys.json contains no pack/index keys".into());
+        }
+        if let Ok(mut guard) = self.trusted_keys.write() {
+            *guard = active;
+        }
+        Ok(true)
+    }
+
     fn client_ip(&self, headers: &HeaderMap, peer: Option<IpAddr>) -> IpAddr {
         extract_client_ip(headers, peer, self.trust_proxy, &self.trusted_proxies)
     }
@@ -719,6 +753,64 @@ async fn public_index_json(State(st): State<Arc<AppState>>, method: Method) -> R
     .await
 }
 
+async fn public_client_root(
+    State(st): State<Arc<AppState>>,
+    AxumPath(file): AxumPath<String>,
+    method: Method,
+) -> Response {
+    if method != Method::GET && method != Method::HEAD {
+        return method_not_allowed();
+    }
+    let Some(stem) = file.strip_suffix(".json") else {
+        return text_status(StatusCode::NOT_FOUND, "Not Found\n");
+    };
+    if stem.is_empty() || !stem.bytes().all(|b| b.is_ascii_digit()) {
+        return text_status(StatusCode::NOT_FOUND, "Not Found\n");
+    }
+    let Ok(ver) = stem.parse::<u64>() else {
+        return text_status(StatusCode::NOT_FOUND, "Not Found\n");
+    };
+    if ver < 1 || stem != ver.to_string() {
+        return text_status(StatusCode::NOT_FOUND, "Not Found\n");
+    }
+    serve_static_file(
+        crate::client_trust::root_version_path(&st.data_dir, ver),
+        "application/json; charset=utf-8",
+        "public, max-age=31536000, immutable",
+        None,
+        method == Method::HEAD,
+    )
+    .await
+}
+
+async fn public_client_keys(State(st): State<Arc<AppState>>, method: Method) -> Response {
+    if method != Method::GET && method != Method::HEAD {
+        return method_not_allowed();
+    }
+    serve_static_file(
+        crate::client_trust::keys_path(&st.data_dir),
+        "application/json; charset=utf-8",
+        "no-cache",
+        None,
+        method == Method::HEAD,
+    )
+    .await
+}
+
+async fn public_client_release(State(st): State<Arc<AppState>>, method: Method) -> Response {
+    if method != Method::GET && method != Method::HEAD {
+        return method_not_allowed();
+    }
+    serve_static_file(
+        crate::client_trust::release_path(&st.data_dir),
+        "application/json; charset=utf-8",
+        "no-cache",
+        None,
+        method == Method::HEAD,
+    )
+    .await
+}
+
 async fn public_installer_jar(State(st): State<Arc<AppState>>, method: Method) -> Response {
     if method != Method::GET && method != Method::HEAD {
         return method_not_allowed();
@@ -869,9 +961,12 @@ fn cli_token_allowed(method: &Method, path: &str) -> bool {
     match (method, path) {
         (&Method::GET, "/api/admin/me")
         | (&Method::GET, "/api/admin/status")
+        | (&Method::GET, "/api/admin/client/status")
         | (&Method::GET, "/api/admin/packs/search")
         | (&Method::POST, "/api/admin/blobs/check")
-        | (&Method::POST, "/api/admin/publish") => true,
+        | (&Method::POST, "/api/admin/publish")
+        | (&Method::POST, "/api/admin/client/proposal/preview")
+        | (&Method::POST, "/api/admin/client/proposal/apply") => true,
         (&Method::PUT, p) if p.starts_with("/api/admin/blobs/") => true,
         _ => false,
     }
@@ -1753,6 +1848,83 @@ impl Drop for VerifyFlagGuard {
     }
 }
 
+async fn api_client_status(State(st): State<Arc<AppState>>) -> Response {
+    let data_dir = st.data_dir.clone();
+    let pinned = st.pinned_root_path.clone();
+    let origin = st.public_origin.clone();
+    let insecure_dev = st.insecure_dev;
+    let res = tokio::task::spawn_blocking(move || {
+        crate::client_trust::build_client_status_json(
+            &data_dir,
+            pinned.as_deref(),
+            origin.as_deref(),
+            insecure_dev,
+        )
+    })
+    .await;
+    match res {
+        Ok(v) => Json(v).into_response(),
+        Err(_) => json_error(StatusCode::INTERNAL_SERVER_ERROR, "status panicked"),
+    }
+}
+
+async fn api_client_proposal_preview(
+    State(st): State<Arc<AppState>>,
+    Json(prop): Json<crate::client_trust::ProposalFile>,
+) -> Response {
+    let data_dir = st.data_dir.clone();
+    let pinned = st.pinned_root_path.clone();
+    let origin = st.public_origin.clone();
+    let insecure_dev = st.insecure_dev;
+    let res = tokio::task::spawn_blocking(move || {
+        crate::client_trust::preview_client_proposal(
+            &data_dir,
+            pinned.as_deref(),
+            origin.as_deref(),
+            &prop,
+            insecure_dev,
+        )
+    })
+    .await;
+    match res {
+        Ok(Ok(preview)) => Json(preview).into_response(),
+        Ok(Err(e)) => json_error(StatusCode::BAD_REQUEST, e),
+        Err(_) => json_error(StatusCode::INTERNAL_SERVER_ERROR, "preview panicked"),
+    }
+}
+
+async fn api_client_proposal_apply(
+    State(st): State<Arc<AppState>>,
+    Extension((_auth, ident)): Extension<(Arc<AuthManager>, AuthIdentity)>,
+    Json(prop): Json<crate::client_trust::ProposalFile>,
+) -> Response {
+    let st_bg = Arc::clone(&st);
+    let actor = ident.user.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        let applied = crate::client_trust::apply_client_proposal(
+            &st_bg.data_dir,
+            st_bg.pinned_root_path.as_deref(),
+            st_bg.public_origin.as_deref(),
+            &prop,
+            st_bg.insecure_dev,
+            &actor,
+        )?;
+        if applied.kind == "keys" {
+            let _ = st_bg.refresh_dynamic_keys_from_disk();
+        }
+        Ok::<_, String>(applied)
+    })
+    .await;
+    match res {
+        Ok(Ok(applied)) => {
+            st.emit_event("client", format!("client-{}-update", applied.kind), &ident.user, Some(applied.committed_path.clone()), None);
+            Json(applied).into_response()
+        }
+        Ok(Err(e)) => json_error(StatusCode::BAD_REQUEST, e),
+        Err(_) => json_error(StatusCode::INTERNAL_SERVER_ERROR, "apply panicked"),
+    }
+}
+
 async fn api_verify(State(st): State<Arc<AppState>>) -> Response {
     if st
         .verify_in_progress
@@ -1769,7 +1941,19 @@ async fn api_verify(State(st): State<Arc<AppState>>) -> Response {
     let _flag_guard = VerifyFlagGuard(Arc::clone(&st.verify_in_progress));
     let data_dir = st.data_dir.clone();
     let keys = st.snapshot_keys();
-    let res = tokio::task::spawn_blocking(move || verify_data_report(&data_dir, Some(&keys))).await;
+    let pinned_root = st.pinned_root_path.clone();
+    let origin = st.public_origin.clone();
+    let insecure_dev = st.insecure_dev;
+    let res = tokio::task::spawn_blocking(move || {
+        crate::storage::verify_data_report_with_root(
+            &data_dir,
+            Some(&keys),
+            pinned_root.as_deref(),
+            origin.as_deref(),
+            insecure_dev,
+        )
+    })
+    .await;
     match res {
         Ok(Ok(rep)) => Json(rep).into_response(),
         Ok(Err(e)) => json_error(StatusCode::INTERNAL_SERVER_ERROR, e),
@@ -3041,6 +3225,8 @@ pub fn run_serve(cfg: ServeConfig) -> Result<(), String> {
             auth: cfg.auth,
             trusted_keys: Arc::new(std::sync::RwLock::new(cfg.trusted_keys)),
             pub_keys_path: cfg.pub_keys_path,
+            pinned_root_path: cfg.pinned_root_path,
+            public_origin: cfg.public_origin,
             allow_key_management: cfg.allow_key_management,
             max_draft_blob_bytes: cfg.max_draft_blob_bytes,
             max_tmp_bytes: cfg.max_tmp_bytes,
@@ -3071,6 +3257,11 @@ pub fn run_serve(cfg: ServeConfig) -> Result<(), String> {
             sse_semaphore: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_SSE)),
         });
 
+        match state.refresh_dynamic_keys_from_disk() {
+            Ok(true) => println!("Loaded dynamic operational keys from data/client/keys.json"),
+            Ok(false) => {}
+            Err(e) => eprintln!("WARNING: could not load dynamic operational keys from data/client/keys.json: {e}"),
+        }
         let admin_enabled = state.auth.is_some();
         if let Some(ref auth) = state.auth {
             let (rev, rows) = search::collect_fts_snapshot(&state.data_dir, &state.snapshot_keys());
@@ -3084,6 +3275,8 @@ pub fn run_serve(cfg: ServeConfig) -> Result<(), String> {
             .route("/api/admin/bundle/apply", post(api_bundle_apply))
             .route("/api/admin/drafts/upload", post(api_draft_upload_file))
             .route("/api/admin/drafts/import-mrpack", post(api_draft_import_mrpack))
+            .route("/api/admin/client/proposal/preview", post(api_client_proposal_preview))
+            .route("/api/admin/client/proposal/apply", post(api_client_proposal_apply))
             .layer(DefaultBodyLimit::max(MAX_BUNDLE_UPLOAD_BYTES as usize));
 
         // All authenticated admin API & logout routes share pre-body auth + CSRF + CLI token scope middleware
@@ -3091,6 +3284,7 @@ pub fn run_serve(cfg: ServeConfig) -> Result<(), String> {
             .route("/auth/logout", post(auth_logout))
             .route("/api/admin/me", get(api_me))
             .route("/api/admin/status", get(api_status))
+            .route("/api/admin/client/status", get(api_client_status))
             .route("/api/admin/packs/search", get(api_packs_search))
             .route("/api/admin/packs/{pack}/unpublish-unsigned", post(api_pack_unpublish_unsigned))
             .route("/api/admin/packs/{pack}/{variant}", get(api_pack_variant_detail))
@@ -3152,6 +3346,24 @@ pub fn run_serve(cfg: ServeConfig) -> Result<(), String> {
                 "/packs/index.json",
                 get(public_index_json)
                     .head(public_index_json)
+                    .fallback(method_not_allowed_handler),
+            )
+            .route(
+                "/client/root/{file}",
+                get(public_client_root)
+                    .head(public_client_root)
+                    .fallback(method_not_allowed_handler),
+            )
+            .route(
+                "/client/keys.json",
+                get(public_client_keys)
+                    .head(public_client_keys)
+                    .fallback(method_not_allowed_handler),
+            )
+            .route(
+                "/client/release.json",
+                get(public_client_release)
+                    .head(public_client_release)
                     .fallback(method_not_allowed_handler),
             )
             .route(

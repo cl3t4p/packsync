@@ -498,8 +498,13 @@ pub fn run_gc(data_dir: &Path, grace_secs: u64, dry_run: bool) -> Result<(), Str
 }
 
 /// Verifies every blob hash on disk (public and staged draft blobs), every manifest's referenced local blobs, and all signatures.
-pub fn run_verify(data_dir: &Path, trusted_keys: Option<&[HybridPublicKey]>) -> Result<(), String> {
-    let rep = verify_data_report(data_dir, trusted_keys)?;
+pub fn run_verify(
+    data_dir: &Path,
+    trusted_keys: Option<&[HybridPublicKey]>,
+    pinned_root: Option<&Path>,
+    insecure_dev: bool,
+) -> Result<(), String> {
+    let rep = verify_data_report_with_root(data_dir, trusted_keys, pinned_root, None, insecure_dev)?;
     if rep.ok {
         println!(
             "VERIFY OK: {} blob(s), {} manifest(s){}",
@@ -520,9 +525,20 @@ pub fn run_verify(data_dir: &Path, trusted_keys: Option<&[HybridPublicKey]>) -> 
     }
 }
 
+#[allow(dead_code)]
 pub fn verify_data_report(
     data_dir: &Path,
     trusted_keys: Option<&[HybridPublicKey]>,
+) -> Result<VerifyReport, String> {
+    verify_data_report_with_root(data_dir, trusted_keys, None, None, true)
+}
+
+pub fn verify_data_report_with_root(
+    data_dir: &Path,
+    trusted_keys: Option<&[HybridPublicKey]>,
+    pinned_root: Option<&Path>,
+    expected_origin: Option<&str>,
+    insecure_dev: bool,
 ) -> Result<VerifyReport, String> {
     let mut errors = Vec::new();
     let blobs_dir = data_dir.join("blobs");
@@ -748,6 +764,15 @@ pub fn verify_data_report(
         }
     }
 
+    // Verify TUF-lite client trust chain (/client/root/*, keys.json, release.json, and core blob)
+    let client_errs = crate::client_trust::verify_client_trust_on_disk(
+        data_dir,
+        pinned_root,
+        expected_origin,
+        insecure_dev,
+    );
+    errors.extend(client_errs);
+
     Ok(VerifyReport {
         ok: errors.is_empty(),
         blobs_verified: blob_count,
@@ -786,6 +811,8 @@ pub fn gc_data_report(data_dir: &Path, grace_secs: u64, dry_run: bool) -> Result
         }
     }
     let draft_refs = collect_draft_referenced_blobs(data_dir);
+    let client_refs = crate::client_trust::collect_client_release_blobs(data_dir);
+    manifest_refs.extend(client_refs);
 
     let state_path = data_dir.join(".gc-state.json");
     let mut state: GcState = if state_path.is_file() {

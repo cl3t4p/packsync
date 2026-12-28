@@ -260,6 +260,7 @@ async function refreshStatus() {
     renderPacksList(STATUS.packs, null);
   }
   renderTrustedKeys();
+  refreshClientTrust().catch(() => {});
 }
 
 let PACK_SEARCH_TIMER = null;
@@ -2824,6 +2825,161 @@ function initLiveEvents() {
   });
 }
 
+
+// =============================================================================
+// Client Self-Update & Dynamic Trust (TUF-lite) Panel
+// =============================================================================
+let PENDING_PROPOSAL = null;
+
+function expiryBadge(days, expired) {
+  if (expired || (typeof days === 'number' && days < 0)) {
+    return '<span class="pill err">EXPIRED</span>';
+  }
+  if (typeof days === 'number' && days < 30) {
+    return `<span class="pill warn">Expires in ${days}d (&lt;30d!)</span>`;
+  }
+  if (typeof days === 'number') {
+    return `<span class="pill ok">${days}d remaining</span>`;
+  }
+  return '<span class="muted">—</span>';
+}
+
+async function refreshClientTrust() {
+  const box = document.getElementById('clientTrustStatus');
+  const banner = document.getElementById('clientTrustBanner');
+  if (!box) return;
+  try {
+    const st = await api('/api/admin/client/status');
+    let alerts = [];
+    if (st.error) {
+      alerts.push(`<div class="alert err"><b>Client trust verification error:</b> ${esc(st.error)}</div>`);
+    }
+    if (st.keys && (st.keys.expired || st.keys.expiry_warning)) {
+      alerts.push(`<div class="alert ${st.keys.expired ? 'err' : 'warn'}"><b>Operational keyset (<code>/client/keys.json</code>) ${st.keys.expired ? 'has EXPIRED' : 'expires in ' + st.keys.days_remaining + ' day(s)'}!</b> Refresh and co-sign with 2-of-3 Root keys before ${esc(st.keys.expires)}.</div>`);
+    }
+    if (st.release && (st.release.expired || st.release.expiry_warning)) {
+      alerts.push(`<div class="alert ${st.release.expired ? 'err' : 'warn'}"><b>Client core release (<code>/client/release.json</code>) ${st.release.expired ? 'has EXPIRED' : 'expires in ' + st.release.days_remaining + ' day(s)'}!</b> Re-sign before ${esc(st.release.expires)}.</div>`);
+    }
+    banner.innerHTML = alerts.join('');
+
+    if (!st.configured && !st.root) {
+      box.innerHTML = `<p class="muted">Self-update dynamic trust is not initialized yet. Run <code>packsync-srv root init</code>, <code>packsync-srv keyset propose</code>, and <code>packsync-srv client propose</code> offline, then co-sign and upload the <code>.psproposal</code> files below.</p>`;
+      return;
+    }
+
+    const r = st.root;
+    const k = st.keys;
+    const rel = st.release;
+    box.innerHTML = `
+      <div class="stats" style="margin-bottom:0.85rem">
+        <div class="stat"><div class="label">Root Version</div><div class="val">${r ? 'v' + r.version : '—'}</div><div class="muted">${r ? r.threshold + ' of ' + r.keys.length + ' threshold' : ''}</div></div>
+        <div class="stat"><div class="label">Operational Keyset</div><div class="val">${k ? 'rev ' + k.revision : 'Not set'}</div><div>${k ? expiryBadge(k.days_remaining, k.expired) : ''}</div></div>
+        <div class="stat"><div class="label">Client Core Release</div><div class="val">${rel ? esc(rel.version) + ' (r' + rel.revision + ')' : 'Not set'}</div><div>${rel ? expiryBadge(rel.days_remaining, rel.expired) : ''}</div></div>
+      </div>
+      ${r ? `
+        <h4 style="margin:0.6rem 0 0.35rem">Cold Root Keys (v${r.version}, threshold ${r.threshold}-of-${r.keys.length})</h4>
+        <div class="table-wrap"><table>
+          <thead><tr><th>Label</th><th>Key ID</th><th>Algorithm</th></tr></thead>
+          <tbody>${r.keys.map(rk => `<tr>
+            <td><b>${esc(rk.label || '(unlabeled)')}</b></td>
+            <td><button type="button" class="key-chip" data-copy="${esc(rk.key_id)}" data-copy-label="Copied Root Key ID">${esc(rk.key_id)}</button></td>
+            <td><span class="pill pq">${esc(rk.alg)}</span></td>
+          </tr>`).join('')}</tbody>
+        </table></div>
+      ` : ''}
+      ${k ? `
+        <h4 style="margin:0.9rem 0 0.35rem">Active Operational Keys (rev ${k.revision} · thresholds: client=${k.thresholds.client}, pack=${k.thresholds.pack}, index=${k.thresholds.index} · expires ${esc(k.expires)})</h4>
+        <div class="table-wrap"><table>
+          <thead><tr><th>Label</th><th>Key ID</th><th>Roles</th><th>Packs Scope</th></tr></thead>
+          <tbody>${k.keys.map(ok => `<tr>
+            <td><b>${esc(ok.label || '(unlabeled)')}</b></td>
+            <td><button type="button" class="key-chip" data-copy="${esc(ok.key_id)}" data-copy-label="Copied Op Key ID">${esc(ok.key_id)}</button></td>
+            <td>${ok.roles.map(role => `<span class="pill accent">${esc(role)}</span>`).join(' ')}</td>
+            <td>${ok.packs ? esc(ok.packs.join(', ')) : '<span class="muted">*</span>'}</td>
+          </tr>`).join('')}</tbody>
+        </table></div>
+      ` : ''}
+      ${rel ? `
+        <h4 style="margin:0.9rem 0 0.35rem">Current <code>packsync-core.jar</code> Release</h4>
+        <div class="table-wrap"><table>
+          <tbody>
+            <tr><th>Version / Revision</th><td><b>${esc(rel.version)}</b> (rev ${rel.revision})</td></tr>
+            <tr><th>SHA-256</th><td><button type="button" class="key-chip" data-copy="${esc(rel.sha256)}" data-copy-label="Copied SHA-256">${esc(rel.sha256)}</button></td></tr>
+            <tr><th>Size / Min Java</th><td>${fmtBytes(rel.size)} · Java ${rel.min_java}+ · Blob: ${rel.blob_present ? '<span class="pill ok">Present</span>' : '<span class="pill err">Missing!</span>'}</td></tr>
+            <tr><th>Expires</th><td>${esc(rel.expires)} ${expiryBadge(rel.days_remaining, rel.expired)}</td></tr>
+            ${rel.notes ? `<tr><th>Release Notes</th><td>${esc(rel.notes)}</td></tr>` : ''}
+          </tbody>
+        </table></div>
+      ` : ''}
+    `;
+  } catch (err) {
+    box.innerHTML = `<div class="alert err">Failed to load client trust status: ${esc(err.message)}</div>`;
+  }
+}
+
+async function handleProposalFile(file) {
+  const box = document.getElementById('proposalPreviewBox');
+  if (!file || !box) return;
+  box.innerHTML = '<span class="muted">Validating signatures &amp; computing diff…</span>';
+  PENDING_PROPOSAL = null;
+  try {
+    const text = await file.text();
+    const parsed = JSON.parse(text);
+    const prev = await api('/api/admin/client/proposal/preview', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(parsed),
+    });
+    PENDING_PROPOSAL = parsed;
+    box.innerHTML = `
+      <div class="alert ${prev.ready_to_apply ? 'ok' : 'warn'}">
+        <div><b>Proposal:</b> <code>${esc(prev.kind)}</code> (<code>${esc(prev.ctx)}</code>) · Verified signers: <b>${prev.verified_signers.length}</b> / ${prev.required_threshold}</div>
+        ${prev.validation_error ? `<div style="margin-top:0.35rem"><b>Not ready:</b> ${esc(prev.validation_error)}</div>` : '<div style="margin-top:0.35rem">All cryptographic thresholds &amp; invariants verified. Ready to commit.</div>'}
+        <pre style="margin-top:0.5rem">${esc(JSON.stringify({ summary: prev.summary, diff: prev.diff, verified_signers: prev.verified_signers }, null, 2))}</pre>
+        ${prev.ready_to_apply ? `<div class="row-inline" style="margin-top:0.5rem"><button class="btn primary" data-action="commit-client-proposal">Commit ${esc(prev.kind)} Proposal</button></div>` : ''}
+      </div>
+    `;
+  } catch (err) {
+    box.innerHTML = `<div class="alert err">Proposal validation failed: ${esc(err.message)}</div>`;
+  }
+}
+
+async function commitClientProposal() {
+  if (!PENDING_PROPOSAL) return;
+  try {
+    const res = await api('/api/admin/client/proposal/apply', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(PENDING_PROPOSAL),
+    });
+    PENDING_PROPOSAL = null;
+    document.getElementById('proposalPreviewBox').innerHTML =
+      `<div class="alert ok"><b>Committed ${esc(res.committed_path)}</b> (v/rev ${res.version_or_revision}, signers: ${esc(res.verified_signers.join(', '))})</div>`;
+    toast('Committed ' + res.committed_path, 'ok');
+    await refreshStatus();
+  } catch (err) {
+    toast('Commit failed: ' + err.message, 'err');
+  }
+}
+
+(function initProposalDropzone() {
+  const pdz = document.getElementById('proposalDropzone');
+  const pin = document.getElementById('proposalInput');
+  if (!pdz || !pin) return;
+  pdz.addEventListener('click', () => pin.click());
+  pdz.addEventListener('dragover', e => { e.preventDefault(); pdz.classList.add('drag'); });
+  pdz.addEventListener('dragleave', () => pdz.classList.remove('drag'));
+  pdz.addEventListener('drop', e => {
+    e.preventDefault();
+    pdz.classList.remove('drag');
+    if (e.dataTransfer.files && e.dataTransfer.files[0]) handleProposalFile(e.dataTransfer.files[0]);
+  });
+  pin.addEventListener('change', () => {
+    if (pin.files && pin.files[0]) handleProposalFile(pin.files[0]);
+    pin.value = '';
+  });
+})();
+
 loadAll().catch(err => {
   document.body.innerHTML = `<main><div class="alert err">Failed to load Admin UI: ${esc(err.message)}</div></main>`;
 });
@@ -2849,6 +3005,8 @@ document.addEventListener('click', (e) => {
     case 'add-draft-variant': addDraftVariant(); break;
     case 'mint-token': mintToken(); break;
     case 'add-public-key': addPublicKey(); break;
+    case 'refresh-client-trust': refreshClientTrust(); break;
+    case 'commit-client-proposal': commitClientProposal(); break;
     case 'run-verify': runVerify(); break;
     case 'run-gc': runGc(el.dataset.dryRun === 'true'); break;
     case 'load-audit': loadAudit(); break;

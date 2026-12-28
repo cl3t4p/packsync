@@ -1,0 +1,28 @@
+modLoader="javafml"
+loaderVersion="[47,)"
+license="MIT"
+clientSideOnly=true
+
+[[mods]]
+modId="packsync_migrator"
+version="1.0.0"
+displayName="Packsync Migrator"
+displayTest="IGNORE_ALL_VERSION"
+description='''
+Temporary one-time client-side migration bridge that atomically upgrades legacy packsync.jar
+to the immutable self-updating packsync bootstrapper. Automatically removed after rollout.
+'''
+
+[[dependencies.packsync_migrator]]
+modId="forge"
+mandatory=true
+versionRange="[47,)"
+ordering="NONE"
+side="CLIENT"
+
+[[dependencies.packsync_migrator]]
+modId="minecraft"
+mandatory=true
+versionRange="[1.20.1,1.21)"
+ordering="NONE"
+side="CLIENT"

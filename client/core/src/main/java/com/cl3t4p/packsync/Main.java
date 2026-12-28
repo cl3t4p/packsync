@@ -19,31 +19,36 @@ import java.util.stream.Stream;
 
 /** Command line: sync a folder, verify signed envelopes, or generate a manifest. */
 public final class Main {
-    public static final String VERSION = "2.0.0";
+    public static final String VERSION = "2.2.0";
 
     private Main() {}
 
     public static void main(String[] args) throws Exception {
+        int code = runCli(args);
+        if (code != 0) System.exit(code);
+    }
+
+    static int runCli(String[] args) throws Exception {
         if (args.length == 0 && !java.awt.GraphicsEnvironment.isHeadless()) {
             InstallerGui.open(); // double-clicked
-            return;
+            return 0;
         }
         if (args.length == 0 || args[0].equals("-h") || args[0].equals("--help")) {
             usage();
-            return;
+            return 0;
         }
         switch (args[0]) {
-            case "install": Installer.cli(args); break;
-            case "gui": InstallerGui.open(); break;
-            case "sync": sync(args); break;
-            case "generate": generate(args); break;
-            case "verify": verifyFile(args); break;
+            case "install": Installer.cli(args); return 0;
+            case "gui": InstallerGui.open(); return 0;
+            case "sync": return sync(args);
+            case "generate": generate(args); return 0;
+            case "verify": verifyFile(args); return 0;
             case "hash":
                 for (int i = 1; i < args.length; i++) System.out.println(Sync.sha256(Path.of(args[i])) + "  " + args[i]);
-                break;
+                return 0;
             default:
                 usage();
-                System.exit(2);
+                return 2;
         }
     }
 
@@ -82,17 +87,18 @@ public final class Main {
         if (file == null) { usage(); System.exit(2); }
         String raw = Files.readString(file, StandardCharsets.UTF_8);
         String ctx = isIndex ? SignedPayload.CTX_INDEX : SignedPayload.CTX_MANIFEST;
-        SignedPayload.Verified v = SignedPayload.verifyAndParseObject(raw, ctx, SignedPayload.loadTrustedKeys());
+        SignedPayload.Verified v = SignedPayload.verifyAndParseObject(
+                raw, ctx, CoreMain.activeKeyset(), isIndex ? "index" : "pack");
         System.out.println("VERIFIED OK (" + ctx + ", rev " + v.revision + ", key " + v.keyId + ")");
     }
 
-    private static void sync(String[] args) throws Exception {
-        if (args.length < 2) { usage(); System.exit(2); }
+    private static int sync(String[] args) throws Exception {
+        if (args.length < 2) { usage(); return 2; }
         Path dir = Path.of(args.length > 2 ? args[2] : ".");
         Sync.Result r = new Sync(URI.create(args[1]), dir, new Sync.Listener() {
             @Override public void status(String text) { }
         }).run();
-        System.exit(r.failures.isEmpty() ? 0 : 1);
+        return r.failures.isEmpty() ? 0 : 1;
     }
 
     private static void generate(String[] args) throws IOException, URISyntaxException {

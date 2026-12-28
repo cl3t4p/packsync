@@ -21,6 +21,8 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parents[2]
 SRV = REPO / "server" / "target" / "release" / "packsync-srv"
 JAR = REPO / "packsync.jar"
+CORE_JAR = REPO / "packsync-core.jar"
+BOOT_API_JAR = REPO / "client" / "boot-api" / "build" / "libs" / "boot-api-2.2.0.jar"
 JAVA21 = Path("/usr/lib/jvm/java-21-openjdk/bin/java")
 PASS = "test-passphrase-1234"
 
@@ -28,6 +30,8 @@ PASS = "test-passphrase-1234"
 def run(cmd, env=None, check=True, cwd=None):
     e = os.environ.copy()
     e["PACKSYNC_TEST_PASS"] = PASS
+    e.pop("DISPLAY", None)
+    e.pop("WAYLAND_DISPLAY", None)
     if env:
         e.update(env)
     r = subprocess.run(cmd, capture_output=True, text=True, env=e, cwd=cwd)
@@ -609,8 +613,8 @@ def main():
         chk_dir = tmp / "chk_idx"
         chk_dir.mkdir()
         (chk_dir / "CheckIdx.java").write_text(check_idx_code)
-        run(["javac", "-cp", str(JAR), str(chk_dir / "CheckIdx.java")])
-        r_idx_ok = run(["java", f"-Dpacksync.keys={pub_b}", "-cp", f"{JAR}:{chk_dir}", "CheckIdx", base_url])
+        run(["javac", "-cp", f"{CORE_JAR}:{BOOT_API_JAR}", str(chk_dir / "CheckIdx.java")])
+        r_idx_ok = run(["java", "-Djava.awt.headless=true", f"-Dpacksync.keys={pub_b}", "-cp", f"{CORE_JAR}:{BOOT_API_JAR}:{chk_dir}", "CheckIdx", base_url])
         assert "LOADED_PACKS=" in r_idx_ok.stdout, r_idx_ok.stdout
         # Tamper index.json -> Installer.loadIndex must reject!
         idx_path = data / "packs/index.json"
@@ -620,7 +624,7 @@ def main():
         sig_ml[0] ^= 0xFF
         bad_idx["signatures"][0]["ml_dsa_87"] = base64.b64encode(bytes(sig_ml)).decode()
         idx_path.write_text(json.dumps(bad_idx))
-        r_idx_bad = run(["java", f"-Dpacksync.keys={pub_b}", "-cp", f"{JAR}:{chk_dir}", "CheckIdx", base_url], check=False)
+        r_idx_bad = run(["java", "-Djava.awt.headless=true", f"-Dpacksync.keys={pub_b}", "-cp", f"{CORE_JAR}:{BOOT_API_JAR}:{chk_dir}", "CheckIdx", base_url], check=False)
         idx_path.write_text(orig_idx)
         assert r_idx_bad.returncode != 0 and "SecurityViolationException" in r_idx_bad.stderr, r_idx_bad.stderr
 
