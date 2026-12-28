@@ -19,3 +19,4 @@ target/
 server/target/
 packsync-signing.key
 packsync-keys.json
+*.tar.gz

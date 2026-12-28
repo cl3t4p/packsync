@@ -2,6 +2,7 @@ package com.cl3t4p.packsync;
 
 import com.cl3t4p.packsync.bootapi.CoreContext;
 import com.cl3t4p.packsync.bootapi.CoreEntry;
+import com.cl3t4p.packsync.bootapi.CoreLaunchCancelled;
 import com.cl3t4p.packsync.bootapi.CoreSecurityAbort;
 
 import java.net.URI;
@@ -51,7 +52,7 @@ public final class CoreMain implements CoreEntry {
     }
 
     @Override
-    public void runAgent(CoreContext ctx) throws CoreSecurityAbort {
+    public void runAgent(CoreContext ctx) throws CoreSecurityAbort, CoreLaunchCancelled {
         installContext(ctx);
         try {
             boolean required = Boolean.getBoolean("packsync.required");
@@ -110,11 +111,11 @@ public final class CoreMain implements CoreEntry {
                 if (required) {
                     ui.showError(problem + "\n\nThis pack requires an up-to-date sync to start.");
                     Log.warn("Launch cancelled (packsync.required=true)");
-                    System.exit(1);
+                    throw new CoreLaunchCancelled("packsync.required=true and sync did not complete");
                 }
                 if (!ui.askContinue(problem)) {
                     Log.warn("Launch cancelled by user");
-                    System.exit(1);
+                    throw new CoreLaunchCancelled("Launch cancelled by user");
                 }
             }
         } finally {
@@ -127,6 +128,17 @@ public final class CoreMain implements CoreEntry {
         installContext(ctx);
         try {
             return Main.runCli(args);
+        } catch (SecurityViolationException sec) {
+            Log.error("SECURITY FAILURE", sec);
+            throw new CoreSecurityAbort(sec.getMessage(), sec);
+        } catch (Exception e) {
+            for (Throwable t = e.getCause(); t != null; t = t.getCause()) {
+                if (t instanceof SecurityViolationException sec) {
+                    Log.error("SECURITY FAILURE", sec);
+                    throw new CoreSecurityAbort(sec.getMessage(), sec);
+                }
+            }
+            throw e;
         } finally {
             clearContext();
         }

@@ -57,6 +57,9 @@ public final class ReplaceHelper {
             return;
         }
         if (gameDir == null) gameDir = dst.toAbsolutePath().normalize().getParent();
+        if (logFile != null && !PathSafety.isSafeUnderRoot(gameDir, logFile)) {
+            logFile = null;
+        }
 
         try {
             if (waitPid > 0) {

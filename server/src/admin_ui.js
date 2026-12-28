@@ -393,7 +393,10 @@ function renderTrustedKeys() {
   const addCard = document.getElementById('addKeyCard');
   if (addCard) addCard.style.display = canManage ? '' : 'none';
   const bindings = STATUS.key_bindings || {};
-  const roBanner = canManage ? '' : '<div class="alert info" style="margin-bottom:0.75rem">Trusted keys are read-only in production. Manage <code>packsync-keys.json</code> offline via <code>packsync-srv keys</code> and mount it read-only (<code>:ro</code>).</div>';
+  const dynActive = Boolean(STATUS && STATUS.dynamic_keys_active);
+  const roBanner = dynActive
+    ? '<div class="alert ok" style="margin-bottom:0.75rem"><b>Dynamic operational keyset (<code>/client/keys.json</code>) is active.</b> These keys are loaded from the signed TUF-lite keyset above; legacy <code>packsync-keys.json</code> is deprecated and superseded.</div>'
+    : (canManage ? '' : '<div class="alert info" style="margin-bottom:0.75rem">Trusted keys are read-only in production. Initialize TUF-lite dynamic keys (<code>/client/keys.json</code>) above to manage keys without container restarts.</div>');
   if (!STATUS.trusted_keys.length) {
     document.getElementById('keysTable').innerHTML = roBanner + '<div class="alert info">No trusted keys configured yet.</div>';
     return;
@@ -541,12 +544,13 @@ async function loadTokens(silent = false) {
       swapContent(el, `
         <div class="table-wrap">
           <table>
-            <thead><tr><th>ID</th><th>Label</th><th>Created</th><th>Expires</th><th>Last Used</th><th></th></tr></thead>
+            <thead><tr><th>ID</th><th>Label</th><th>Scope</th><th>Created</th><th>Expires</th><th>Last Used</th><th></th></tr></thead>
             <tbody>
               ${list.map(t => `
                 <tr>
                   <td class="nowrap"><code>${esc(t.id)}</code></td>
                   <td>${esc(t.label)}</td>
+                  <td class="nowrap"><span class="pill ${t.scope === 'trust-admin' ? 'warn' : (t.scope === 'client-release' ? 'accent' : 'ok')}">${esc(t.scope || 'pack-publish')}</span></td>
                   <td class="muted nowrap" title="${esc(t.created_at)}">${esc(fmtTime(t.created_at))}</td>
                   <td class="muted nowrap" title="${esc(t.expires_at)}">${esc(fmtTime(t.expires_at))}</td>
                   <td class="muted nowrap" title="${esc(t.last_used_at || '')}">${t.last_used_at ? esc(fmtTime(t.last_used_at)) : 'Never'}</td>
@@ -626,6 +630,7 @@ async function loadExpiredTokens(opts = {}) {
             <th>ID</th>
             ${showUserCol ? '<th>User</th>' : ''}
             <th>Label</th>
+            <th>Scope</th>
             <th>Status</th>
             <th>Created</th>
             <th>Ended At</th>
@@ -644,6 +649,7 @@ async function loadExpiredTokens(opts = {}) {
                 <td class="nowrap"><code>${esc(t.id)}</code></td>
                 ${showUserCol ? `<td class="nowrap"><b>${esc(t.user)}</b></td>` : ''}
                 <td>${esc(t.label)}</td>
+                <td class="nowrap"><span class="pill accent">${esc(t.scope || 'pack-publish')}</span></td>
                 <td class="nowrap"><span class="pill ${isRevoked ? 'err' : 'warn'} nowrap">${isRevoked ? 'Revoked' : 'Expired'}</span></td>
                 <td class="muted nowrap" title="${esc(t.created_at)}">${esc(fmtTime(t.created_at))}</td>
                 <td class="muted nowrap" title="${esc(endedTitle)}">${esc(fmtTime(endedIso))}</td>
@@ -676,12 +682,14 @@ async function loadExpiredTokens(opts = {}) {
 async function mintToken() {
   const label = document.getElementById('tokLabel').value;
   const ttl_mins = parseInt(document.getElementById('tokTtl').value, 10) || 15;
+  const scopeEl = document.getElementById('tokScope');
+  const scope = scopeEl ? scopeEl.value : 'pack-publish';
   let res;
   try {
     res = await api('/api/admin/tokens', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ label, ttl_mins }),
+      body: JSON.stringify({ label, ttl_mins, scope }),
     });
   } catch (err) {
     toast('Failed to mint token: ' + err.message, 'err');
@@ -2853,6 +2861,12 @@ async function refreshClientTrust() {
     let alerts = [];
     if (st.error) {
       alerts.push(`<div class="alert err"><b>Client trust verification error:</b> ${esc(st.error)}</div>`);
+    }
+    if (st.keyset_error) {
+      alerts.push(`<div class="alert warn"><b>Operational keyset needs re-signing:</b> ${esc(st.keyset_error)}</div>`);
+    }
+    if (st.release_error) {
+      alerts.push(`<div class="alert warn"><b>Client core release needs re-signing:</b> ${esc(st.release_error)}</div>`);
     }
     if (st.keys && (st.keys.expired || st.keys.expiry_warning)) {
       alerts.push(`<div class="alert ${st.keys.expired ? 'err' : 'warn'}"><b>Operational keyset (<code>/client/keys.json</code>) ${st.keys.expired ? 'has EXPIRED' : 'expires in ' + st.keys.days_remaining + ' day(s)'}!</b> Refresh and co-sign with 2-of-3 Root keys before ${esc(st.keys.expires)}.</div>`);

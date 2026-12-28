@@ -455,14 +455,63 @@ fn read_zip_entry_opt<R: Read + Seek>(
     }
 }
 
+
+pub enum TrustPolicy<'a> {
+    Dynamic(&'a crate::client_trust::VerifiedKeyset),
+    Static(&'a [HybridPublicKey]),
+}
+
+impl<'a> TrustPolicy<'a> {
+    fn is_empty(&self) -> bool {
+        match self {
+            TrustPolicy::Dynamic(ks) => ks.keys.is_empty(),
+            TrustPolicy::Static(keys) => keys.is_empty(),
+        }
+    }
+
+    fn verify_index(
+        &self,
+        env: &SignedEnvelope,
+        required_key_id: Option<&str>,
+    ) -> Result<(Vec<u8>, String), String> {
+        match self {
+            TrustPolicy::Dynamic(ks) => ks.verify_index_envelope(env, required_key_id),
+            TrustPolicy::Static(keys) => verify_envelope_for_key(env, CTX_INDEX, keys, required_key_id),
+        }
+    }
+
+    fn verify_manifest(
+        &self,
+        env: &SignedEnvelope,
+        pack_name: &str,
+        required_key_id: Option<&str>,
+    ) -> Result<(Vec<u8>, String), String> {
+        match self {
+            TrustPolicy::Dynamic(ks) => ks.verify_pack_manifest_envelope(env, pack_name, required_key_id),
+            TrustPolicy::Static(keys) => verify_envelope_for_key(env, CTX_MANIFEST, keys, required_key_id),
+        }
+    }
+
+    fn key_label(&self, key_id: &str) -> Option<String> {
+        match self {
+            TrustPolicy::Dynamic(ks) => ks
+                .keys
+                .iter()
+                .find(|(e, _)| e.key_id == key_id)
+                .and_then(|(e, _)| e.label.clone()),
+            TrustPolicy::Static(keys) => key_label(keys, key_id),
+        }
+    }
+}
+
 fn verify_bundle_reader<R: Read + Seek>(
     z: &mut ZipArchive<R>,
     data_dir: &Path,
-    trusted_keys: &[HybridPublicKey],
+    policy: &TrustPolicy<'_>,
     required_key_id: Option<&str>,
     insecure_dev: bool,
 ) -> Result<VerifiedBundle, String> {
-    if trusted_keys.is_empty() {
+    if policy.is_empty() {
         return Err("server has no trusted public keys configured".into());
     }
     if z.len() > MAX_BUNDLE_ENTRIES {
@@ -489,7 +538,8 @@ fn verify_bundle_reader<R: Read + Seek>(
     let index_envelope: SignedEnvelope = serde_json::from_slice(&idx_raw)
         .map_err(|e| format!("parse packs/index.json envelope: {e}"))?;
     let (idx_bytes, index_key_id) =
-        verify_envelope_for_key(&index_envelope, CTX_INDEX, trusted_keys, required_key_id)
+        policy
+            .verify_index(&index_envelope, required_key_id)
             .map_err(|e| format!("packs/index.json signature INVALID: {e}"))?;
     let index_payload: IndexPayload = serde_json::from_slice(&idx_bytes)
         .map_err(|e| format!("parse packs/index.json payload: {e}"))?;
@@ -635,7 +685,8 @@ fn verify_bundle_reader<R: Read + Seek>(
         let env: SignedEnvelope = serde_json::from_slice(&raw)
             .map_err(|e| format!("{pack}/{variant}: parse manifest envelope: {e}"))?;
         let (payload_bytes, kid) =
-            verify_envelope_for_key(&env, CTX_MANIFEST, trusted_keys, required_key_id)
+            policy
+                .verify_manifest(&env, &pack, required_key_id)
                 .map_err(|e| format!("{pack}/{variant} signature INVALID: {e}"))?;
         let payload: ManifestPayload = serde_json::from_slice(&payload_bytes)
             .map_err(|e| format!("{pack}/{variant}: parse manifest payload: {e}"))?;
@@ -736,7 +787,7 @@ fn verify_bundle_reader<R: Read + Seek>(
             old_revision: old.as_ref().map(|m| m.revision).unwrap_or(0),
             new_revision: payload.revision,
             signer_key_id: kid.clone(),
-            signer_label: key_label(trusted_keys, &kid),
+            signer_label: policy.key_label(&kid),
             expires: payload.expires.clone(),
             file_count: payload.files.len(),
             total_bytes,
@@ -875,7 +926,7 @@ fn verify_bundle_reader<R: Read + Seek>(
         index_old_revision: old_idx_rev,
         index_new_revision: index_payload.revision,
         index_signer_key_id: index_key_id.clone(),
-        index_signer_label: key_label(trusted_keys, &index_key_id),
+        index_signer_label: policy.key_label(&index_key_id),
         variants: variant_previews,
         removed_variants: meta.removed_variants.clone(),
         removed_packs: meta.removed_packs.clone(),
@@ -1005,7 +1056,7 @@ fn prune_stale_aux_files(data_dir: &Path, index_payload: &IndexPayload) -> Resul
 fn apply_bundle_reader<R: Read + Seek>(
     z: &mut ZipArchive<R>,
     data_dir: &Path,
-    trusted_keys: &[HybridPublicKey],
+    policy: &TrustPolicy<'_>,
     required_key_id: Option<&str>,
     actor_user: &str,
     auth_via: &str,
@@ -1013,7 +1064,7 @@ fn apply_bundle_reader<R: Read + Seek>(
 ) -> Result<ReleasePreview, String> {
     let _lock = PublishLock::acquire(data_dir)?;
     // Re-verify under exclusive lock so revision monotonicity is race-free
-    let verified = verify_bundle_reader(z, data_dir, trusted_keys, required_key_id, insecure_dev)?;
+    let verified = verify_bundle_reader(z, data_dir, policy, required_key_id, insecure_dev)?;
 
     let blobs_dir = data_dir.join("blobs");
     let tmp_dir = data_dir.join("tmp");
@@ -1185,10 +1236,24 @@ pub fn preview_psbundle(
 ) -> Result<ReleasePreview, String> {
     let mut z = ZipArchive::new(Cursor::new(bundle_bytes))
         .map_err(|e| format!("invalid .psbundle archive: {e}"))?;
-    let verified = verify_bundle_reader(&mut z, data_dir, trusted_keys, required_key_id, false)?;
+    let verified = verify_bundle_reader(&mut z, data_dir, &TrustPolicy::Static(trusted_keys), required_key_id, false)?;
     Ok(verified.preview)
 }
 
+pub fn preview_psbundle_file_with_policy(
+    bundle_path: &Path,
+    data_dir: &Path,
+    policy: &TrustPolicy<'_>,
+    required_key_id: Option<&str>,
+    insecure_dev: bool,
+) -> Result<ReleasePreview, String> {
+    let f = File::open(bundle_path).map_err(|e| format!("open bundle: {e}"))?;
+    let mut z = ZipArchive::new(f).map_err(|e| format!("invalid .psbundle archive: {e}"))?;
+    let verified = verify_bundle_reader(&mut z, data_dir, policy, required_key_id, insecure_dev)?;
+    Ok(verified.preview)
+}
+
+#[allow(dead_code)]
 pub fn preview_psbundle_file(
     bundle_path: &Path,
     data_dir: &Path,
@@ -1196,10 +1261,13 @@ pub fn preview_psbundle_file(
     required_key_id: Option<&str>,
     insecure_dev: bool,
 ) -> Result<ReleasePreview, String> {
-    let f = File::open(bundle_path).map_err(|e| format!("open bundle: {e}"))?;
-    let mut z = ZipArchive::new(f).map_err(|e| format!("invalid .psbundle archive: {e}"))?;
-    let verified = verify_bundle_reader(&mut z, data_dir, trusted_keys, required_key_id, insecure_dev)?;
-    Ok(verified.preview)
+    preview_psbundle_file_with_policy(
+        bundle_path,
+        data_dir,
+        &TrustPolicy::Static(trusted_keys),
+        required_key_id,
+        insecure_dev,
+    )
 }
 
 #[allow(dead_code)]
@@ -1213,9 +1281,32 @@ pub fn apply_psbundle(
 ) -> Result<ReleasePreview, String> {
     let mut z = ZipArchive::new(Cursor::new(bundle_bytes))
         .map_err(|e| format!("invalid .psbundle archive: {e}"))?;
-    apply_bundle_reader(&mut z, data_dir, trusted_keys, required_key_id, actor_user, auth_via, false)
+    apply_bundle_reader(
+        &mut z,
+        data_dir,
+        &TrustPolicy::Static(trusted_keys),
+        required_key_id,
+        actor_user,
+        auth_via,
+        false,
+    )
 }
 
+pub fn apply_psbundle_file_with_policy(
+    bundle_path: &Path,
+    data_dir: &Path,
+    policy: &TrustPolicy<'_>,
+    required_key_id: Option<&str>,
+    actor_user: &str,
+    auth_via: &str,
+    insecure_dev: bool,
+) -> Result<ReleasePreview, String> {
+    let f = File::open(bundle_path).map_err(|e| format!("open bundle: {e}"))?;
+    let mut z = ZipArchive::new(f).map_err(|e| format!("invalid .psbundle archive: {e}"))?;
+    apply_bundle_reader(&mut z, data_dir, policy, required_key_id, actor_user, auth_via, insecure_dev)
+}
+
+#[allow(dead_code)]
 pub fn apply_psbundle_file(
     bundle_path: &Path,
     data_dir: &Path,
@@ -1225,12 +1316,18 @@ pub fn apply_psbundle_file(
     auth_via: &str,
     insecure_dev: bool,
 ) -> Result<ReleasePreview, String> {
-    let f = File::open(bundle_path).map_err(|e| format!("open bundle: {e}"))?;
-    let mut z = ZipArchive::new(f).map_err(|e| format!("invalid .psbundle archive: {e}"))?;
-    apply_bundle_reader(&mut z, data_dir, trusted_keys, required_key_id, actor_user, auth_via, insecure_dev)
+    apply_psbundle_file_with_policy(
+        bundle_path,
+        data_dir,
+        &TrustPolicy::Static(trusted_keys),
+        required_key_id,
+        actor_user,
+        auth_via,
+        insecure_dev,
+    )
 }
 
-/// Verifies and atomically commits a direct `POST /api/admin/publish` request (after blobs were uploaded via PUT).
+#[allow(dead_code)]
 pub fn apply_commit_request(
     req: PublishCommitRequest,
     data_dir: &Path,
@@ -1240,7 +1337,28 @@ pub fn apply_commit_request(
     auth_via: &str,
     insecure_dev: bool,
 ) -> Result<ReleasePreview, String> {
-    if trusted_keys.is_empty() {
+    apply_commit_request_with_policy(
+        req,
+        data_dir,
+        &TrustPolicy::Static(trusted_keys),
+        required_key_id,
+        actor_user,
+        auth_via,
+        insecure_dev,
+    )
+}
+
+/// Verifies and atomically commits a direct `POST /api/admin/publish` request (after blobs were uploaded via PUT).
+pub fn apply_commit_request_with_policy(
+    req: PublishCommitRequest,
+    data_dir: &Path,
+    policy: &TrustPolicy<'_>,
+    required_key_id: Option<&str>,
+    actor_user: &str,
+    auth_via: &str,
+    insecure_dev: bool,
+) -> Result<ReleasePreview, String> {
+    if policy.is_empty() {
         return Err("server has no trusted public keys configured".into());
     }
     if req.action != "publish" && req.action != "unpublish" {
@@ -1254,7 +1372,8 @@ pub fn apply_commit_request(
 
     // 1. Verify signed index.json
     let (idx_bytes, index_key_id) =
-        verify_envelope_for_key(&req.index_envelope, CTX_INDEX, trusted_keys, required_key_id)
+        policy
+            .verify_index(&req.index_envelope, required_key_id)
             .map_err(|e| format!("packs/index.json signature INVALID: {e}"))?;
     let index_payload: IndexPayload = serde_json::from_slice(&idx_bytes)
         .map_err(|e| format!("parse index payload: {e}"))?;
@@ -1287,7 +1406,8 @@ pub fn apply_commit_request(
             return Err(format!("duplicate manifest entry for '{}/{}'", m.pack, m.variant));
         }
         let (pbytes, kid) =
-            verify_envelope_for_key(&m.envelope, CTX_MANIFEST, trusted_keys, required_key_id)
+            policy
+                .verify_manifest(&m.envelope, &m.pack, required_key_id)
                 .map_err(|e| format!("{}/{} signature INVALID: {e}", m.pack, m.variant))?;
         let payload: ManifestPayload = serde_json::from_slice(&pbytes)
             .map_err(|e| format!("{}/{} parse payload: {e}", m.pack, m.variant))?;
@@ -1380,7 +1500,7 @@ pub fn apply_commit_request(
             old_revision: old.as_ref().map(|x| x.revision).unwrap_or(0),
             new_revision: payload.revision,
             signer_key_id: kid.clone(),
-            signer_label: key_label(trusted_keys, &kid),
+            signer_label: policy.key_label(&kid),
             expires: payload.expires.clone(),
             file_count: payload.files.len(),
             total_bytes,
@@ -1454,7 +1574,7 @@ pub fn apply_commit_request(
         index_old_revision: old_idx_rev,
         index_new_revision: index_payload.revision,
         index_signer_key_id: index_key_id.clone(),
-        index_signer_label: key_label(trusted_keys, &index_key_id),
+        index_signer_label: policy.key_label(&index_key_id),
         variants: variant_previews,
         removed_variants: req.removed_variants.clone(),
         removed_packs: req.removed_packs.clone(),

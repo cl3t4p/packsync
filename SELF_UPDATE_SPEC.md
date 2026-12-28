@@ -547,3 +547,25 @@ Production runs on **Pomni** (`10.0.0.14:8089`, container `deploy-packsync-1`, d
    - Build finalized bootstrapper, core, and migrator: `./build.sh --root packsync-root.json` (which produces `packsync-core.jar`, `packsync.jar`, and `build/libs/packsync-migrator.jar` with the exact baked SHA-256 of `packsync.jar`).
    - Propose & 2-of-3 co-sign `packsync-core.jar` (`packsync-srv client propose ./packsync-core.jar --version 2.2.0 --min-java 17 --expires-days 180 --server https://packs.nocturn9x.space ...` + `cosign --push`).
    - Validate on a local Prism instance + Windows (with Defender active), then publish `packsync-next.jar` + `mods/packsync-migrator.jar` into the Forge pack and drop both once server logs confirm players are hitting `/client/release.json`.
+
+### 8.3 Post-Audit Hardening & Finalized Defaults
+
+Following a full security & deployment review, the following invariants are enforced:
+
+- **Mandatory Self-Update Trust & Deprecation of Legacy Static Keys:**
+  - `packsync.jar` requires `packsync-root.json` by default (`./build.sh --root <file>` / `build.bat --root <file>`) and **never** embeds legacy `packsync-keys.json` alongside `packsync-root.json` (eliminating 404 downgrade back to revoked static keys).
+  - `Bootstrapper` fails closed if `/client/keys.json` is unavailable/404 with no non-expired cached keyset, immediately invalidates stale cached `keys.json` after a Root rotation, and enforces `state.rootVersion` monotonicity.
+  - `packsync-srv serve` **requires `PACKSYNC_ROOT_KEYS`** in production mode (refusing container startup if missing or invalid) and rejects unpinned Root v1 bootstrap via HTTP API.
+  - `Installer.loadIndex()` uses the verified dynamic operational keyset (`CoreMain.activeKeyset()`, role `"index"`), `Installer.preseedCoreCache()` copies `roots/*.json`, `CoreMain.runMain()` fails closed via `CoreSecurityAbort`, and `CoreLaunchCancelled` cleans up `trying.json` without blacklisting healthy cores.
+- **Decoupled Server Trust Loading & Full Dynamic Policy Enforcement:**
+  - Server trust loading decouples Root, Keyset, and Release tiers so emergency Root rotation or operational key revocation immediately refreshes in-memory keys and never deadlocks replacement `.psproposal` uploads.
+  - Server-side pack publish, `.psbundle` apply, and `verify --root-keys` enforce dynamic keyset roles (`pack` vs `index`), per-pack scoping (`packs[]`), thresholds, and live expiry.
+  - Proposal upload endpoints (`/api/admin/client/proposal/(preview|apply)`) are capped tightly at **96 MiB** across Axum, Nginx, and Caddy (safe within the 1 GiB container memory limit) and enforce `MAX_SIGNATURES_PER_ENVELOPE` during preview.
+- **Scoped CLI Push Tokens:**
+  - CLI tokens carry an explicit scope persisted in SQLite (`pack-publish` default, `client-release` for `kind="client"` proposals only, `trust-admin` for `root`/`keys`/`client` proposals) selectable in `/admin`.
+- **Local Verified Maintainer Trust Cache (`packsync-srv trust`):**
+  - `packsync-srv trust init --server <url> [--root-keys <file>]` (or interactive TOFU prompt with out-of-band Root fingerprint warning on first use) seeds a verified local trust cache (`~/.config/packsync/trust/`).
+  - All subsequent `root propose`, `keyset propose`, `client propose`, `cosign`, `push`, `sign`, and `bundle` commands automatically chain and cryptographically verify Root/keys/releases from `--server` using the local trust cache without needing `--root-keys` or `--pub`, and `cosign` verifies existing signatures and renders full added/modified/revoked key diffs.
+- **Forge 1.20.1 Migrator Hardening:**
+  - `PacksyncMigrator` resolves its physical JAR path across Forge 1.20.1 `ModLauncher` `union:` URIs, `jar:file:` URIs, and a `<gameDir>/mods/` fallback scan, and includes the Windows `sun.java.command` `--gameDir` parser. `migrator/build.gradle.kts` refuses to build against a `packsync.jar` missing `/packsync-root.json`.
+

@@ -2,6 +2,7 @@ package com.cl3t4p.packsync.boot;
 
 import com.cl3t4p.packsync.bootapi.CoreContext;
 import com.cl3t4p.packsync.bootapi.CoreEntry;
+import com.cl3t4p.packsync.bootapi.CoreLaunchCancelled;
 import com.cl3t4p.packsync.bootapi.CoreSecurityAbort;
 
 import java.io.IOException;
@@ -83,7 +84,7 @@ public final class Bootstrapper {
 
     /** Runs pre-launch agent mode ({@code -javaagent:packsync.jar=<manifest-url>}). */
     public static void runAgent(Path gameDir, Path selfJar, String agentArgs)
-            throws BootSecurityException, CoreSecurityAbort {
+            throws BootSecurityException, CoreSecurityAbort, CoreLaunchCancelled {
         Path normGame = gameDir.toAbsolutePath().normalize();
         Path packsyncDir = normGame.resolve(".packsync");
         Path coreDir = packsyncDir.resolve("core");
@@ -96,20 +97,26 @@ public final class Bootstrapper {
                 : System.getProperty("packsync.url");
         String origin = deriveOrigin(rawUrl);
 
-        PreparedBoot prep = prepare(normGame, coreDir, origin);
+        PreparedBoot prep = prepare(normGame, coreDir, origin, true);
         executeCandidates(prep, normGame, selfJar, agentArgs, null, true);
     }
 
     /** Runs CLI/GUI installer mode ({@code java -jar packsync.jar ...}). */
     public static int runMain(String[] args, Path selfJar, Path cacheRoot, String serverHint)
-            throws BootSecurityException, CoreSecurityAbort {
+            throws BootSecurityException, CoreSecurityAbort, CoreLaunchCancelled {
         Path normCache = cacheRoot.toAbsolutePath().normalize();
         Path coreDir = normCache.resolve("core");
         assertNoSymlinkUnderRoot(normCache, coreDir);
         String origin = deriveOrigin(serverHint);
+        boolean requireVerifiedKeys = origin != null || isOnlineCliCommand(args);
 
-        PreparedBoot prep = prepare(normCache, coreDir, origin);
+        PreparedBoot prep = prepare(normCache, coreDir, origin, requireVerifiedKeys);
         return executeCandidates(prep, normCache, selfJar, null, args, false);
+    }
+
+    private static boolean isOnlineCliCommand(String[] args) {
+        if (args == null || args.length == 0) return true; // double-click GUI
+        return "install".equals(args[0]) || "gui".equals(args[0]) || "sync".equals(args[0]);
     }
 
     private record PreparedBoot(
@@ -122,7 +129,7 @@ public final class Bootstrapper {
             String baselineSha256
     ) {}
 
-    private static PreparedBoot prepare(Path guardRoot, Path coreDir, String origin) throws BootSecurityException {
+    private static PreparedBoot prepare(Path guardRoot, Path coreDir, String origin, boolean requireVerifiedKeys) throws BootSecurityException {
         try {
             assertNoSymlinkUnderRoot(guardRoot, coreDir);
             Files.createDirectories(coreDir);
@@ -190,6 +197,7 @@ public final class Bootstrapper {
                 break;
             }
         }
+        long recordedRootVersion = state.rootVersion;
         state.rootVersion = Math.max(state.rootVersion, currentRoot.version);
 
         // Load cached operational keyset if present (re-verified against currentRoot; expiry checked after online attempt)
@@ -214,6 +222,7 @@ public final class Bootstrapper {
         if (onlineEnabled) {
             try {
                 // 3a. Sequential Root Chaining (/client/root/<V+1>.json)
+                long rootBeforeOnline = currentRoot.version;
                 for (int hop = 0; hop < MAX_ROOT_HOPS; hop++) {
                     long nextVer = currentRoot.version + 1;
                     URI rootUri = URI.create(effectiveOrigin + "/client/root/" + nextVer + ".json");
@@ -224,6 +233,19 @@ public final class Bootstrapper {
                     currentRoot = nextRoot;
                     state.rootVersion = currentRoot.version;
                     BootLog.info("Chained Root metadata to v" + currentRoot.version);
+                }
+
+                // If Root rotated online, immediately re-verify any cached keys.json against the NEW Root
+                // so rotated-out Root keys cannot remain trusted if /client/keys.json subsequently fails or 404s.
+                if (currentRoot.version > rootBeforeOnline && currentKeys != null) {
+                    try {
+                        currentKeys = BootCrypto.verifyKeyset(
+                                currentKeys.rawEnvelopeJson, currentRoot, effectiveOrigin, state.keysRevision, false);
+                    } catch (BootSecurityException rotatedOut) {
+                        BootLog.warn("Cached keys.json is no longer valid under rotated Root v"
+                                + currentRoot.version + " (" + rotatedOut.getMessage() + "); requiring fresh /client/keys.json");
+                        currentKeys = null;
+                    }
                 }
 
                 // 3b. Operational Keyset (/client/keys.json)
@@ -276,11 +298,25 @@ public final class Bootstrapper {
             }
         }
 
+        // Anti-rollback on Root version: if local state recorded a higher Root version than we verified, fail closed
+        if (recordedRootVersion > 0 && currentRoot.version < recordedRootVersion) {
+            throw new BootSecurityException(
+                    "Root metadata rollback or missing local root chain: verified Root v" + currentRoot.version
+                            + ", but local state previously verified v" + recordedRootVersion);
+        }
+
         // Enforce expiry on cached operational keyset even when offline / server returned 404
         if (currentKeys != null && Instant.now().isAfter(currentKeys.expires)) {
             throw new BootSecurityException(
                     "Cached operational keyset expired at " + currentKeys.expires
                             + " and could not be refreshed (refusing stale/frozen keys)");
+        }
+
+        // Fail closed when a pinned Root is configured: NEVER silently downgrade to legacy/unverified keys on 404 or missing cache
+        if (requireVerifiedKeys && currentKeys == null) {
+            throw new BootSecurityException(
+                    "No verified operational keyset (/client/keys.json) is available for " + effectiveOrigin
+                            + " (refusing to downgrade to unverified or legacy static keys)");
         }
 
         try {
@@ -299,7 +335,7 @@ public final class Bootstrapper {
             String agentArgs,
             String[] cliArgs,
             boolean isAgent
-    ) throws BootSecurityException, CoreSecurityAbort {
+    ) throws BootSecurityException, CoreSecurityAbort, CoreLaunchCancelled {
         List<Candidate> candidates = new ArrayList<>();
         Set<String> addedShas = new LinkedHashSet<>();
 
@@ -411,6 +447,12 @@ public final class Bootstrapper {
                 } catch (IOException ignored) {}
                 pruneOldCoreJars(prep.coreDir, prep.state.currentSha256, prep.state.lastGoodSha256, prep.baselineSha256);
                 return exitCode;
+            } catch (CoreLaunchCancelled cancel) {
+                // Clean user cancel or required-sync offline abort: clear trying.json WITHOUT blacklisting the core!
+                if (wroteTrying) {
+                    try { Files.deleteIfExists(tryingFile); } catch (IOException ignored) {}
+                }
+                throw cancel;
             } catch (CoreSecurityAbort secAbort) {
                 // Fail-closed security violation from core: NEVER fall back to an older core!
                 if (wroteTrying) {

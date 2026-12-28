@@ -11,7 +11,7 @@ public interface CoreEntry {
      * Runs pre-launch sync. Must throw {@link CoreSecurityAbort} for fail-closed
      * security violations (which MUST NOT trigger bootstrapper fallback).
      */
-    void runAgent(CoreContext ctx) throws CoreSecurityAbort;
+    void runAgent(CoreContext ctx) throws CoreSecurityAbort, CoreLaunchCancelled;
 
     /** Runs CLI/GUI mode when invoked via {@code java -jar packsync.jar ...}. */
     int runMain(String[] args, CoreContext ctx) throws Exception;

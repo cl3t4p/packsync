@@ -120,7 +120,7 @@ public final class Installer {
         checkSecure(doc.uri());
         String raw = new String(doc.body(), StandardCharsets.UTF_8);
         SignedPayload.Verified verified = SignedPayload.verifyAndParseObject(
-                raw, SignedPayload.CTX_INDEX, SignedPayload.loadTrustedKeys());
+                raw, SignedPayload.CTX_INDEX, CoreMain.activeKeyset(), "index");
         checkIndexRevisionAntiRollback(uri, verified.revision);
         Map<String, Object> index = verified.object;
         List<Pack> packs = new ArrayList<>();
@@ -1170,7 +1170,24 @@ public final class Installer {
             for (String name : List.of("root.json", "keys.json", "state.json")) {
                 Path sf = srcDir.resolve(name);
                 if (Files.isRegularFile(sf)) {
-                    Files.copy(sf, dstDir.resolve(name), StandardCopyOption.REPLACE_EXISTING);
+                    Path df = dstDir.resolve(name);
+                    Sync.assertNoSymlinkUnderRoot(gameDir, df);
+                    Files.copy(sf, df, StandardCopyOption.REPLACE_EXISTING);
+                }
+            }
+            Path srcRoots = srcDir.resolve("roots");
+            if (Files.isDirectory(srcRoots)) {
+                Path dstRoots = dstDir.resolve("roots");
+                Sync.assertNoSymlinkUnderRoot(gameDir, dstRoots);
+                Files.createDirectories(dstRoots);
+                try (var ds = Files.newDirectoryStream(srcRoots, "*.json")) {
+                    for (Path rf : ds) {
+                        if (Files.isRegularFile(rf)) {
+                            Path drf = dstRoots.resolve(rf.getFileName());
+                            Sync.assertNoSymlinkUnderRoot(gameDir, drf);
+                            Files.copy(rf, drf, StandardCopyOption.REPLACE_EXISTING);
+                        }
+                    }
                 }
             }
             String sha = ctx.coreSha256();

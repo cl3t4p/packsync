@@ -1,5 +1,6 @@
 package com.cl3t4p.packsync.boot;
 
+import com.cl3t4p.packsync.bootapi.CoreLaunchCancelled;
 import com.cl3t4p.packsync.bootapi.CoreSecurityAbort;
 
 import java.lang.instrument.Instrumentation;
@@ -17,6 +18,9 @@ public final class Agent {
         boolean required = Boolean.getBoolean("packsync.required");
         try {
             Bootstrapper.runAgent(gameDir(), Bootstrapper.selfJar(), agentArgs);
+        } catch (CoreLaunchCancelled cancel) {
+            BootLog.warn("Launch cancelled: " + cancel.getMessage());
+            System.exit(1);
         } catch (BootSecurityException | CoreSecurityAbort sec) {
             BootLog.error("SECURITY CHECK FAILED — launch aborted", sec);
             BootUi.showError("SECURITY CHECK FAILED — launch aborted:\n\n" + sec.getMessage());

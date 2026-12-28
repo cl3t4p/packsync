@@ -18,7 +18,7 @@ use builder::{
     modrinth_project, modrinth_required_deps, modrinth_resolve_version, modrinth_search, modrinth_versions, run_sign_proposal, save_draft,
 };
 use clap::{Parser, Subcommand};
-use crypto::{HybridKeyPair, KEYSET_FORMAT, PublicKeyBundle, load_public_keys, parse_public_keys_json, save_public_keys};
+use crypto::{HybridPublicKey, HybridKeyPair, KEYSET_FORMAT, PublicKeyBundle, load_public_keys, parse_public_keys_json, save_public_keys};
 use http::{ServeConfig, run_serve};
 use oidc::{AuthManager, OidcConfig};
 use publish::{PublishOptions, run_example, run_publish, run_resign, run_unpublish};
@@ -273,6 +273,12 @@ enum RootCmd {
         server: Option<String>,
         #[arg(long)]
         current_root: Option<PathBuf>,
+        #[arg(long = "root-keys", env = "PACKSYNC_ROOT_KEYS")]
+        root_keys: Option<PathBuf>,
+        #[arg(long, env = "PACKSYNC_TRUST_CACHE")]
+        trust_cache: Option<PathBuf>,
+        #[arg(long)]
+        trust_on_first_use: bool,
         #[arg(long)]
         replace_key: Option<String>,
         #[arg(long)]
@@ -308,6 +314,12 @@ enum KeysetCmd {
         origin: Option<String>,
         #[arg(long)]
         current_keys: Option<PathBuf>,
+        #[arg(long = "root-keys", env = "PACKSYNC_ROOT_KEYS")]
+        root_keys: Option<PathBuf>,
+        #[arg(long, env = "PACKSYNC_TRUST_CACHE")]
+        trust_cache: Option<PathBuf>,
+        #[arg(long)]
+        trust_on_first_use: bool,
         /// Add or update operational public key JSON file(s) (repeatable)
         #[arg(long = "add")]
         add_pubs: Vec<PathBuf>,
@@ -360,6 +372,12 @@ enum ClientCmd {
         server: Option<String>,
         #[arg(long)]
         origin: Option<String>,
+        #[arg(long = "root-keys", env = "PACKSYNC_ROOT_KEYS")]
+        root_keys: Option<PathBuf>,
+        #[arg(long, env = "PACKSYNC_TRUST_CACHE")]
+        trust_cache: Option<PathBuf>,
+        #[arg(long)]
+        trust_on_first_use: bool,
         #[arg(long)]
         revision: Option<u64>,
         /// Do not embed packsync-core.jar inside the .psproposal (blob must already exist on server)
@@ -377,6 +395,42 @@ enum ClientCmd {
         passphrase_env: Option<String>,
         #[arg(long)]
         passphrase_file: Option<PathBuf>,
+    },
+}
+
+#[derive(Subcommand)]
+enum TrustCmd {
+    /// Seed & verify the local maintainer trust cache for a server origin (eliminates --root-keys / --pub on future commands)
+    Init {
+        #[arg(long)]
+        server: String,
+        #[arg(long = "root-keys", env = "PACKSYNC_ROOT_KEYS")]
+        root_keys: Option<PathBuf>,
+        #[arg(long, env = "PACKSYNC_TRUST_CACHE")]
+        trust_cache: Option<PathBuf>,
+        /// Accept initial Root v1 non-interactively after printing fingerprints (for automation)
+        #[arg(long)]
+        trust_on_first_use: bool,
+        #[arg(long)]
+        insecure_dev: bool,
+    },
+    /// Refresh & verify Root chain, operational keys.json, and release.json into the local trust cache
+    Sync {
+        #[arg(long)]
+        server: String,
+        #[arg(long, env = "PACKSYNC_TRUST_CACHE")]
+        trust_cache: Option<PathBuf>,
+        #[arg(long)]
+        insecure_dev: bool,
+    },
+    /// Display cached verified trust anchors and operational keys
+    Status {
+        #[arg(long)]
+        server: Option<String>,
+        #[arg(long, env = "PACKSYNC_TRUST_CACHE")]
+        trust_cache: Option<PathBuf>,
+        #[arg(long)]
+        insecure_dev: bool,
     },
 }
 
@@ -689,6 +743,12 @@ enum Commands {
         sub: ClientCmd,
     },
 
+    /// Manage the local verified maintainer trust cache (Root + dynamic operational keys)
+    Trust {
+        #[command(subcommand)]
+        sub: TrustCmd,
+    },
+
     /// Review a sanitized diff of a .psproposal, append your co-signature, and optionally --push it
     Cosign {
         input: PathBuf,
@@ -700,6 +760,12 @@ enum Commands {
         push: bool,
         #[arg(long)]
         server: Option<String>,
+        #[arg(long = "root-keys", env = "PACKSYNC_ROOT_KEYS")]
+        root_keys: Option<PathBuf>,
+        #[arg(long, env = "PACKSYNC_TRUST_CACHE")]
+        trust_cache: Option<PathBuf>,
+        #[arg(long)]
+        trust_on_first_use: bool,
         #[arg(long)]
         token: Option<String>,
         #[arg(long)]
@@ -931,6 +997,38 @@ fn load_keys(
     Ok(keys)
 }
 
+fn resolve_cli_trusted_keys(
+    pub_keys: Option<&PathBuf>,
+    server: Option<&str>,
+    insecure_dev: bool,
+) -> Result<Option<Vec<HybridPublicKey>>, String> {
+    if let Some(p) = pub_keys {
+        return load_public_keys(p).map(Some);
+    }
+    if let Some(srv) = server {
+        let interactive = std::io::IsTerminal::is_terminal(&std::io::stdin());
+        if let Some(ks) = client_trust::resolve_trusted_keys_for_server(
+            srv,
+            None,
+            None,
+            false,
+            interactive,
+            insecure_dev,
+        )? {
+            let pks: Vec<HybridPublicKey> = ks
+                .keys
+                .into_iter()
+                .filter(|(e, _)| e.has_role("pack") || e.has_role("index"))
+                .map(|(_, pk)| pk)
+                .collect();
+            if !pks.is_empty() {
+                return Ok(Some(pks));
+            }
+        }
+    }
+    Ok(None)
+}
+
 fn run() -> Result<(), String> {
     let cli = Cli::parse();
     match cli.command {
@@ -1022,10 +1120,7 @@ fn run() -> Result<(), String> {
             let tok = resolve_token(token, token_env)?;
             let loaded = load_keys(&key, &extra_keys, passphrase_env.as_deref(), passphrase_file.as_deref())?;
             let refs: Vec<&HybridKeyPair> = loaded.iter().collect();
-            let trusted = match pub_keys {
-                Some(ref p) => Some(load_public_keys(p)?),
-                None => None,
-            };
+            let trusted = resolve_cli_trusted_keys(pub_keys.as_ref(), server.as_deref(), insecure_dev)?;
             run_bundle(BundleOptions {
                 sources,
                 out,
@@ -1051,10 +1146,7 @@ fn run() -> Result<(), String> {
         } => {
             let loaded = load_keys(&key, &[], passphrase_env.as_deref(), passphrase_file.as_deref())?;
             let refs: Vec<&HybridKeyPair> = loaded.iter().collect();
-            let trusted = match pub_keys {
-                Some(ref p) => Some(load_public_keys(p)?),
-                None => None,
-            };
+            let trusted = resolve_cli_trusted_keys(pub_keys.as_ref(), Some(&server), insecure_dev)?;
             run_bundle_unpublish(&pack, &server, &out, &refs, trusted.as_deref(), insecure_dev)
         }
         Commands::Apply {
@@ -1102,10 +1194,7 @@ fn run() -> Result<(), String> {
                 .ok_or_else(|| "push requires --token or --token-env (mint one in /admin)".to_string())?;
             let loaded = load_keys(&key, &extra_keys, passphrase_env.as_deref(), passphrase_file.as_deref())?;
             let refs: Vec<&HybridKeyPair> = loaded.iter().collect();
-            let trusted = match pub_keys {
-                Some(ref p) => Some(load_public_keys(p)?),
-                None => None,
-            };
+            let trusted = resolve_cli_trusted_keys(pub_keys.as_ref(), Some(&server), insecure_dev)?;
             run_push(PushOptions {
                 sources,
                 server_url: server,
@@ -1132,10 +1221,7 @@ fn run() -> Result<(), String> {
                 .ok_or_else(|| "push-unpublish requires --token or --token-env".to_string())?;
             let loaded = load_keys(&key, &[], passphrase_env.as_deref(), passphrase_file.as_deref())?;
             let refs: Vec<&HybridKeyPair> = loaded.iter().collect();
-            let trusted = match pub_keys {
-                Some(ref p) => Some(load_public_keys(p)?),
-                None => None,
-            };
+            let trusted = resolve_cli_trusted_keys(pub_keys.as_ref(), Some(&server), insecure_dev)?;
             run_push_unpublish(&pack, &server, &tok, &refs, trusted.as_deref(), insecure_dev)
         }
         Commands::Sign {
@@ -1158,10 +1244,8 @@ fn run() -> Result<(), String> {
             let tok = resolve_token(token, token_env)?;
             let loaded = load_keys(&key, &extra_keys, passphrase_env.as_deref(), passphrase_file.as_deref())?;
             let refs: Vec<&HybridKeyPair> = loaded.iter().collect();
-            let trusted = match pub_keys {
-                Some(ref p) => load_public_keys(p)?,
-                None => Vec::new(),
-            };
+            let trusted = resolve_cli_trusted_keys(pub_keys.as_ref(), server.as_deref(), insecure_dev)?
+                .unwrap_or_default();
             run_sign_proposal(SignProposalOptions {
                 input,
                 out_bundle: out,
@@ -1769,6 +1853,9 @@ fn run() -> Result<(), String> {
             RootCmd::Propose {
                 server,
                 current_root,
+                root_keys,
+                trust_cache,
+                trust_on_first_use,
                 replace_key,
                 with,
                 add_pubs,
@@ -1786,6 +1873,9 @@ fn run() -> Result<(), String> {
                 client_trust::run_root_propose(client_trust::RootProposeOptions {
                     server,
                     current_root,
+                    root_keys,
+                    trust_cache,
+                    trust_on_first_use,
                     replace_key,
                     with_pub: with,
                     add_pubs,
@@ -1802,6 +1892,9 @@ fn run() -> Result<(), String> {
                 server,
                 origin,
                 current_keys,
+                root_keys,
+                trust_cache,
+                trust_on_first_use,
                 add_pubs,
                 roles,
                 packs,
@@ -1823,6 +1916,9 @@ fn run() -> Result<(), String> {
                     server,
                     origin,
                     current_keys,
+                    root_keys,
+                    trust_cache,
+                    trust_on_first_use,
                     add_pubs,
                     roles,
                     packs,
@@ -1846,6 +1942,9 @@ fn run() -> Result<(), String> {
                 notes,
                 server,
                 origin,
+                root_keys,
+                trust_cache,
+                trust_on_first_use,
                 revision,
                 no_embed_jar,
                 key,
@@ -1865,6 +1964,9 @@ fn run() -> Result<(), String> {
                     notes,
                     server,
                     origin,
+                    root_keys,
+                    trust_cache,
+                    trust_on_first_use,
                     revision_override: revision,
                     embed_jar: !no_embed_jar,
                     signers: refs,
@@ -1873,12 +1975,48 @@ fn run() -> Result<(), String> {
                 })
             }
         },
+        Commands::Trust { sub } => match sub {
+            TrustCmd::Init {
+                server,
+                root_keys,
+                trust_cache,
+                trust_on_first_use,
+                insecure_dev,
+            } => client_trust::run_trust_init(&client_trust::TrustSyncOptions {
+                server_origin: server,
+                root_keys,
+                trust_cache,
+                trust_on_first_use,
+                interactive: true,
+                insecure_dev,
+            }),
+            TrustCmd::Sync {
+                server,
+                trust_cache,
+                insecure_dev,
+            } => client_trust::run_trust_init(&client_trust::TrustSyncOptions {
+                server_origin: server,
+                root_keys: None,
+                trust_cache,
+                trust_on_first_use: false,
+                interactive: true,
+                insecure_dev,
+            }),
+            TrustCmd::Status {
+                server,
+                trust_cache,
+                insecure_dev,
+            } => client_trust::run_trust_status(trust_cache.as_deref(), server.as_deref(), insecure_dev),
+        },
         Commands::Cosign {
             input,
             out,
             key,
             push,
             server,
+            root_keys,
+            trust_cache,
+            trust_on_first_use,
             token,
             token_env,
             yes,
@@ -1894,6 +2032,9 @@ fn run() -> Result<(), String> {
                 signer: &loaded[0],
                 push,
                 server,
+                root_keys,
+                trust_cache,
+                trust_on_first_use,
                 token: tok,
                 yes,
                 insecure_dev,
@@ -1939,6 +2080,24 @@ fn run() -> Result<(), String> {
         } => {
             let public_origin = public_url.as_deref().and_then(storage::canonical_origin_key);
             let parsed_trusted_proxies = http::parse_trusted_proxies(trusted_proxies.as_deref())?;
+            if let Some(ref rk) = root_keys {
+                if !rk.is_file() {
+                    return Err(format!(
+                        "configured PACKSYNC_ROOT_KEYS / --root-keys file does not exist: {}",
+                        rk.display()
+                    ));
+                }
+                let pinned = client_trust::load_pinned_root_file(rk, insecure_dev)
+                    .map_err(|e| format!("invalid PACKSYNC_ROOT_KEYS ({}): {e}", rk.display()))?;
+                if let Some(ref orig) = public_origin
+                    && pinned.payload.origin != *orig
+                {
+                    return Err(format!(
+                        "PACKSYNC_ROOT_KEYS origin '{}' does not match PUBLIC_BASE_URL origin '{orig}'",
+                        pinned.payload.origin
+                    ));
+                }
+            }
             let oidc_client_secret = resolve_secret_opt(
                 oidc_client_secret,
                 oidc_client_secret_file,
@@ -1988,6 +2147,12 @@ fn run() -> Result<(), String> {
                             return Err("SESSION_SECRET (or SESSION_SECRET_FILE) must be set to at least 32 characters in production (e.g. `openssl rand -hex 32`)".into());
                         }
                     }
+                    if root_keys.is_none() {
+                        return Err(
+                            "PACKSYNC_ROOT_KEYS / --root-keys is required in production (initialize Root v1 with `packsync-srv root init`, mount packsync-root.json read-only, and set PACKSYNC_ROOT_KEYS=/config/packsync-root.json; or pass --insecure-dev for local testing)"
+                                .into(),
+                        );
+                    }
                 }
                 let bindings = AuthManager::parse_key_bindings(key_bindings.as_deref())?;
                 for (principal, kid) in &bindings {
@@ -2002,7 +2167,23 @@ fn run() -> Result<(), String> {
                             "PACKSYNC_KEY_BINDINGS: invalid key_id '{kid}' for '{principal}' (expected 32 lowercase hex chars)"
                         ));
                     }
-                    if !trusted_keys.is_empty() && !trusted_keys.iter().any(|k| k.key_id == *kid) {
+                    let dyn_keys: Vec<HybridPublicKey> = client_trust::load_verified_keyset_only(
+                        &data,
+                        root_keys.as_deref(),
+                        public_origin.as_deref(),
+                        false,
+                        insecure_dev,
+                    )
+                    .ok()
+                    .flatten()
+                    .map(|ks| ks.keys.into_iter().map(|(_, pk)| pk).collect())
+                    .unwrap_or_default();
+                    let check_pool: &[HybridPublicKey] = if !dyn_keys.is_empty() {
+                        &dyn_keys
+                    } else {
+                        &trusted_keys
+                    };
+                    if !check_pool.is_empty() && !check_pool.iter().any(|k| k.key_id == *kid) {
                         return Err(format!(
                             "PACKSYNC_KEY_BINDINGS: bound key_id '{kid}' for '{principal}' is not present in loaded trusted keys"
                         ));

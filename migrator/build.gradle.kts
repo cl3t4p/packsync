@@ -1,4 +1,5 @@
 import java.security.MessageDigest
+import java.util.zip.ZipFile
 
 plugins {
     java
@@ -53,6 +54,17 @@ val prepareNextJarSha by tasks.registering {
             }
             else -> {
                 val f = bootShadowTask.get().outputs.files.singleFile
+                val allowNoRoot = providers.gradleProperty("allowNoKeys").orNull?.equals("true", ignoreCase = true) == true
+                    || providers.gradleProperty("allowLegacyKeys").orNull?.equals("true", ignoreCase = true) == true
+                if (!allowNoRoot) {
+                    val hasRoot = ZipFile(f).use { it.getEntry("packsync-root.json") != null }
+                    if (!hasRoot) {
+                        throw GradleException(
+                            "Refusing to build packsync-migrator.jar: target ${f.name} does not contain /packsync-root.json " +
+                                "(build with --root <packsync-root.json>, or pass -PallowNoKeys=true for dev builds)"
+                        )
+                    }
+                }
                 MessageDigest.getInstance("SHA-256").digest(f.readBytes()).joinToString("") { "%02x".format(it) }
             }
         }

@@ -1,5 +1,6 @@
 package com.cl3t4p.packsync.boot;
 
+import com.cl3t4p.packsync.bootapi.CoreLaunchCancelled;
 import com.cl3t4p.packsync.bootapi.CoreSecurityAbort;
 
 /**
@@ -15,6 +16,9 @@ public final class Main {
             String serverHint = extractServerHint(args);
             int code = Bootstrapper.runMain(args, Bootstrapper.selfJar(), Bootstrapper.userCacheDir(), serverHint);
             if (code != 0) System.exit(code);
+        } catch (CoreLaunchCancelled cancel) {
+            System.err.println(cancel.getMessage());
+            System.exit(1);
         } catch (BootSecurityException | CoreSecurityAbort sec) {
             BootLog.error("SECURITY CHECK FAILED", sec);
             boolean guiMode = args == null || args.length == 0 || "gui".equals(args[0]);

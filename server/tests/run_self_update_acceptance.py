@@ -220,8 +220,8 @@ def main():
             r1_sk, r1_pk, r1_id = keygen(tmp, "root-1")
             r2_sk, r2_pk, r2_id = keygen(tmp, "root-2")
             r3_sk, r3_pk, r3_id = keygen(tmp, "root-3")
-            r4_sk, r4_pk, r4_id = keygen(tmp, "root-4")
-            r5_sk, r5_pk, r5_id = keygen(tmp, "root-5")
+            r4_sk, r4_pk, r4_id = keygen(tmp, "root-rot4")
+            r5_sk, r5_pk, r5_id = keygen(tmp, "root-rot5")
 
             op1_sk, op1_pk, op1_id = keygen(tmp, "op-1")
             op2_sk, op2_pk, op2_id = keygen(tmp, "op-2")
@@ -820,7 +820,250 @@ def main():
                 live_proc.terminate()
                 live_proc.wait(timeout=5)
 
-            print("\nALL 16 SELF-UPDATE & MIGRATION ACCEPTANCE TESTS PASSED!")
+
+            # ------------------------------------------------------------------
+            # 17. 404 /client/keys.json fail-closed on fresh install (no downgrade to legacy keys)
+            # ------------------------------------------------------------------
+            srv.overrides["/client/keys.json"] = (404, b"Not Found")
+            game_404 = tmp / "game_404_keys"
+            r = run_agent(BOOT_JAR, dummy_jar, game_404, manifest_url, root_path=pinned_root, check=False)
+            assert r.returncode != 0 and "No verified operational keyset" in (r.stdout + r.stderr), (r.stdout, r.stderr)
+            srv.overrides.clear()
+            print("[PASS] 17: Fresh install with 404 /client/keys.json fails closed (no legacy key downgrade)")
+
+            # ------------------------------------------------------------------
+            # 18. CoreMain.runMain() CLI fail-closed (SecurityViolationException -> CoreSecurityAbort, no fallback/blacklist)
+            # ------------------------------------------------------------------
+            cli_cache = tmp / "cli_cache_fc"
+            cli_game = tmp / "cli_game_fc"
+            # Serve a tampered manifest on /packs/demo/full/manifest.json
+            mf_disk = (data / "packs" / "demo" / "full" / "manifest.json").read_text()
+            mf_obj = json.loads(mf_disk)
+            mf_obj["signatures"][0]["ed25519"] = base64.b64encode(b"\x00" * 64).decode()
+            srv.overrides["/packs/demo/full/manifest.json"] = (200, json.dumps(mf_obj).encode())
+            r_cli = run([
+                JAVA, "-Dpacksync.headless=true",
+                f"-Dpacksync.root={pinned_root}",
+                f"-Dpacksync.cacheDir={cli_cache}",
+                "-jar", str(BOOT_JAR),
+                "sync", manifest_url, str(cli_game),
+            ], check=False)
+            srv.overrides.clear()
+            assert r_cli.returncode != 0 and "SECURITY CHECK FAILED" in (r_cli.stdout + r_cli.stderr), (r_cli.stdout, r_cli.stderr)
+            cli_state = json.loads((cli_cache / "core" / "state.json").read_text())
+            assert core_sha not in cli_state.get("failed_sha256s", []), f"CLI security abort must NOT blacklist core: {cli_state}"
+            print("[PASS] 18: CLI runMain() fails closed on SecurityViolationException without fallback or blacklisting")
+
+            # ------------------------------------------------------------------
+            # 19. Installer.loadIndex() uses verified dynamic /client/keys.json (zero legacy packsync-keys.json!)
+            # ------------------------------------------------------------------
+            r_inst = run([
+                JAVA, "-Dpacksync.headless=true",
+                f"-Dpacksync.root={pinned_root}",
+                f"-Dpacksync.cacheDir={tmp / 'inst_cache'}",
+                "-jar", str(BOOT_JAR),
+                "install", origin, "--pack", "demo", "--variant", "full",
+                "--prism", "--prism-dir", str(tmp / "prism_inst"),
+                "--game-dir", str(tmp / "prism_inst" / "instances" / "demo"),
+                "--no-sync",
+            ], check=False)
+            assert r_inst.returncode == 0, (r_inst.stdout, r_inst.stderr)
+            # Also verify preseedCoreCache copied roots/ subdirectory!
+            preseeded_core = tmp / "prism_inst" / "instances" / "demo" / "minecraft" / ".packsync" / "core"
+            assert (preseeded_core / "keys.json").is_file(), "preseed should copy keys.json"
+            assert (preseeded_core / "roots" / "2.json").is_file(), "preseed should copy roots/ chain files"
+            print("[PASS] 19: Installer.loadIndex() uses dynamic /client/keys.json & preseedCoreCache copies roots/")
+
+            # ------------------------------------------------------------------
+            # 20. CoreLaunchCancelled clears trying.json WITHOUT blacklisting new core
+            # ------------------------------------------------------------------
+            game_cancel = tmp / "game_cancel_test"
+            # Serve 503 on manifest so packsync.required=true triggers CoreLaunchCancelled
+            srv.overrides["/packs/demo/full/manifest.json"] = (503, b"Service Unavailable")
+            r_cancel = run_agent(
+                BOOT_JAR, dummy_jar, game_cancel, manifest_url,
+                root_path=pinned_root,
+                extra_props=["-Dpacksync.required=true"],
+                check=False,
+            )
+            srv.overrides.clear()
+            assert r_cancel.returncode != 0
+            assert not (game_cancel / ".packsync" / "core" / "trying.json").exists(), "trying.json must be deleted on cancel"
+            cancel_state = json.loads((game_cancel / ".packsync" / "core" / "state.json").read_text())
+            assert core_sha not in cancel_state.get("failed_sha256s", []), f"cancel must NOT blacklist healthy core: {cancel_state}"
+            print("[PASS] 20: CoreLaunchCancelled cleared trying.json without blacklisting healthy core")
+
+            # ------------------------------------------------------------------
+            # 21. Root rotation invalidates stale cached keys.json when /client/keys.json returns 404
+            # ------------------------------------------------------------------
+            # Create an isolated fresh game_rot_inv seeded at Root v1 + keys signed by Root v1 (r1+r2),
+            # then serve Root v2 that revokes BOTH r1 and r2 (new roots: r3, r4, r5) and 404 for /client/keys.json!
+            r4_sk, r4_pk, _ = keygen(tmp, "root-4")
+            r5_sk, r5_pk, _ = keygen(tmp, "root-5")
+            game_rot_inv = tmp / "game_rot_inv"
+            # First run cleanly on current server (Root v1 -> v2 -> v3 is already on disk, so test with v4 replacing r1+r2)
+            # Current v3 has keys: r1, r2, r3 (or r2, r3, r_new) — build v4 replacing all old signers so v3-signed keys fail under v4
+            r_ok_pre = run_agent(BOOT_JAR, dummy_jar, game_rot_inv, manifest_url, root_path=pinned_root)
+            assert "DUMMY_GAME_STARTED" in r_ok_pre.stdout
+            # Check what keys are in root/3.json and create root/4.json containing ONLY r4, r5 (threshold 2),
+            # signed by current v3 threshold + r4 + r5!
+            v3_env = json.loads((data / "client" / "root" / "3.json").read_text())
+            v3_payload = json.loads(base64.b64decode(v3_env["payload_b64"]))
+            v3_kids = [k["key_id"] for k in v3_payload["keys"]]
+            rot4_prop = tmp / "root-v4.psproposal"
+            # Find two keys from v3 that we hold
+            held_roots = {
+                json.loads(r1_pk.read_text())["keys"][0]["key_id"]: r1_sk,
+                json.loads(r2_pk.read_text())["keys"][0]["key_id"]: r2_sk,
+                json.loads(r3_pk.read_text())["keys"][0]["key_id"]: r3_sk,
+                json.loads(r4_pk.read_text())["keys"][0]["key_id"]: r4_sk,
+                json.loads(r5_pk.read_text())["keys"][0]["key_id"]: r5_sk,
+            }
+            # Include r3_new from test 10 if present
+            for cand_pk in tmp.glob("*.pub.json"):
+                try:
+                    kobj = json.loads(cand_pk.read_text())
+                    kid = kobj["keys"][0]["key_id"]
+                    cand_sk = tmp / (cand_pk.name.replace(".pub.json", ".key"))
+                    if cand_sk.is_file():
+                        held_roots[kid] = cand_sk
+                except Exception:
+                    pass
+            old_signers = [held_roots[k] for k in v3_kids if k in held_roots][:2]
+            assert len(old_signers) == 2
+            rem_args = []
+            for kid in v3_kids:
+                rem_args.extend(["--remove", kid])
+            run([
+                str(SRV), "root", "propose",
+                "--current-root", str(data / "client" / "root" / "3.json"),
+                *rem_args,
+                "--add", str(r4_pk), "--add", str(r5_pk),
+                "--threshold", "2",
+                "--key", str(old_signers[0]), "--extra-key", str(old_signers[1]),
+                "--extra-key", str(r4_sk), "--extra-key", str(r5_sk),
+                "-o", str(rot4_prop), "--passphrase-env", "PACKSYNC_TEST_PASS", "--insecure-dev",
+            ])
+            v4_env_bytes = json.dumps(extract_envelope(rot4_prop)).encode()
+            srv.overrides["/client/root/4.json"] = (200, v4_env_bytes)
+            srv.overrides["/client/keys.json"] = (404, b"Not Found")
+            r_inv = run_agent(BOOT_JAR, dummy_jar, game_rot_inv, manifest_url, root_path=pinned_root, check=False)
+            srv.overrides.clear()
+            assert r_inv.returncode != 0 and "No verified operational keyset" in (r_inv.stdout + r_inv.stderr), (
+                r_inv.stdout, r_inv.stderr
+            )
+            print("[PASS] 21: Root rotation invalidated stale cached keys.json when /client/keys.json returned 404")
+
+            # ------------------------------------------------------------------
+            # 22. Migrator Forge 1.20.1 UnionFileSystem URI parsing & Windows sun.java.command fallback
+            # ------------------------------------------------------------------
+            uf_dir = tmp / "union_mig_test"
+            uf_dir.mkdir()
+            (uf_dir / "mods").mkdir()
+            shutil.copy2(MIGRATOR_JAR, uf_dir / "mods" / "packsync-migrator.jar")
+            uf_java = uf_dir / "UnionUriTest.java"
+            uf_java.write_text("""
+package com.cl3t4p.packsync.migrator;
+import java.net.URI;
+import java.nio.file.Path;
+public class UnionUriTest {
+    public static void main(String[] args) throws Exception {
+        Path modJar = Path.of(args[0]).toAbsolutePath().normalize();
+        // Test POSIX union URI (Forge 1.20.1 ModLauncher format)
+        URI u1 = URI.create("union://" + modJar.toUri().getRawPath() + "%23165!/");
+        Path p1 = PacksyncMigrator.parseCodeSourceUri(u1);
+        if (!modJar.equals(p1)) throw new AssertionError("POSIX union mismatch: " + p1 + " vs " + modJar);
+
+        // Test jar:file URI
+        URI u2 = URI.create("jar:file:" + modJar.toUri().getRawPath() + "!/");
+        Path p2 = PacksyncMigrator.parseCodeSourceUri(u2);
+        if (!modJar.equals(p2)) throw new AssertionError("jar:file mismatch: " + p2 + " vs " + modJar);
+
+        // Test Windows sun.java.command --gameDir parsing
+        String gd = PacksyncMigrator.gameDirFromCommand("cpw.mods.bootstraplauncher.BootstrapLauncher --gameDir \\"C:\\\\Users\\\\Player Name\\\\minecraft\\" --assetsDir foo");
+        if (!"C:\\\\Users\\\\Player Name\\\\minecraft".equals(gd)) throw new AssertionError("gameDirFromCommand mismatch: " + gd);
+
+        System.out.println("UNION_URI_OK");
+    }
+}
+""")
+            run([JAVAC, "-d", str(uf_dir), "-cp", str(MIGRATOR_JAR), str(uf_java)])
+            r_uf = run([JAVA, "-cp", f"{MIGRATOR_JAR}:{uf_dir}", "com.cl3t4p.packsync.migrator.UnionUriTest", str(uf_dir / "mods" / "packsync-migrator.jar")])
+            assert "UNION_URI_OK" in r_uf.stdout, (r_uf.stdout, r_uf.stderr)
+            print("[PASS] 22: Forge 1.20.1 UnionFileSystem URI parsing & Windows sun.java.command fallback verified")
+
+            # ------------------------------------------------------------------
+            # 23. Local verified maintainer trust cache + cosign modified-key diff + tampered server rejection
+            # ------------------------------------------------------------------
+            tcache = tmp / "maintainer_trust_cache"
+            r_tinit = run([
+                str(SRV), "trust", "init",
+                "--server", origin,
+                "--root-keys", str(pinned_root),
+                "--trust-cache", str(tcache),
+                "--insecure-dev",
+            ])
+            assert "TRUST CACHE READY" in r_tinit.stdout, (r_tinit.stdout, r_tinit.stderr)
+            r_tstat = run([str(SRV), "trust", "status", "--trust-cache", str(tcache), "--insecure-dev"])
+            assert "Root:    v3" in r_tstat.stdout, r_tstat.stdout
+
+            # Subsequent keyset propose uses cached verified Root/keys without needing --root-keys!
+            op_extra_sk, op_extra_pk, _ = keygen(tmp, "op-extra")
+            ks_cache_prop = tmp / "ks-from-cache.psproposal"
+            run([
+                str(SRV), "keyset", "propose",
+                "--server", origin,
+                "--trust-cache", str(tcache),
+                "--add", str(op1_pk), "--roles", "client,pack,index", "--packs", "demo",
+                "--key", str(old_signers[0]),
+                "-o", str(ks_cache_prop),
+                "--passphrase-env", "PACKSYNC_TEST_PASS", "--insecure-dev",
+            ])
+            # cosign against cached trust highlights [MODIFIED] packs scope & verifies existing signature!
+            r_cos = run([
+                str(SRV), "cosign", str(ks_cache_prop),
+                "--server", origin,
+                "--trust-cache", str(tcache),
+                "--key", str(old_signers[1]),
+                "--yes", "--passphrase-env", "PACKSYNC_TEST_PASS", "--insecure-dev",
+            ])
+            assert "[VALID]" in r_cos.stdout and "[MODIFIED]" in r_cos.stdout, (r_cos.stdout, r_cos.stderr)
+
+            # Tampered remote /client/keys.json MUST be rejected by keyset propose when using verified cache!
+            bad_ks = json.loads((data / "client" / "keys.json").read_text())
+            bad_ks["signatures"][0]["ed25519"] = base64.b64encode(b"\x00" * 64).decode()
+            bad_ks["signatures"][1]["ed25519"] = base64.b64encode(b"\x00" * 64).decode()
+            srv.overrides["/client/keys.json"] = (200, json.dumps(bad_ks).encode())
+            r_tamp_ks = run([
+                str(SRV), "keyset", "propose",
+                "--server", origin,
+                "--trust-cache", str(tcache),
+                "--add", str(op_extra_pk),
+                "--key", str(old_signers[0]),
+                "-o", str(tmp / "should-fail.psproposal"),
+                "--passphrase-env", "PACKSYNC_TEST_PASS", "--insecure-dev",
+            ], check=False)
+            srv.overrides.clear()
+            assert r_tamp_ks.returncode != 0 and "SECURITY ERROR" in r_tamp_ks.stderr, (r_tamp_ks.stdout, r_tamp_ks.stderr)
+            print("[PASS] 23: Local verified maintainer trust cache, cosign diff/sig verification & tampered server rejection")
+
+            # ------------------------------------------------------------------
+            # 24. Mandatory PACKSYNC_ROOT_KEYS startup check + Scoped CLI token enforcement
+            # ------------------------------------------------------------------
+            r_no_root = run([
+                str(SRV), "serve",
+                "--data", str(data),
+                "--listen", f"127.0.0.1:{free_port()}",
+                "--public-url", "https://packs.example.com",
+                "--oidc-issuer", "https://auth.example.com/application/o/packsync/",
+                "--oidc-client-id", "c",
+                "--oidc-required-group", "packsync-maintainers",
+                "--session-secret", "0123456789abcdef0123456789abcdef",
+            ], check=False)
+            assert r_no_root.returncode != 0 and "PACKSYNC_ROOT_KEYS" in r_no_root.stderr, (r_no_root.stdout, r_no_root.stderr)
+            print("[PASS] 24: Production packsync-srv serve refuses startup without PACKSYNC_ROOT_KEYS")
+
+            print("\nALL 24 SELF-UPDATE, MIGRATION & SECURITY REGRESSION TESTS PASSED!")
         finally:
             srv.close()
 

@@ -2,12 +2,14 @@ use crate::builder::{self, DraftPack};
 use crate::search;
 use crate::crypto::{HybridPublicKey, KEYSET_FORMAT, PublicKeyBundle, parse_public_keys_json, save_public_keys, verify_envelope, CTX_INDEX, CTX_MANIFEST};
 use crate::oidc::{
-    AuthIdentity, AuthManager, constant_time_eq, extract_cookie,
+    AuthIdentity, AuthManager, CLI_SCOPE_CLIENT_RELEASE, CLI_SCOPE_PACK_PUBLISH,
+    CLI_SCOPE_TRUST_ADMIN, constant_time_eq, extract_cookie,
 };
 use crate::publish::{ManifestPayload, read_existing_index, read_existing_manifest};
 use crate::packages::{INDEX_HTML_SCRIPT_CSP_HASH, escape_html, render_index_html};
 use crate::remote::{
-    PublishCommitRequest, apply_commit_request, apply_psbundle_file, preview_psbundle_file,
+    PublishCommitRequest, TrustPolicy, apply_commit_request_with_policy,
+    apply_psbundle_file_with_policy, preview_psbundle_file_with_policy,
 };
 use crate::storage::{AuditLogEntry, DRAFT_BLOBS_DIR, append_audit_log, decode_envelope_payload, dir_total_bytes, fsync_dir, gc_data_report};
 use crate::validate::{SHA256_RE, is_valid_pack_name, is_valid_variant_name};
@@ -36,6 +38,7 @@ const ADMIN_UI_HTML: &str = include_str!("admin_ui.html");
 const ADMIN_UI_JS: &str = include_str!("admin_ui.js");
 
 const MAX_BUNDLE_UPLOAD_BYTES: u64 = 2 * 1024 * 1024 * 1024; // 2 GiB
+const MAX_PROPOSAL_UPLOAD_BYTES: usize = 96 * 1024 * 1024; // 96 MiB (max 64 MiB base64 core JAR + JSON metadata)
 const MAX_BLOB_UPLOAD_BYTES: u64 = 512 * 1024 * 1024; // 512 MiB
 const MAX_DRAFT_UPLOAD_BYTES: u64 = 256 * 1024 * 1024; // 256 MiB
 const MAX_MRPACK_UPLOAD_BYTES: u64 = 1024 * 1024 * 1024; // 1 GiB
@@ -273,6 +276,7 @@ struct AppState {
     data_dir: PathBuf,
     auth: Option<Arc<AuthManager>>,
     trusted_keys: Arc<std::sync::RwLock<Vec<HybridPublicKey>>>,
+    active_keyset: Arc<std::sync::RwLock<Option<crate::client_trust::VerifiedKeyset>>>,
     pub_keys_path: Option<PathBuf>,
     pinned_root_path: Option<PathBuf>,
     public_origin: Option<String>,
@@ -512,25 +516,30 @@ impl AppState {
         self.trusted_keys.read().map(|g| g.clone()).unwrap_or_default()
     }
 
+    fn snapshot_active_keyset(&self) -> Option<crate::client_trust::VerifiedKeyset> {
+        self.active_keyset.read().ok().and_then(|g| g.clone())
+    }
+
     fn refresh_dynamic_keys_from_disk(&self) -> Result<bool, String> {
         let kp = crate::client_trust::keys_path(&self.data_dir);
         if !kp.is_file() {
             return Ok(false);
         }
-        let state = crate::client_trust::load_client_trust_state(
+        // Verify ONLY Root chain + keys.json (never deadlock on an older release.json when revoking keys!).
+        // Check expiry live at every request via VerifiedKeyset::check_not_expired().
+        let Some(ks) = crate::client_trust::load_verified_keyset_only(
             &self.data_dir,
             self.pinned_root_path.as_deref(),
             self.public_origin.as_deref(),
-            true,
+            false,
             self.insecure_dev,
-        )?;
-        let Some(ks) = state.keyset else {
+        )? else {
             return Ok(false);
         };
         let mut active: Vec<HybridPublicKey> = Vec::new();
-        for (entry, pk) in ks.keys {
+        for (entry, pk) in &ks.keys {
             if entry.has_role("pack") || entry.has_role("index") {
-                active.push(pk);
+                active.push(pk.clone());
             }
         }
         if active.is_empty() {
@@ -538,6 +547,9 @@ impl AppState {
         }
         if let Ok(mut guard) = self.trusted_keys.write() {
             *guard = active;
+        }
+        if let Ok(mut guard) = self.active_keyset.write() {
+            *guard = Some(ks);
         }
         Ok(true)
     }
@@ -943,6 +955,7 @@ async fn authenticate(
                 groups: sess.groups,
                 csrf_token: Some(sess.csrf_token),
                 via_cli_token: false,
+                cli_scope: None,
             });
         }
 
@@ -957,18 +970,56 @@ async fn authenticate(
     }
 }
 
-fn cli_token_allowed(method: &Method, path: &str) -> bool {
-    match (method, path) {
-        (&Method::GET, "/api/admin/me")
-        | (&Method::GET, "/api/admin/status")
-        | (&Method::GET, "/api/admin/client/status")
-        | (&Method::GET, "/api/admin/packs/search")
-        | (&Method::POST, "/api/admin/blobs/check")
-        | (&Method::POST, "/api/admin/publish")
-        | (&Method::POST, "/api/admin/client/proposal/preview")
-        | (&Method::POST, "/api/admin/client/proposal/apply") => true,
-        (&Method::PUT, p) if p.starts_with("/api/admin/blobs/") => true,
+fn cli_token_allowed(method: &Method, path: &str, scope: &str) -> bool {
+    match scope {
+        CLI_SCOPE_PACK_PUBLISH => match (method, path) {
+            (&Method::GET, "/api/admin/me")
+            | (&Method::GET, "/api/admin/status")
+            | (&Method::GET, "/api/admin/client/status")
+            | (&Method::GET, "/api/admin/packs/search")
+            | (&Method::POST, "/api/admin/blobs/check")
+            | (&Method::POST, "/api/admin/publish") => true,
+            (&Method::PUT, p) if p.starts_with("/api/admin/blobs/") => true,
+            _ => false,
+        },
+        CLI_SCOPE_CLIENT_RELEASE => match (method, path) {
+            (&Method::GET, "/api/admin/me")
+            | (&Method::GET, "/api/admin/status")
+            | (&Method::GET, "/api/admin/client/status")
+            | (&Method::POST, "/api/admin/blobs/check")
+            | (&Method::POST, "/api/admin/client/proposal/preview")
+            | (&Method::POST, "/api/admin/client/proposal/apply") => true,
+            (&Method::PUT, p) if p.starts_with("/api/admin/blobs/") => true,
+            _ => false,
+        },
+        CLI_SCOPE_TRUST_ADMIN => match (method, path) {
+            (&Method::GET, "/api/admin/me")
+            | (&Method::GET, "/api/admin/status")
+            | (&Method::GET, "/api/admin/client/status")
+            | (&Method::POST, "/api/admin/blobs/check")
+            | (&Method::POST, "/api/admin/client/proposal/preview")
+            | (&Method::POST, "/api/admin/client/proposal/apply") => true,
+            (&Method::PUT, p) if p.starts_with("/api/admin/blobs/") => true,
+            _ => false,
+        },
         _ => false,
+    }
+}
+
+fn cli_token_allows_proposal_kind(ident: &AuthIdentity, kind: &str) -> Result<(), String> {
+    if !ident.via_cli_token {
+        return Ok(());
+    }
+    let scope = ident.cli_scope.as_deref().unwrap_or(CLI_SCOPE_PACK_PUBLISH);
+    match (scope, kind) {
+        (CLI_SCOPE_CLIENT_RELEASE, "client") => Ok(()),
+        (CLI_SCOPE_TRUST_ADMIN, "root" | "keys" | "client") => Ok(()),
+        (CLI_SCOPE_CLIENT_RELEASE, other) => Err(format!(
+            "CLI token with scope '{scope}' cannot preview/apply '{other}' proposals (requires '{CLI_SCOPE_TRUST_ADMIN}' scope or OIDC /admin session)"
+        )),
+        _ => Err(format!(
+            "CLI token with scope '{scope}' is not permitted to access client/trust proposals"
+        )),
     }
 }
 
@@ -1026,11 +1077,14 @@ async fn admin_auth_middleware(
         Ok(v) => v,
         Err(r) => return r,
     };
-    if ident.via_cli_token && !cli_token_allowed(&method, &path) {
-        return json_error(
-            StatusCode::FORBIDDEN,
-            "CLI push tokens are scoped to blob upload, publish commit, and read-only status/search; use OIDC sign-in in /admin",
-        );
+    if ident.via_cli_token {
+        let scope = ident.cli_scope.as_deref().unwrap_or(CLI_SCOPE_PACK_PUBLISH);
+        if !cli_token_allowed(&method, &path, scope) {
+            return json_error(
+                StatusCode::FORBIDDEN,
+                format!("CLI token with scope '{scope}' is not authorized for {method} {path}"),
+            );
+        }
     }
     req.extensions_mut().insert((auth, ident));
     next.run(req).await
@@ -1365,7 +1419,15 @@ async fn api_status(
         auth.cfg.key_bindings.clone()
     };
 
-    let res = tokio::task::spawn_blocking(move || build_status_json(&data_dir, &keys, &bindings)).await;
+    let dynamic_keys_active = st.snapshot_active_keyset().is_some();
+    let res = tokio::task::spawn_blocking(move || {
+        let mut val = build_status_json(&data_dir, &keys, &bindings);
+        if let Some(obj) = val.as_object_mut() {
+            obj.insert("dynamic_keys_active".into(), json!(dynamic_keys_active));
+        }
+        val
+    })
+    .await;
     match res {
         Ok(val) => Json(val).into_response(),
         Err(_) => json_error(StatusCode::INTERNAL_SERVER_ERROR, "status failed"),
@@ -1681,11 +1743,16 @@ async fn api_bundle_preview(
         };
     let data_dir = st.data_dir.clone();
     let keys = st.snapshot_keys();
+    let active_ks = st.snapshot_active_keyset();
     let insecure_dev = st.insecure_dev;
 
     let res = tokio::task::spawn_blocking(move || {
         let _keep = (&streamed, bundle_permit);
-        preview_psbundle_file(&streamed.file.0, &data_dir, &keys, bound.as_deref(), insecure_dev)
+        let policy = match active_ks.as_ref() {
+            Some(ks) => TrustPolicy::Dynamic(ks),
+            None => TrustPolicy::Static(&keys),
+        };
+        preview_psbundle_file_with_policy(&streamed.file.0, &data_dir, &policy, bound.as_deref(), insecure_dev)
     })
     .await;
     match res {
@@ -1737,13 +1804,18 @@ async fn api_bundle_apply(
         };
     let data_dir = st.data_dir.clone();
     let keys = st.snapshot_keys();
+    let active_ks = st.snapshot_active_keyset();
     let user = ident.user.clone();
     let via = via_str.to_string();
     let insecure_dev = st.insecure_dev;
 
     let res = tokio::task::spawn_blocking(move || {
         let _keep = (&streamed, bundle_permit);
-        apply_psbundle_file(&streamed.file.0, &data_dir, &keys, bound.as_deref(), &user, &via, insecure_dev)
+        let policy = match active_ks.as_ref() {
+            Some(ks) => TrustPolicy::Dynamic(ks),
+            None => TrustPolicy::Static(&keys),
+        };
+        apply_psbundle_file_with_policy(&streamed.file.0, &data_dir, &policy, bound.as_deref(), &user, &via, insecure_dev)
     })
     .await;
     match res {
@@ -1801,12 +1873,17 @@ async fn api_publish_commit(
             return json_error(StatusCode::FORBIDDEN, e);
         }
     };
+    let active_ks = st.snapshot_active_keyset();
     let user = ident.user.clone();
     let via = via_str.to_string();
     let insecure_dev = st.insecure_dev;
 
     let res = tokio::task::spawn_blocking(move || {
-        apply_commit_request(req, &data_dir, &keys, bound.as_deref(), &user, &via, insecure_dev)
+        let policy = match active_ks.as_ref() {
+            Some(ks) => TrustPolicy::Dynamic(ks),
+            None => TrustPolicy::Static(&keys),
+        };
+        apply_commit_request_with_policy(req, &data_dir, &policy, bound.as_deref(), &user, &via, insecure_dev)
     })
     .await;
     match res {
@@ -1870,8 +1947,12 @@ async fn api_client_status(State(st): State<Arc<AppState>>) -> Response {
 
 async fn api_client_proposal_preview(
     State(st): State<Arc<AppState>>,
+    Extension((_auth, ident)): Extension<(Arc<AuthManager>, AuthIdentity)>,
     Json(prop): Json<crate::client_trust::ProposalFile>,
 ) -> Response {
+    if let Err(e) = cli_token_allows_proposal_kind(&ident, &prop.kind) {
+        return json_error(StatusCode::FORBIDDEN, e);
+    }
     let data_dir = st.data_dir.clone();
     let pinned = st.pinned_root_path.clone();
     let origin = st.public_origin.clone();
@@ -1898,6 +1979,15 @@ async fn api_client_proposal_apply(
     Extension((_auth, ident)): Extension<(Arc<AuthManager>, AuthIdentity)>,
     Json(prop): Json<crate::client_trust::ProposalFile>,
 ) -> Response {
+    if let Err(e) = cli_token_allows_proposal_kind(&ident, &prop.kind) {
+        return json_error(StatusCode::FORBIDDEN, e);
+    }
+    if ident.via_cli_token && prop.kind == "root" && st.pinned_root_path.is_none() {
+        return json_error(
+            StatusCode::FORBIDDEN,
+            "CLI tokens cannot bootstrap unpinned Root metadata; configure PACKSYNC_ROOT_KEYS first",
+        );
+    }
     let st_bg = Arc::clone(&st);
     let actor = ident.user.clone();
     let res = tokio::task::spawn_blocking(move || {
@@ -1910,7 +2000,9 @@ async fn api_client_proposal_apply(
             &actor,
         )?;
         if applied.kind == "keys" {
-            let _ = st_bg.refresh_dynamic_keys_from_disk();
+            st_bg.refresh_dynamic_keys_from_disk().map_err(|e| {
+                format!("committed keys.json, but failed to refresh in-memory server keyset: {e}")
+            })?;
         }
         Ok::<_, String>(applied)
     })
@@ -2061,6 +2153,8 @@ struct MintTokenReq {
     label: String,
     #[serde(default = "default_ttl")]
     ttl_mins: i64,
+    #[serde(default)]
+    scope: Option<String>,
 }
 fn default_ttl() -> i64 {
     15
@@ -2208,7 +2302,11 @@ async fn api_tokens_mint(
     let client_ip = st.client_ip(&headers, Some(peer.ip())).to_string();
     let user_log = ident.user.clone();
     let sub_log = ident.sub.clone();
-    let res = tokio::task::spawn_blocking(move || auth.mint_cli_token(&ident, req.label, req.ttl_mins)).await;
+    let validated_scope = match crate::oidc::normalize_cli_token_scope(req.scope.as_deref()) {
+        Ok(sc) => sc,
+        Err(e) => return json_error(StatusCode::BAD_REQUEST, e),
+    };
+    let res = tokio::task::spawn_blocking(move || auth.mint_cli_token_scoped(&ident, req.label, req.ttl_mins, Some(&validated_scope))).await;
     match res {
         Ok(Ok((token, info))) => {
             let actor = user_log.clone();
@@ -2221,6 +2319,7 @@ async fn api_tokens_mint(
                     "ip": client_ip,
                     "token_id": info.id,
                     "label": info.label,
+                    "scope": info.scope,
                     "expires_at": info.expires_at,
                 }),
             );
@@ -3224,6 +3323,7 @@ pub fn run_serve(cfg: ServeConfig) -> Result<(), String> {
             data_dir: cfg.data_dir.clone(),
             auth: cfg.auth,
             trusted_keys: Arc::new(std::sync::RwLock::new(cfg.trusted_keys)),
+            active_keyset: Arc::new(std::sync::RwLock::new(None)),
             pub_keys_path: cfg.pub_keys_path,
             pinned_root_path: cfg.pinned_root_path,
             public_origin: cfg.public_origin,
@@ -3275,9 +3375,13 @@ pub fn run_serve(cfg: ServeConfig) -> Result<(), String> {
             .route("/api/admin/bundle/apply", post(api_bundle_apply))
             .route("/api/admin/drafts/upload", post(api_draft_upload_file))
             .route("/api/admin/drafts/import-mrpack", post(api_draft_import_mrpack))
+            .layer(DefaultBodyLimit::max(MAX_BUNDLE_UPLOAD_BYTES as usize));
+
+        // JSON-buffered client/trust proposal routes capped tightly at 96 MiB (max 64 MiB base64 core JAR + JSON)
+        let proposal_routes = Router::new()
             .route("/api/admin/client/proposal/preview", post(api_client_proposal_preview))
             .route("/api/admin/client/proposal/apply", post(api_client_proposal_apply))
-            .layer(DefaultBodyLimit::max(MAX_BUNDLE_UPLOAD_BYTES as usize));
+            .layer(DefaultBodyLimit::max(MAX_PROPOSAL_UPLOAD_BYTES));
 
         // All authenticated admin API & logout routes share pre-body auth + CSRF + CLI token scope middleware
         let admin_api_routes = Router::new()
@@ -3314,6 +3418,7 @@ pub fn run_serve(cfg: ServeConfig) -> Result<(), String> {
             .route("/api/admin/drafts/{name}/files/search", get(api_draft_files_search))
             .route("/api/admin/drafts/{name}/export-unsigned", post(api_draft_export_unsigned))
             .merge(upload_routes)
+            .merge(proposal_routes)
             .route_layer(middleware::from_fn_with_state(
                 Arc::clone(&state),
                 admin_auth_middleware,

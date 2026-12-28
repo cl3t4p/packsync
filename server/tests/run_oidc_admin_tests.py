@@ -1670,6 +1670,78 @@ def main():
         exp_a = json.loads(exp_a_b)
         assert any(it["id"] == mt_id and it["status"] == "revoked" for it in exp_a["items"]), exp_a
 
+        # 14h. Scoped CLI tokens: pack-publish (default) blocked on client/trust proposals;
+        #      client-release allowed on kind="client" only; trust-admin allowed on root/keys/client.
+        print("[14h] Testing scoped CLI push tokens (pack-publish vs client-release vs trust-admin)...")
+        def mint_scoped(scope_name):
+            st_m, _, body_m = req_raw(
+                op_p, f"{base_p}/api/admin/tokens", method="POST",
+                data=json.dumps({"label": f"scope-{scope_name}", "ttl_mins": 10, "scope": scope_name}).encode(),
+                headers={"Content-Type": "application/json", "X-CSRF-Token": csrf_p},
+            )
+            assert st_m == 200, (st_m, body_m)
+            j = json.loads(body_m)
+            assert j["info"]["scope"] == scope_name, j
+            return j["token"]
+
+        tok_pack = mint_scoped("pack-publish")
+        tok_client = mint_scoped("client-release")
+        tok_trust = mint_scoped("trust-admin")
+
+        # Invalid scope rejected with 400
+        st_bad_sc, _, _ = req_raw(
+            op_p, f"{base_p}/api/admin/tokens", method="POST",
+            data=json.dumps({"label": "bad", "ttl_mins": 10, "scope": "superadmin"}).encode(),
+            headers={"Content-Type": "application/json", "X-CSRF-Token": csrf_p},
+        )
+        assert st_bad_sc == 400, st_bad_sc
+
+        dummy_client_prop = json.dumps({
+            "format": "packsync-proposal-v1", "kind": "client", "ctx": "packsync-client-v1",
+            "envelope": {"format": "packsync-signed-v1", "payload_b64": "e30=", "signatures": []},
+        }).encode()
+        dummy_keys_prop = json.dumps({
+            "format": "packsync-proposal-v1", "kind": "keys", "ctx": "packsync-keys-v1",
+            "envelope": {"format": "packsync-signed-v1", "payload_b64": "e30=", "signatures": []},
+        }).encode()
+
+        # pack-publish token MUST get 403 on /api/admin/client/proposal/preview
+        st_pp, _, _ = req_raw(
+            op_no_redir, f"{base_p}/api/admin/client/proposal/preview", method="POST",
+            data=dummy_client_prop,
+            headers={"Content-Type": "application/json", "Authorization": f"Bearer {tok_pack}"},
+        )
+        assert st_pp == 403, f"pack-publish must be 403 on proposal preview, got {st_pp}"
+
+        # client-release token MUST get 403 on kind="keys", and pass auth (400 validation) on kind="client"
+        st_cr_k, _, _ = req_raw(
+            op_no_redir, f"{base_p}/api/admin/client/proposal/preview", method="POST",
+            data=dummy_keys_prop,
+            headers={"Content-Type": "application/json", "Authorization": f"Bearer {tok_client}"},
+        )
+        assert st_cr_k == 403, f"client-release must be 403 on keys proposal, got {st_cr_k}"
+        st_cr_c, _, _ = req_raw(
+            op_no_redir, f"{base_p}/api/admin/client/proposal/preview", method="POST",
+            data=dummy_client_prop,
+            headers={"Content-Type": "application/json", "Authorization": f"Bearer {tok_client}"},
+        )
+        assert st_cr_c == 400, f"client-release should pass auth on client proposal (400 payload err), got {st_cr_c}"
+
+        # trust-admin token passes auth (400 validation) on kind="keys", and MUST get 403 on /api/admin/publish
+        st_ta_k, _, _ = req_raw(
+            op_no_redir, f"{base_p}/api/admin/client/proposal/preview", method="POST",
+            data=dummy_keys_prop,
+            headers={"Content-Type": "application/json", "Authorization": f"Bearer {tok_trust}"},
+        )
+        assert st_ta_k == 400, f"trust-admin should pass auth on keys proposal, got {st_ta_k}"
+        st_ta_pub, _, _ = req_raw(
+            op_no_redir, f"{base_p}/api/admin/publish", method="POST",
+            data=b"{}",
+            headers={"Content-Type": "application/json", "Authorization": f"Bearer {tok_trust}"},
+        )
+        assert st_ta_pub == 403, f"trust-admin must be 403 on /api/admin/publish, got {st_ta_pub}"
+
+
         # Graceful SIGTERM cleans leftover files in data/tmp/ (even while an SSE stream is open!)
         stale_tmp = data / "tmp" / ".sigterm-leftover"
         stale_tmp.parent.mkdir(parents=True, exist_ok=True)

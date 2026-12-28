@@ -12,7 +12,10 @@ import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
+import java.net.URI;
+import java.net.URLDecoder;
 import java.util.Locale;
+import java.util.zip.ZipFile;
 
 /**
  * Temporary 0-click Forge 1.20.1 client-only migration mod (Section 6.1 of SELF_UPDATE_SPEC.md).
@@ -101,7 +104,7 @@ public final class PacksyncMigrator {
     }
 
     private static void registerWindowsShutdownHook(Path gameDir, Path src, Path dst, String expectedSha) {
-        Path selfModJar = selfJar();
+        Path selfModJar = resolveSelfModJar(gameDir);
         String javaBin = ProcessHandle.current().info().command().orElse(null);
         if (selfModJar == null || javaBin == null || javaBin.isBlank()) {
             return;
@@ -193,7 +196,23 @@ public final class PacksyncMigrator {
         for (int i = 0; i + 1 < args.length; i++) {
             if ("--gameDir".equals(args[i])) return Path.of(args[i + 1]).toAbsolutePath().normalize();
         }
+        // Windows JDK 17+ returns Optional.empty() for ProcessHandle.info().arguments(); fall back to sun.java.command
+        String fromCmd = gameDirFromCommand(System.getProperty("sun.java.command", ""));
+        if (fromCmd != null) return Path.of(fromCmd).toAbsolutePath().normalize();
         return Path.of("").toAbsolutePath().normalize();
+    }
+
+    static String gameDirFromCommand(String cmd) {
+        if (cmd == null) return null;
+        int i = cmd.indexOf(" --gameDir ");
+        if (i < 0) return null;
+        String rest = cmd.substring(i + " --gameDir ".length());
+        int end = rest.indexOf(" --");
+        String dir = (end < 0 ? rest : rest.substring(0, end)).trim();
+        if (dir.length() >= 2 && dir.startsWith("\"") && dir.endsWith("\"")) {
+            dir = dir.substring(1, dir.length() - 1);
+        }
+        return dir.isEmpty() ? null : dir;
     }
 
     private static String readBakedSha256() {
@@ -206,12 +225,106 @@ public final class PacksyncMigrator {
         }
     }
 
-    private static Path selfJar() {
+    /**
+     * Resolves the physical JAR file path for {@code packsync-migrator.jar}, handling Forge 1.20.1
+     * {@code ModLauncher} / {@code SecureJarHandler} {@code union:} URIs, {@code jar:file:} URIs,
+     * standard {@code file:} URIs, and falling back to scanning {@code <gameDir>/mods/} if needed.
+     */
+    static Path resolveSelfModJar(Path gameDir) {
         try {
-            Path p = Path.of(PacksyncMigrator.class.getProtectionDomain().getCodeSource().getLocation().toURI());
-            return Files.isRegularFile(p) ? p.toAbsolutePath().normalize() : null;
-        } catch (Exception e) {
+            var cs = PacksyncMigrator.class.getProtectionDomain().getCodeSource();
+            if (cs != null && cs.getLocation() != null) {
+                Path parsed = parseCodeSourceUri(cs.getLocation().toURI());
+                if (parsed != null && Files.isRegularFile(parsed, LinkOption.NOFOLLOW_LINKS)) {
+                    return parsed.toAbsolutePath().normalize();
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        // Fallback: locate the migrator JAR directly inside <gameDir>/mods/
+        if (gameDir != null) {
+            Path modsDir = gameDir.toAbsolutePath().normalize().resolve("mods");
+            if (PathSafety.isSafeUnderRoot(gameDir, modsDir)
+                    && Files.isDirectory(modsDir, LinkOption.NOFOLLOW_LINKS)) {
+                Path direct = modsDir.resolve("packsync-migrator.jar");
+                if (PathSafety.isRegularNonSymlinkUnderRoot(gameDir, direct) && isMigratorJar(direct)) {
+                    return direct.toAbsolutePath().normalize();
+                }
+                try (DirectoryStream<Path> ds = Files.newDirectoryStream(modsDir, "*.jar")) {
+                    for (Path cand : ds) {
+                        if (PathSafety.isRegularNonSymlinkUnderRoot(gameDir, cand) && isMigratorJar(cand)) {
+                            return cand.toAbsolutePath().normalize();
+                        }
+                    }
+                } catch (IOException ignored) {
+                }
+            }
+        }
+        return null;
+    }
+
+    static Path parseCodeSourceUri(URI uri) {
+        if (uri == null) return null;
+        String scheme = uri.getScheme();
+        if (scheme == null) return null;
+        if ("file".equalsIgnoreCase(scheme)) {
+            try {
+                Path p = Path.of(uri);
+                return Files.isRegularFile(p) ? p.toAbsolutePath().normalize() : null;
+            } catch (Exception ignored) {
+                return null;
+            }
+        }
+        // Forge 1.20.1 ModLauncher uses union:/C:/.../mods/packsync-migrator.jar%23165!/
+        // or union:///home/.../mods/packsync-migrator.jar%23165!/ (or jar:file:/...!/).
+        String raw = uri.toString();
+        String pathPart = null;
+        if ("union".equalsIgnoreCase(scheme)) {
+            pathPart = raw.substring("union:".length());
+        } else if ("jar".equalsIgnoreCase(scheme) && raw.regionMatches(true, 0, "jar:file:", 0, 9)) {
+            pathPart = raw.substring("jar:file:".length());
+        }
+        if (pathPart == null) return null;
+        int bang = pathPart.indexOf("!/");
+        if (bang >= 0) pathPart = pathPart.substring(0, bang);
+        // Strip ModLauncher's %23<id> (URL-encoded '#<id>') or raw '#<id>' suffix
+        int encHash = pathPart.lastIndexOf("%23");
+        if (encHash >= 0) {
+            String suffix = pathPart.substring(encHash + 3);
+            if (!suffix.isEmpty() && suffix.chars().allMatch(Character::isDigit)) {
+                pathPart = pathPart.substring(0, encHash);
+            }
+        }
+        int rawHash = pathPart.lastIndexOf('#');
+        if (rawHash >= 0) {
+            String suffix = pathPart.substring(rawHash + 1);
+            if (!suffix.isEmpty() && suffix.chars().allMatch(Character::isDigit)) {
+                pathPart = pathPart.substring(0, rawHash);
+            }
+        }
+        // Strip leading '//' from union:///path or file:///path
+        while (pathPart.startsWith("//")) {
+            pathPart = pathPart.substring(1);
+        }
+        String decoded = URLDecoder.decode(pathPart, StandardCharsets.UTF_8);
+        // On Windows, URIs have a leading slash before drive letter: /C:/Users/... -> C:/Users/...
+        if (decoded.length() >= 3 && decoded.charAt(0) == '/'
+                && Character.isLetter(decoded.charAt(1)) && decoded.charAt(2) == ':') {
+            decoded = decoded.substring(1);
+        }
+        try {
+            return Path.of(decoded).toAbsolutePath().normalize();
+        } catch (Exception ignored) {
             return null;
+        }
+    }
+
+    private static boolean isMigratorJar(Path jar) {
+        try (ZipFile zf = new ZipFile(jar.toFile())) {
+            return zf.getEntry("com/cl3t4p/packsync/migrator/ReplaceHelper.class") != null
+                    && zf.getEntry("packsync-next.sha256") != null;
+        } catch (IOException e) {
+            return false;
         }
     }
 }

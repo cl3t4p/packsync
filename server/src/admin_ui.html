@@ -483,6 +483,13 @@
       </p>
       <div class="row-inline" style="margin-top:0.8rem">
         <input id="tokLabel" type="text" placeholder="Label (e.g. laptop-push)" value="cli-push">
+        <label class="muted">Scope:
+          <select id="tokScope" style="margin-left:0.35rem">
+            <option value="pack-publish" selected>pack-publish (packs &amp; blobs)</option>
+            <option value="client-release">client-release (packsync-core.jar proposals)</option>
+            <option value="trust-admin">trust-admin (Root / keys.json / client proposals)</option>
+          </select>
+        </label>
         <label class="muted">TTL (mins):
           <input id="tokTtl" type="number" min="5" max="60" value="15" style="width:76px;margin-left:0.35rem">
         </label>

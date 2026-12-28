@@ -598,12 +598,27 @@ pub fn verify_data_report_with_root(
         }
     }
 
+    // Load verified dynamic keyset (if present) so `verify --root-keys` verifies manifests & index with role/pack scope
+    let dynamic_keyset = crate::client_trust::load_verified_keyset_only(
+        data_dir,
+        pinned_root,
+        expected_origin,
+        true,
+        insecure_dev,
+    )
+    .ok()
+    .flatten();
+
     let mut parsed_index: Option<crate::publish::IndexPayload> = None;
     let index_path = data_dir.join("packs").join("index.json");
     if index_path.is_file() {
         match decode_envelope_payload(&index_path) {
             Ok((env, val)) => {
-                if let Some(keys) = trusted_keys
+                if let Some(ref ks) = dynamic_keyset {
+                    if let Err(e) = ks.verify_index_envelope(&env, None) {
+                        errors.push(format!("index.json signature INVALID (dynamic keys.json): {e}"));
+                    }
+                } else if let Some(keys) = trusted_keys
                     && let Err(e) = verify_envelope(&env, CTX_INDEX, keys)
                 {
                     errors.push(format!("index.json signature INVALID: {e}"));
@@ -652,7 +667,11 @@ pub fn verify_data_report_with_root(
     for (pack, variant, mf) in &manifests {
         match decode_envelope_payload(mf) {
             Ok((env, val)) => {
-                if let Some(keys) = trusted_keys
+                if let Some(ref ks) = dynamic_keyset {
+                    if let Err(e) = ks.verify_pack_manifest_envelope(&env, pack, None) {
+                        errors.push(format!("{pack}/{variant} signature INVALID (dynamic keys.json): {e}"));
+                    }
+                } else if let Some(keys) = trusted_keys
                     && let Err(e) = verify_envelope(&env, CTX_MANIFEST, keys)
                 {
                     errors.push(format!("{pack}/{variant} signature INVALID: {e}"));
@@ -777,7 +796,7 @@ pub fn verify_data_report_with_root(
         ok: errors.is_empty(),
         blobs_verified: blob_count,
         manifests_verified: manifests.len(),
-        signatures_checked: trusted_keys.is_some(),
+        signatures_checked: dynamic_keyset.is_some() || trusted_keys.is_some(),
         errors,
     })
 }

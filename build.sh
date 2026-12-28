@@ -7,11 +7,13 @@
 # --allow-no-keys is passed explicitly.
 set -e
 allow_no_keys=0
+allow_legacy_keys=0
 root_arg=""
 folder_arg=""
 while [ $# -gt 0 ]; do
     case "$1" in
         --allow-no-keys) allow_no_keys=1; shift ;;
+        --allow-legacy-keys) allow_legacy_keys=1; shift ;;
         --root)
             [ $# -ge 2 ] || { echo "missing value for --root" >&2; exit 2; }
             root_arg="$2"; shift 2 ;;
@@ -45,6 +47,9 @@ if [ -n "$root_abs" ]; then
 fi
 if [ "$allow_no_keys" -eq 1 ]; then
     set -- "$@" -PallowNoKeys=true
+fi
+if [ "$allow_legacy_keys" -eq 1 ]; then
+    set -- "$@" -PallowLegacyKeys=true
 fi
 
 ./gradlew "$@" clean shadowJar

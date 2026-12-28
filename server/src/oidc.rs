@@ -27,6 +27,21 @@ pub const HOST_OIDC_TX_COOKIE: &str = "__Host-packsync_oidc_tx";
 const DISCOVERY_CACHE_TTL: StdDuration = StdDuration::from_secs(3600);
 const JWKS_CACHE_TTL: StdDuration = StdDuration::from_secs(3600);
 const MAX_CONSUMED_OIDC_STATES: i64 = 10_000;
+pub const CLI_SCOPE_PACK_PUBLISH: &str = "pack-publish";
+pub const CLI_SCOPE_CLIENT_RELEASE: &str = "client-release";
+pub const CLI_SCOPE_TRUST_ADMIN: &str = "trust-admin";
+
+pub fn normalize_cli_token_scope(scope: Option<&str>) -> Result<String, String> {
+    match scope.map(str::trim).filter(|s| !s.is_empty()) {
+        None | Some(CLI_SCOPE_PACK_PUBLISH) => Ok(CLI_SCOPE_PACK_PUBLISH.to_string()),
+        Some(CLI_SCOPE_CLIENT_RELEASE) => Ok(CLI_SCOPE_CLIENT_RELEASE.to_string()),
+        Some(CLI_SCOPE_TRUST_ADMIN) => Ok(CLI_SCOPE_TRUST_ADMIN.to_string()),
+        Some(other) => Err(format!(
+            "invalid CLI token scope '{other}' (allowed: {CLI_SCOPE_PACK_PUBLISH}, {CLI_SCOPE_CLIENT_RELEASE}, {CLI_SCOPE_TRUST_ADMIN})"
+        )),
+    }
+}
+
 const MAX_ACTIVE_CLI_TOKENS_PER_USER: i64 = 20;
 const MAX_READ_POOL_CONNS: usize = 8;
 
@@ -112,6 +127,7 @@ pub struct AuthIdentity {
     pub groups: Vec<String>,
     pub csrf_token: Option<String>,
     pub via_cli_token: bool,
+    pub cli_scope: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -119,6 +135,7 @@ pub struct CliTokenView {
     pub id: String,
     pub user: String,
     pub label: String,
+    pub scope: String,
     pub created_at: String,
     pub expires_at: String,
     pub last_used_at: Option<String>,
@@ -129,6 +146,7 @@ pub struct CliTokenHistoryView {
     pub id: String,
     pub user: String,
     pub label: String,
+    pub scope: String,
     pub created_at: String,
     pub expires_at: String,
     pub revoked_at: Option<String>,
@@ -184,6 +202,7 @@ pub fn ensure_cli_tokens_migrations(conn: &Connection) -> Result<(), String> {
         ("sub", "ALTER TABLE cli_tokens ADD COLUMN sub TEXT"),
         ("revoked_at", "ALTER TABLE cli_tokens ADD COLUMN revoked_at INTEGER"),
         ("last_used_at", "ALTER TABLE cli_tokens ADD COLUMN last_used_at INTEGER"),
+        ("scope", "ALTER TABLE cli_tokens ADD COLUMN scope TEXT NOT NULL DEFAULT 'pack-publish'"),
     ] {
         if !existing.contains(col) {
             conn.execute(ddl, [])
@@ -242,6 +261,7 @@ impl AuthManager {
                  email       TEXT,
                  groups_json TEXT NOT NULL,
                  label       TEXT NOT NULL,
+                 scope       TEXT NOT NULL DEFAULT 'pack-publish',
                  created_at  INTEGER NOT NULL,
                  expires_at  INTEGER NOT NULL
              );
@@ -922,12 +942,24 @@ impl AuthManager {
             .unwrap_or(false)
     }
 
+    #[allow(dead_code)]
     pub fn mint_cli_token(
         &self,
         ident: &AuthIdentity,
         label: String,
         ttl_mins: i64,
     ) -> Result<(String, CliTokenView), String> {
+        self.mint_cli_token_scoped(ident, label, ttl_mins, None)
+    }
+
+    pub fn mint_cli_token_scoped(
+        &self,
+        ident: &AuthIdentity,
+        label: String,
+        ttl_mins: i64,
+        scope: Option<&str>,
+    ) -> Result<(String, CliTokenView), String> {
+        let scope_val = normalize_cli_token_scope(scope)?;
         let clamped = ttl_mins.clamp(5, 60);
         let raw_token = format!("pst_{}", random_b64url(32));
         let hash_bytes: [u8; 32] = Sha256::digest(raw_token.as_bytes()).into();
@@ -969,8 +1001,8 @@ impl AuthManager {
             ));
         }
         conn.execute(
-            "INSERT INTO cli_tokens (token_hash, id, sub, user, email, groups_json, label, created_at, expires_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            "INSERT INTO cli_tokens (token_hash, id, sub, user, email, groups_json, label, scope, created_at, expires_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
             params![
                 token_hash,
                 id,
@@ -979,6 +1011,7 @@ impl AuthManager {
                 ident.email,
                 groups_json,
                 clean_label,
+                scope_val,
                 now.timestamp(),
                 exp.timestamp()
             ],
@@ -989,6 +1022,7 @@ impl AuthManager {
             id,
             user: ident.user.clone(),
             label: clean_label,
+            scope: scope_val,
             created_at: now.to_rfc3339(),
             expires_at: exp.to_rfc3339(),
             last_used_at: None,
@@ -1002,10 +1036,10 @@ impl AuthManager {
         }
         let token_hash = hex::encode(Sha256::digest(bearer.as_bytes()));
         let now_ts = Utc::now().timestamp();
-        let row: Option<(Option<String>, String, Option<String>, String, i64, Option<i64>, Option<i64>)> = self
+        let row: Option<(Option<String>, String, Option<String>, String, String, i64, Option<i64>, Option<i64>)> = self
             .with_read_db(|conn| {
                 conn.query_row(
-                    "SELECT sub, user, email, groups_json, expires_at, revoked_at, last_used_at
+                    "SELECT sub, user, email, groups_json, COALESCE(scope, 'pack-publish'), expires_at, revoked_at, last_used_at
                      FROM cli_tokens WHERE token_hash = ?1",
                     params![token_hash],
                     |r| {
@@ -1017,6 +1051,7 @@ impl AuthManager {
                             r.get(4)?,
                             r.get(5)?,
                             r.get(6)?,
+                            r.get(7)?,
                         ))
                     },
                 )
@@ -1024,7 +1059,7 @@ impl AuthManager {
                 .map_err(|e| e.to_string())
             })
             .ok()?;
-        let (sub, user, email, groups_json, expires_at, revoked_at, last_used_at) = row?;
+        let (sub, user, email, groups_json, scope, expires_at, revoked_at, last_used_at) = row?;
         if revoked_at.is_some() || expires_at <= now_ts {
             return None;
         }
@@ -1050,6 +1085,7 @@ impl AuthManager {
             groups,
             csrf_token: None,
             via_cli_token: true,
+            cli_scope: Some(scope),
         })
     }
 
@@ -1064,13 +1100,14 @@ impl AuthManager {
         let now_ts = Utc::now().timestamp();
         self.with_read_db(|conn| {
             let map_row = |r: &rusqlite::Row<'_>| -> rusqlite::Result<CliTokenView> {
-                let created_ts: i64 = r.get(3)?;
-                let expires_ts: i64 = r.get(4)?;
-                let last_used_ts: Option<i64> = r.get(5)?;
+                let created_ts: i64 = r.get(4)?;
+                let expires_ts: i64 = r.get(5)?;
+                let last_used_ts: Option<i64> = r.get(6)?;
                 Ok(CliTokenView {
                     id: r.get(0)?,
                     user: r.get(1)?,
                     label: r.get(2)?,
+                    scope: r.get(3)?,
                     created_at: Self::fmt_ts(created_ts),
                     expires_at: Self::fmt_ts(expires_ts),
                     last_used_at: last_used_ts.map(Self::fmt_ts),
@@ -1079,7 +1116,7 @@ impl AuthManager {
             if let Some(sub) = for_sub.filter(|s| !s.is_empty()) {
                 let mut stmt = conn
                     .prepare(
-                        "SELECT id, user, label, created_at, expires_at, last_used_at
+                        "SELECT id, user, label, COALESCE(scope, 'pack-publish'), created_at, expires_at, last_used_at
                          FROM cli_tokens
                          WHERE (sub = ?1 OR (sub IS NULL AND user = ?2))
                            AND expires_at > ?3 AND revoked_at IS NULL
@@ -1093,7 +1130,7 @@ impl AuthManager {
             } else {
                 let mut stmt = conn
                     .prepare(
-                        "SELECT id, user, label, created_at, expires_at, last_used_at
+                        "SELECT id, user, label, COALESCE(scope, 'pack-publish'), created_at, expires_at, last_used_at
                          FROM cli_tokens
                          WHERE sub IS NULL AND user = ?1
                            AND expires_at > ?2 AND revoked_at IS NULL
@@ -1185,10 +1222,10 @@ impl AuthManager {
             let offset = (clamped_page - 1) as i64 * per_page as i64;
 
             let map_row = |r: &rusqlite::Row<'_>| -> rusqlite::Result<CliTokenHistoryView> {
-                let created_ts: i64 = r.get(3)?;
-                let expires_ts: i64 = r.get(4)?;
-                let revoked_ts: Option<i64> = r.get(5)?;
-                let last_used_ts: Option<i64> = r.get(6)?;
+                let created_ts: i64 = r.get(4)?;
+                let expires_ts: i64 = r.get(5)?;
+                let revoked_ts: Option<i64> = r.get(6)?;
+                let last_used_ts: Option<i64> = r.get(7)?;
                 let status = if revoked_ts.is_some() {
                     "revoked".to_string()
                 } else {
@@ -1198,6 +1235,7 @@ impl AuthManager {
                     id: r.get(0)?,
                     user: r.get(1)?,
                     label: r.get(2)?,
+                    scope: r.get(3)?,
                     created_at: Self::fmt_ts(created_ts),
                     expires_at: Self::fmt_ts(expires_ts),
                     revoked_at: revoked_ts.map(Self::fmt_ts),
@@ -1209,7 +1247,7 @@ impl AuthManager {
             let items: Vec<CliTokenHistoryView> = if filter_all {
                 let mut stmt = conn
                     .prepare(
-                        "SELECT id, user, label, created_at, expires_at, revoked_at, last_used_at
+                        "SELECT id, user, label, COALESCE(scope, 'pack-publish'), created_at, expires_at, revoked_at, last_used_at
                          FROM cli_tokens
                          WHERE revoked_at IS NOT NULL OR expires_at <= ?1
                          ORDER BY COALESCE(revoked_at, expires_at) DESC, created_at DESC
@@ -1223,7 +1261,7 @@ impl AuthManager {
             } else {
                 let mut stmt = conn
                     .prepare(
-                        "SELECT id, user, label, created_at, expires_at, revoked_at, last_used_at
+                        "SELECT id, user, label, COALESCE(scope, 'pack-publish'), created_at, expires_at, revoked_at, last_used_at
                          FROM cli_tokens
                          WHERE user = ?1 COLLATE NOCASE
                            AND (revoked_at IS NOT NULL OR expires_at <= ?2)
@@ -1486,6 +1524,7 @@ mod tests {
             groups: vec!["maintainers".into()],
             csrf_token: None,
             via_cli_token: false,
+            cli_scope: None,
         };
         assert_eq!(
             mgr.bound_key_for_identity(&alice),
@@ -1501,6 +1540,7 @@ mod tests {
             groups: vec!["maintainers".into()],
             csrf_token: None,
             via_cli_token: false,
+            cli_scope: None,
         };
         assert_eq!(mgr.bound_key_for_identity(&spoof), None);
         assert!(mgr.required_key_for_identity(&spoof).is_err());
@@ -1514,6 +1554,7 @@ mod tests {
             groups: vec!["maintainers".into()],
             csrf_token: None,
             via_cli_token: false,
+            cli_scope: None,
         };
         assert_eq!(
             mgr.bound_key_for_identity(&bob),
@@ -1597,6 +1638,7 @@ mod tests {
             groups: vec!["maintainers".into()],
             csrf_token: Some("c1".into()),
             via_cli_token: false,
+            cli_scope: None,
         };
         for i in 0..MAX_ACTIVE_CLI_TOKENS_PER_USER {
             mgr.mint_cli_token(&alice, format!("t-{i}"), 15).unwrap();
@@ -1646,6 +1688,7 @@ mod tests {
             groups: vec!["maintainers".into()],
             csrf_token: Some("c1".into()),
             via_cli_token: false,
+            cli_scope: None,
         };
         let bob = AuthIdentity {
             sid: Some("s2".into()),
@@ -1655,6 +1698,7 @@ mod tests {
             groups: vec!["maintainers".into()],
             csrf_token: Some("c2".into()),
             via_cli_token: false,
+            cli_scope: None,
         };
 
         let (raw1, t1) = mgr.mint_cli_token(&alice, "a-revoked".into(), 15).unwrap();
@@ -1731,6 +1775,7 @@ mod tests {
             groups: vec!["maintainers".into()],
             csrf_token: Some("c1".into()),
             via_cli_token: false,
+            cli_scope: None,
         };
         let (_r1, old_tok) = mgr.mint_cli_token(&alice, "very-old".into(), 15).unwrap();
         let (_r2, recent_tok) = mgr.mint_cli_token(&alice, "recent-exp".into(), 15).unwrap();

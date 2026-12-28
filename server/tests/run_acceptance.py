@@ -568,11 +568,11 @@ def main():
         cfg_dir = tmp / "baked-cfg"
         cfg_dir.mkdir()
         shutil.copy2(pub_b, cfg_dir / "packsync-keys.json")
-        run([str(REPO / "build.sh"), str(cfg_dir)], cwd=REPO)
+        run([str(REPO / "build.sh"), "--allow-legacy-keys", str(cfg_dir)], cwd=REPO)
         baked_jar = tmp / "packsync-baked.jar"
         shutil.copy2(JAR, baked_jar)
         # Rebuild clean jar without test keys baked in afterwards
-        run([str(REPO / "build.sh")], cwd=REPO)
+        run([str(REPO / "build.sh"), "--allow-no-keys"], cwd=REPO)
         r_baked = sync_client(full_url, tmp / "game_baked", keys=None, jar=baked_jar)
         assert "0 failed" in r_baked.stdout, r_baked.stdout
 

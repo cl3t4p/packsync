@@ -41,25 +41,38 @@ val rootFile = when {
     else -> null
 }
 
-val keysProp = installer.getProperty("keys")?.trim()?.takeIf { it.isNotEmpty() }
-val keysFile = when {
-    keysProp != null -> packDir.resolve(keysProp).also {
-        if (!it.isFile) throw GradleException("$packConfig: keys file '$it' not found")
-    }
-    defaultKeys.isFile -> defaultKeys
-    else -> null
-}
-
 val allowNoKeys = providers.gradleProperty("allowNoKeys").orNull
     ?.let { it.equals("true", ignoreCase = true) || it == "1" } ?: false
+val allowLegacyKeys = providers.gradleProperty("allowLegacyKeys").orNull
+    ?.let { it.equals("true", ignoreCase = true) || it == "1" } ?: false
 
-if (rootFile == null && keysFile == null) {
-    if (allowNoKeys) {
-        logger.warn("WARNING: building packsync.jar WITHOUT embedded packsync-root.json or packsync-keys.json (-PallowNoKeys=true)")
+val keysProp = installer.getProperty("keys")?.trim()?.takeIf { it.isNotEmpty() }
+// Legacy static packsync-keys.json is deprecated and NEVER embedded when packsync-root.json is present
+// (prevents 404 downgrade attacks back to revoked legacy keys).
+val keysFile = if (rootFile != null) {
+    null
+} else if (allowLegacyKeys) {
+    when {
+        keysProp != null -> packDir.resolve(keysProp).also {
+            if (!it.isFile) throw GradleException("$packConfig: keys file '$it' not found")
+        }
+        defaultKeys.isFile -> defaultKeys
+        else -> null
+    }
+} else {
+    null
+}
+
+if (rootFile == null) {
+    if (allowLegacyKeys && keysFile != null) {
+        logger.warn("WARNING: building DEPRECATED legacy packsync.jar with packsync-keys.json only (no packsync-root.json; self-updates disabled)")
+    } else if (allowNoKeys) {
+        logger.warn("WARNING: building packsync.jar WITHOUT embedded packsync-root.json (-PallowNoKeys=true; dev/test use only)")
     } else {
         throw GradleException(
-            "Neither packsync-root.json nor packsync-keys.json found in $packDir. " +
-                "Initialize root keys with 'packsync-srv root init', place packsync-root.json/packsync-keys.json in $packDir, or pass -PallowNoKeys=true."
+            "packsync-root.json not found in $packDir (and -Proot=<file> not specified). " +
+                "Self-update Root trust is mandatory for packsync.jar: initialize Root v1 with 'packsync-srv root init', " +
+                "pass '--root <packsync-root.json>' (or place packsync-root.json in $packDir), or pass '--allow-no-keys' for dev/test builds."
         )
     }
 }
