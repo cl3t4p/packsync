@@ -831,6 +831,8 @@ def main():
         st, _, _ = req_raw(op_anon, f"{base}/api/admin/blobs/check", method="POST", data=b'{"hashes":[]}', headers=cli_hdr)
         assert st == 200, st
         for forbidden_method, forbidden_path, payload in [
+            ("GET", "/admin", None),
+            ("GET", "/admin/app.js", None),
             ("GET", "/api/admin/download/packsync-srv", None),
             ("POST", "/api/admin/gc", b'{"grace_secs":3600,"dry_run":true}'),
             ("GET", "/api/admin/drafts", None),

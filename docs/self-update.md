@@ -179,6 +179,8 @@ Pack manifests (`schema: 2`) may include two optional integer fields:
 
 If the running core's verified `keys_revision` or `client_revision` is lower than what the signed manifest demands, the core raises `SecurityViolationException` and aborts launch. This defeats a compromised server trying to return `404` or a stale cached `/client/release.json` to suppress a security patch.
 
+> **Operational note (offline key revocation window):** When `/client/keys.json` is unreachable (`IOException`), existing clients continue using their cached `keys.json` until its mandatory `expires` timestamp (recommended 90–180 days). Following any emergency operational key revocation, bump `min_keys_revision` on active pack manifests so clients cannot be kept on pre-revocation keys by a network attacker dropping `/client/keys.json`.
+
 ---
 
 ## 4. Client Architecture (Bootstrap + Updatable Core With Dual Bouncy Castle)

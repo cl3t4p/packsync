@@ -50,10 +50,16 @@ pub fn fsync_dir(dir: &Path) -> Result<(), String> {
         .map_err(|e| format!("fsync dir {}: {e}", dir.display()))
 }
 
+fn parent_dir_or_dot(dest: &Path) -> Result<&Path, String> {
+    match dest.parent() {
+        Some(p) if p.as_os_str().is_empty() => Ok(Path::new(".")),
+        Some(p) => Ok(p),
+        None => Err(format!("destination {} has no parent", dest.display())),
+    }
+}
+
 pub fn atomic_write_bytes(dest: &Path, bytes: &[u8]) -> Result<(), String> {
-    let parent = dest
-        .parent()
-        .ok_or_else(|| format!("destination {} has no parent", dest.display()))?;
+    let parent = parent_dir_or_dot(dest)?;
     fs::create_dir_all(parent)
         .map_err(|e| format!("create dir {}: {e}", parent.display()))?;
     let mut tmp = tempfile::Builder::new()
@@ -80,9 +86,7 @@ pub fn set_mode_0600(path: &Path) {
 }
 
 pub fn atomic_write_bytes_private(dest: &Path, bytes: &[u8]) -> Result<(), String> {
-    let parent = dest
-        .parent()
-        .ok_or_else(|| format!("destination {} has no parent", dest.display()))?;
+    let parent = parent_dir_or_dot(dest)?;
     fs::create_dir_all(parent)
         .map_err(|e| format!("create dir {}: {e}", parent.display()))?;
     let mut tmp = tempfile::Builder::new()
@@ -1272,5 +1276,13 @@ mod tests {
         assert_eq!(mode, 0o600);
         let mode1 = fs::metadata(dir.path().join("publish.log.1")).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode1, 0o600);
+    }
+
+    #[test]
+    fn parent_dir_or_dot_handles_bare_filename() {
+        assert_eq!(parent_dir_or_dot(Path::new("key.pub.json")).unwrap(), Path::new("."));
+        assert_eq!(parent_dir_or_dot(Path::new("./key.pub.json")).unwrap(), Path::new("."));
+        assert_eq!(parent_dir_or_dot(Path::new("dir/key.pub.json")).unwrap(), Path::new("dir"));
+        assert!(parent_dir_or_dot(Path::new("/")).is_err());
     }
 }

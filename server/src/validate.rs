@@ -130,6 +130,35 @@ pub fn check_path(p: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Rejects manifests or drafts where one path is both a file and a parent directory of another
+/// (case-insensitively, mirroring the client's `Sync.parseEntries` check).
+pub fn check_path_prefix_collisions<'a, I>(paths: I) -> Result<(), String>
+where
+    I: IntoIterator<Item = &'a str>,
+{
+    let mut all_paths: Vec<&'a str> = Vec::new();
+    let mut lower_set: HashSet<String> = HashSet::new();
+    for p in paths {
+        all_paths.push(p);
+        lower_set.insert(p.to_ascii_lowercase());
+    }
+    for p in all_paths {
+        let lower = p.to_ascii_lowercase();
+        let bytes = lower.as_bytes();
+        let mut i = bytes.len();
+        while i > 0 {
+            i -= 1;
+            if bytes[i] == b'/' && i > 0 && lower_set.contains(&lower[..i]) {
+                return Err(format!(
+                    "'{}' is both a file and a parent folder (collides with '{p}')",
+                    &p[..i]
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Validates a `clean` folder entry (same relative path rules, must not be empty).
 pub fn check_clean_dir(d: &str) -> Result<(), String> {
     check_path(d)
@@ -403,6 +432,8 @@ pub fn build_variant(
             return Err(format!("[{variant_name}] duplicate path '{p}'"));
         }
     }
+    check_path_prefix_collisions(files.values().map(|(p, _)| p.as_str()))
+        .map_err(|e| format!("[{variant_name}] {e}"))?;
     if files.is_empty() && !v.clean.is_empty() {
         return Err(format!(
             "[{variant_name}] variant has 0 files but \"clean\" is set ({:?}), which the client rejects",
@@ -495,6 +526,14 @@ mod tests {
         assert!(check_path("mods/del\x7f.jar").is_err());
         assert!(check_path("mods/csi\u{009b}2J.jar").is_err());
         assert!(check_path("mods/bidi\u{202e}jar.exe").is_err());
+    }
+
+    #[test]
+    fn prefix_collision_rejected_case_insensitively() {
+        assert!(check_path_prefix_collisions(["config/a.json", "config/b/c.json"]).is_ok());
+        assert!(check_path_prefix_collisions(["config/foo", "config/foo/bar.json"]).is_err());
+        assert!(check_path_prefix_collisions(["CONFIG/FOO", "config/foo/sub/bar.json"]).is_err());
+        assert!(check_path_prefix_collisions(["config/foo", "config/foobar/baz.json"]).is_ok());
     }
 
     #[test]

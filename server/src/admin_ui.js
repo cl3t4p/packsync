@@ -309,10 +309,15 @@ async function loadAll() {
     bp.dataset.copy = ME.bound_key_id;
     bp.dataset.copyLabel = 'Copied Bound Key ID ' + ME.bound_key_id.slice(0, 12) + '…';
   }
-  const dlBtn = document.getElementById('downloadCliBtn');
-  if (dlBtn && ME.server_binary) {
+  if (ME.server_binary) {
     const sb = ME.server_binary;
-    dlBtn.title = `Download packsync-srv v${sb.version} (${sb.os}/${sb.arch}) directly from this server`;
+    const osLabel = sb.os === 'linux' ? 'Linux' : sb.os;
+    const label = `Download packsync-srv (${osLabel} ${sb.arch})`;
+    const tip = `Download packsync-srv v${sb.version} (${osLabel} ${sb.arch} binary only; other OSes should build from source)`;
+    document.querySelectorAll('[data-dl-cli]').forEach(btn => {
+      btn.textContent = label;
+      btn.title = tip;
+    });
   }
   const base = ME.public_base_url || location.origin;
   document.getElementById('cmdBundle').textContent =

@@ -288,6 +288,7 @@ fn validate_draft_basic(draft: &DraftPack, insecure_dev: bool) -> Result<(), Str
             return Err(format!("Duplicate file path '{}'", f.path));
         }
     }
+    crate::validate::check_path_prefix_collisions(draft.files.iter().map(|f| f.path.as_str()))?;
     for (vn, v) in &draft.variants {
         if !is_valid_variant_name(vn) {
             return Err(format!("Invalid variant name '{vn}'"));
@@ -304,6 +305,11 @@ fn validate_draft_basic(draft: &DraftPack, insecure_dev: bool) -> Result<(), Str
                     .map_err(|e| format!("[{vn}] invalid overlay url for '{}': {e}", ov.path))?;
             }
         }
+        crate::validate::check_path_prefix_collisions(
+            draft.files.iter().map(|f| f.path.as_str())
+                .chain(v.overlays.iter().map(|o| o.path.as_str())),
+        )
+        .map_err(|e| format!("[{vn}] {e}"))?;
         if let Some(ref vc) = v.clean {
             for c in vc {
                 check_path(c).map_err(|e| format!("[{vn}] invalid clean folder '{c}': {e}"))?;
@@ -488,7 +494,11 @@ fn resolve_mrpack_cdn_file(
     expected_sha512: String,
     expected_size: Option<u64>,
     env_tag: Option<String>,
+    cancel: &std::sync::atomic::AtomicBool,
 ) -> Result<DraftFile, String> {
+    if cancel.load(std::sync::atomic::Ordering::Acquire) {
+        return Err("import cancelled by client disconnect".into());
+    }
     if !is_modrinth_cdn_url(&cdn_url) {
         return Err(format!("non-Modrinth CDN URL '{cdn_url}'"));
     }
@@ -508,6 +518,9 @@ fn resolve_mrpack_cdn_file(
     let mut buf = [0u8; 64 * 1024];
     let mut size = 0u64;
     loop {
+        if cancel.load(std::sync::atomic::Ordering::Acquire) {
+            return Err("import cancelled by client disconnect".into());
+        }
         let n = reader
             .read(&mut buf)
             .map_err(|e| format!("read {path}: {e}"))?;
@@ -585,12 +598,38 @@ pub fn import_mrpack_file_to_draft(
     )
 }
 
+#[allow(dead_code)]
 pub fn import_mrpack_file_to_draft_with_progress<F>(
     mrpack_path: &Path,
     data_dir: &Path,
     name_override: Option<&str>,
     max_draft_blob_bytes: u64,
     draft_quota_lock: &std::sync::Mutex<()>,
+    on_progress: F,
+) -> Result<MrpackImportResult, String>
+where
+    F: Fn(MrpackProgressEvent) + Sync,
+{
+    let never_cancel = std::sync::atomic::AtomicBool::new(false);
+    import_mrpack_file_to_draft_with_limits(
+        mrpack_path,
+        data_dir,
+        name_override,
+        max_draft_blob_bytes,
+        MAX_MRPACK_TOTAL_OVERRIDE_BYTES,
+        draft_quota_lock,
+        &never_cancel,
+        on_progress,
+    )
+}
+
+pub fn import_mrpack_file_to_draft_with_progress_and_cancel<F>(
+    mrpack_path: &Path,
+    data_dir: &Path,
+    name_override: Option<&str>,
+    max_draft_blob_bytes: u64,
+    draft_quota_lock: &std::sync::Mutex<()>,
+    cancel: &std::sync::atomic::AtomicBool,
     on_progress: F,
 ) -> Result<MrpackImportResult, String>
 where
@@ -603,6 +642,7 @@ where
         max_draft_blob_bytes,
         MAX_MRPACK_TOTAL_OVERRIDE_BYTES,
         draft_quota_lock,
+        cancel,
         on_progress,
     )
 }
@@ -614,11 +654,15 @@ fn import_mrpack_file_to_draft_with_limits<F>(
     max_draft_blob_bytes: u64,
     max_total_override_bytes: u64,
     draft_quota_lock: &std::sync::Mutex<()>,
+    cancel: &std::sync::atomic::AtomicBool,
     on_progress: F,
 ) -> Result<MrpackImportResult, String>
 where
     F: Fn(MrpackProgressEvent) + Sync,
 {
+    if cancel.load(std::sync::atomic::Ordering::Acquire) {
+        return Err("import cancelled by client disconnect".into());
+    }
     on_progress(MrpackProgressEvent::Stage {
         stage: "parsing".into(),
         message: "Reading modrinth.index.json…".into(),
@@ -781,8 +825,11 @@ where
             cdn_jobs
                 .into_par_iter()
                 .map(|(path, url, sha512, sz, env)| {
+                    if cancel.load(std::sync::atomic::Ordering::Acquire) {
+                        return (path, Err("import cancelled by client disconnect".into()));
+                    }
                     let p_clone = path.clone();
-                    let res = resolve_mrpack_cdn_file(path, url, sha512, sz, env);
+                    let res = resolve_mrpack_cdn_file(path, url, sha512, sz, env, cancel);
                     let done = done_cdn.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
                     on_progress(MrpackProgressEvent::Progress {
                         stage: "modrinth".into(),
@@ -794,6 +841,9 @@ where
                 })
                 .collect()
         });
+        if cancel.load(std::sync::atomic::Ordering::Acquire) {
+            return Err("import cancelled by client disconnect".into());
+        }
         for (path, res) in results {
             match res {
                 Ok(df) => {
@@ -847,6 +897,9 @@ where
     let mut override_files = 0usize;
     let mut total_override_uncompressed = 0u64;
     for (ov_idx, (_, rel_path, zip_idx)) in override_entries.into_iter().enumerate() {
+        if cancel.load(std::sync::atomic::Ordering::Acquire) {
+            return Err("import cancelled by client disconnect".into());
+        }
         if rel_path.eq_ignore_ascii_case("packsync.jar")
             || rel_path.eq_ignore_ascii_case("PACKSYNC-README.txt")
             || rel_path.to_ascii_lowercase().starts_with(".packsync/")
@@ -871,6 +924,9 @@ where
         let mut buf = [0u8; 64 * 1024];
         let mut size = 0u64;
         loop {
+            if cancel.load(std::sync::atomic::Ordering::Acquire) {
+                return Err("import cancelled by client disconnect".into());
+            }
             let n = entry
                 .read(&mut buf)
                 .map_err(|e| format!("read override '{rel_path}': {e}"))?;
@@ -3359,6 +3415,7 @@ mod tests {
         }
         let ql = std::sync::Mutex::new(());
         // 20 * 64 KiB = 1280 KiB > 512 KiB cumulative cap, even though unique blob size is only 64 KiB
+        let cancel = std::sync::atomic::AtomicBool::new(false);
         let err = import_mrpack_file_to_draft_with_limits(
             &mr_path,
             &data_dir,
@@ -3366,9 +3423,88 @@ mod tests {
             10 * 1024 * 1024,
             512 * 1024,
             &ql,
+            &cancel,
             |_| {},
         )
         .unwrap_err();
         assert!(err.contains("total decompressed size"), "got: {err}");
+    }
+
+    #[test]
+    fn mrpack_import_honors_cancel_flag() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().join("data");
+        let mr_path = dir.path().join("cancel.mrpack");
+        let idx = serde_json::json!({
+            "formatVersion": 1,
+            "game": "minecraft",
+            "name": "CancelTest",
+            "dependencies": { "minecraft": "1.20.1", "forge": "47.4.28" },
+            "files": []
+        });
+        {
+            let f = File::create(&mr_path).unwrap();
+            let mut zw = ZipWriter::new(f);
+            let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+            zw.start_file("modrinth.index.json", opts).unwrap();
+            zw.write_all(serde_json::to_string(&idx).unwrap().as_bytes()).unwrap();
+            zw.start_file("overrides/config/a.txt", opts).unwrap();
+            zw.write_all(b"hello").unwrap();
+            zw.finish().unwrap();
+        }
+        let ql = std::sync::Mutex::new(());
+        let cancel = std::sync::atomic::AtomicBool::new(true);
+        let err = import_mrpack_file_to_draft_with_progress_and_cancel(
+            &mr_path,
+            &data_dir,
+            None,
+            10 * 1024 * 1024,
+            &ql,
+            &cancel,
+            |_| {},
+        )
+        .unwrap_err();
+        assert!(err.contains("cancelled"), "got: {err}");
+    }
+
+    #[test]
+    fn draft_rejects_file_folder_prefix_collision() {
+        let mut variants = BTreeMap::new();
+        variants.insert("full".to_string(), DraftVariant::default());
+        let draft = DraftPack {
+            name: "demo".into(),
+            minecraft: Some("1.20.1".into()),
+            loader: Some("forge 47.4.28".into()),
+            description: None,
+            clean: vec!["mods".into()],
+            expires_days: None,
+            files: vec![
+                DraftFile {
+                    path: "config/foo".into(),
+                    sha256: "a".repeat(64),
+                    size: 5,
+                    url: None,
+                    source: "custom".into(),
+                    title: None,
+                    modrinth_project_id: None,
+                    modrinth_version_id: None,
+                    environment: None,
+                },
+                DraftFile {
+                    path: "CONFIG/FOO/bar.json".into(),
+                    sha256: "b".repeat(64),
+                    size: 6,
+                    url: None,
+                    source: "custom".into(),
+                    title: None,
+                    modrinth_project_id: None,
+                    modrinth_version_id: None,
+                    environment: None,
+                },
+            ],
+            variants,
+        };
+        let err = validate_draft_basic(&draft, false).unwrap_err();
+        assert!(err.contains("both a file and a parent folder"), "got: {err}");
     }
 }

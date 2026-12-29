@@ -61,7 +61,8 @@ Full user-facing documentation lives in [`docs/`](docs/):
 - [**Player Client & Installer**](docs/client.md) — Installing packs, pre-launch sync, client CLI, JVM options, custom/offline builds, and the Forge 1.20.1 migration mod.
 - [**Server, Protocol & CLI Reference**](docs/server.md) — HTTP contract, `packsync-signed-v1` & TUF-lite trust model, `pack.json` schema, storage layout, and full `packsync-srv` CLI reference.
 - [**Admin Web UI & Pack Builder**](docs/admin-ui.md) — Visual Pack Builder, live diff view, upload progress, Modrinth browser, `.mrpack`/`.psbundle`/`.psproposal` workflows, CLI tokens, and downloading `packsync-srv`.
-- [**Production Deployment & Operations**](docs/deployment.md) — Authentik OIDC setup, Docker Compose hardening, Nginx & Caddy configs, multi-maintainer onboarding, key rotation, and offboarding.
+- [**Complete Setup & Migration Guide**](docs/setup-guide.md) — Step-by-step walkthrough (with example values) from offline 2-of-3 Root/keyset ceremony through hardened Docker/Nginx deployment, maintainer onboarding, and 0-click player migration.
+- [**Production Deployment & Operations**](docs/deployment.md) — Authentik OIDC reference, Docker Compose hardening, Nginx & Caddy configs, multi-maintainer operations, and offboarding.
 - [**Self-Update & Dynamic Keys Spec**](docs/self-update.md) — Two-tier TUF-lite self-update architecture, crash-loop protection, and operational runbook.
 - [**Helper Tools & Test Server**](docs/tools.md) — Prism Modrinth index generator, Forge recipe editor, and local dev test server.
 

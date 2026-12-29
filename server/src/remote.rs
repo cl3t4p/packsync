@@ -264,6 +264,8 @@ fn validate_manifest_payload(
             return Err(format!("{pack}/{variant}: duplicate path '{}'", f.path));
         }
     }
+    crate::validate::check_path_prefix_collisions(m.files.iter().map(|f| f.path.as_str()))
+        .map_err(|e| format!("{pack}/{variant}: {e}"))?;
     for c in &m.clean {
         check_path(c).map_err(|e| format!("{pack}/{variant}: bad clean folder '{c}': {e}"))?;
     }
@@ -1236,9 +1238,11 @@ fn apply_bundle_reader<R: Read + Seek>(
     // 2. Stream cryptographically verified auxiliary files (launcher bundles & installer jar) without buffering in RAM
     for (rel, zip_name, expected_sha) in &verified.aux_entries {
         let dest = data_dir.join(rel);
-        let parent = dest
-            .parent()
-            .ok_or_else(|| format!("aux destination {} has no parent", dest.display()))?;
+        let parent = match dest.parent() {
+            Some(p) if p.as_os_str().is_empty() => Path::new("."),
+            Some(p) => p,
+            None => return Err(format!("aux destination {} has no parent", dest.display())),
+        };
         fs::create_dir_all(parent).map_err(|e| format!("create dir {}: {e}", parent.display()))?;
         let mut entry = z
             .by_name(zip_name)
@@ -2931,6 +2935,28 @@ mod tests {
         };
         let err2 = validate_manifest_payload("demo", "full", &mf2, None, false).unwrap_err();
         assert!(err2.contains("min_client_revision"), "got: {err2}");
+
+        let mf_collision = ManifestPayload {
+            min_keys_revision: None,
+            min_client_revision: None,
+            files: vec![
+                ManifestFileEntry {
+                    path: "config/foo".into(),
+                    sha256: "a".repeat(64),
+                    size: 10,
+                    url: format!("https://packs.example.com/files/{}", "a".repeat(64)),
+                },
+                ManifestFileEntry {
+                    path: "CONFIG/FOO/bar.json".into(),
+                    sha256: "b".repeat(64),
+                    size: 12,
+                    url: format!("https://packs.example.com/files/{}", "b".repeat(64)),
+                },
+            ],
+            ..mf2
+        };
+        let err_col = validate_manifest_payload("demo", "full", &mf_collision, None, false).unwrap_err();
+        assert!(err_col.contains("both a file and a parent folder"), "got: {err_col}");
 
         // Verify OwnedTrustPolicy::Dynamic rejects a pack-only key signing index.json or wrong pack
         let op_pack_only = HybridKeyPair::generate(Some("side-only".into())).unwrap();

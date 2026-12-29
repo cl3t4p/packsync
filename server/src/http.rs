@@ -1405,8 +1405,15 @@ async fn admin_ui(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Respon
     if st.auth.is_none() {
         return text_status(StatusCode::NOT_FOUND, "Admin UI is not enabled\n");
     }
-    if authenticate(&st, &headers, false).await.is_err() {
-        return Redirect::temporary("/auth/login").into_response();
+    match authenticate(&st, &headers, false).await {
+        Ok((_, ident)) if ident.via_cli_token => {
+            return json_error(
+                StatusCode::FORBIDDEN,
+                "CLI tokens cannot access /admin UI; sign in via OIDC",
+            );
+        }
+        Ok(_) => {}
+        Err(_) => return Redirect::temporary("/auth/login").into_response(),
     }
     (
         StatusCode::OK,
@@ -1422,12 +1429,17 @@ async fn admin_ui(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Respon
 
 async fn admin_ui_js(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Response {
     if st.auth.is_none() {
-        return text_status(StatusCode::NOT_FOUND, "Admin UI is not enabled
-");
+        return text_status(StatusCode::NOT_FOUND, "Admin UI is not enabled\n");
     }
-    if authenticate(&st, &headers, false).await.is_err() {
-        return text_status(StatusCode::UNAUTHORIZED, "Authentication required
-");
+    match authenticate(&st, &headers, false).await {
+        Ok((_, ident)) if ident.via_cli_token => {
+            return json_error(
+                StatusCode::FORBIDDEN,
+                "CLI tokens cannot access /admin/app.js; sign in via OIDC",
+            );
+        }
+        Ok(_) => {}
+        Err(_) => return text_status(StatusCode::UNAUTHORIZED, "Authentication required\n"),
     }
     (
         StatusCode::OK,
@@ -3010,24 +3022,38 @@ async fn api_draft_import_mrpack(
     let name_opt = q.name;
 
     if wants_ndjson {
+        struct CancelOnDrop(Arc<std::sync::atomic::AtomicBool>);
+        impl Drop for CancelOnDrop {
+            fn drop(&mut self) {
+                self.0.store(true, std::sync::atomic::Ordering::Release);
+            }
+        }
         let (tx, rx) = tokio::sync::mpsc::channel::<String>(64);
+        let cancel_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let cancel_worker = Arc::clone(&cancel_flag);
         let audit_data_dir = st.data_dir.clone();
         let audit_user = ident.user.clone();
         let ev_tx = st.events_tx.clone();
         tokio::task::spawn_blocking(move || {
             let _keep = (&streamed, bundle_permit);
             let send_json = |val: Value| {
+                if cancel_worker.load(std::sync::atomic::Ordering::Acquire) {
+                    return;
+                }
                 if let Ok(mut line) = serde_json::to_string(&val) {
                     line.push('\n');
-                    let _ = tx.blocking_send(line);
+                    if tx.blocking_send(line).is_err() {
+                        cancel_worker.store(true, std::sync::atomic::Ordering::Release);
+                    }
                 }
             };
-            let imported_res = builder::import_mrpack_file_to_draft_with_progress(
+            let imported_res = builder::import_mrpack_file_to_draft_with_progress_and_cancel(
                 &streamed.file.0,
                 &data_dir,
                 name_opt.as_deref(),
                 max_draft_bytes,
                 &q_lock,
+                &cancel_worker,
                 |ev| {
                     if let Ok(v) = serde_json::to_value(ev) {
                         send_json(v);
@@ -3041,6 +3067,9 @@ async fn api_draft_import_mrpack(
                     return;
                 }
             };
+            if cancel_worker.load(std::sync::atomic::Ordering::Acquire) || tx.is_closed() {
+                return;
+            }
             if let Err(e) = auth.with_db(|c| {
                 builder::save_draft_with_mode(c, &imported.draft, &user, insecure_dev)
             }) {
@@ -3082,8 +3111,11 @@ async fn api_draft_import_mrpack(
             send_json(json!({ "type": "done", "result": imported }));
         });
 
-        let body_stream = futures_util::stream::unfold(rx, |mut rx| async move {
-            rx.recv().await.map(|line| (Ok::<String, std::io::Error>(line), rx))
+        let cancel_guard = CancelOnDrop(cancel_flag);
+        let body_stream = futures_util::stream::unfold((rx, cancel_guard), |(mut rx, guard)| async move {
+            rx.recv()
+                .await
+                .map(|line| (Ok::<String, std::io::Error>(line), (rx, guard)))
         });
         return Response::builder()
             .status(StatusCode::OK)

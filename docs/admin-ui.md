@@ -8,7 +8,7 @@ The server never holds private signing keys: all packs, unpublish actions, keyse
 
 ## Header & Downloading `packsync-srv`
 
-- **Download `packsync-srv`:** Click **Download packsync-srv** in the top bar (or inside **Publish Release** / **Client & Keys**) to stream the exact running `packsync-srv` binary directly from the server container (`GET /api/admin/download/packsync-srv`). Make it executable (`chmod +x packsync-srv`) on your Linux workstation — no separate binary distribution needed when the server is updated.
+- **Download `packsync-srv` (Linux-only binary):** Click **Download packsync-srv (Linux x86_64)** in the top bar (or inside **Publish Release** / **Client & Keys**) to stream the exact running Linux `packsync-srv` binary directly from the server container (`GET /api/admin/download/packsync-srv`). Make it executable (`chmod +x packsync-srv`) on your Linux workstation; macOS/Windows maintainers should build from source.
   - Access is restricted to authenticated OIDC Admin UI sessions (unauthenticated requests return `401`; CLI push tokens return `403`).
 - **Live indicator:** Shows SSE connection health (`Live`, `Reconnecting…`, or `Paused` when backgrounded).
 - **Bound key badge:** Displays your bound signing `key_id` (click to copy) when principal bindings are active in `/client/keys.json`.

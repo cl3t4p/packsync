@@ -9,10 +9,12 @@ services:
   #      secrets are never exposed in `docker inspect`. Keep .env mode 0600 outside git & outside ./data.
   #   3. IMPORTANT — Docker DNAT bypasses firewalld INPUT rich rules!
   #      Published container ports traverse PREROUTING -> FORWARD (DOCKER-USER -> DOCKER).
-  #      To restrict 10.0.0.14:8089 strictly to Heimdall (10.0.0.4) and Pyra (10.0.0.5), either:
-  #        (a) Filter in DOCKER-USER (for the container IP/bridge) dropping all non-ingress sources, OR
-  #        (b) Bind `127.0.0.1:8089:8080` here and expose `10.0.0.14:8089` via a host
-  #            `systemd-socket-proxyd` relay (which traverses INPUT and obeys firewalld rich rules).
+  #      Recommended on Pomni: keep `10.0.0.14:8089:8080` and filter in the `DOCKER-USER` chain
+  #      allowing only Heimdall (10.0.0.4/32) and Pyra (10.0.0.5/32) — this preserves the real
+  #      ingress peer IPs matching `PACKSYNC_TRUSTED_PROXIES` below.
+  #      (If instead using `127.0.0.1:8089:8080` behind `systemd-socket-proxyd`, the container sees
+  #      the Docker bridge gateway IP as TCP peer, so pin a dedicated Compose bridge subnet and add
+  #      strictly that single gateway `/32` to `PACKSYNC_TRUSTED_PROXIES`.)
   #   4. Install `packsync-gc.service` + `packsync-gc.timer` for automated daily blob GC and integrity verification.
   packsync:
     build:

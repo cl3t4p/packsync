@@ -470,6 +470,11 @@ public final class BootCrypto {
             throw new BootSecurityException(
                     "release.url origin '" + canonicalOrigin(url) + "' does not match origin '" + origin + "'");
         }
+        String expectedUrl = origin + "/files/" + sha;
+        if (!urlStr.equals(expectedUrl)) {
+            throw new BootSecurityException(
+                    "release.url '" + urlStr + "' must equal canonical blob URL '" + expectedUrl + "'");
+        }
         return new VerifiedRelease(rev, version, origin, expires, minJava, sha, sz, url);
     }
 

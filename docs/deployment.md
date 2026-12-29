@@ -2,6 +2,8 @@
 
 `server/deploy/` contains hardened production templates for running `packsync-srv` in a shell-less, rootless distroless container behind Nginx or Caddy with Authentik OIDC authentication.
 
+> Looking for a full end-to-end walkthrough with concrete example values (from offline 2-of-3 Root ceremony through 0-click Forge migration)? See the [**Complete Setup & Migration Guide**](setup-guide.md).
+
 ---
 
 ## 1. Authentik OIDC Setup
@@ -61,7 +63,7 @@ sudo chown -R 65532:65532 ./data
 # Keep .env (mode 0600) outside git and outside ./data.
 ```
 
-> **IMPORTANT (Docker + `firewalld`):** Docker publishes container ports via `PREROUTING` DNAT + `FORWARD` (`DOCKER-USER` → `DOCKER`), which **bypasses `firewalld` `INPUT` rich rules**. To restrict the backend port strictly to your reverse-proxy peers (e.g. `10.0.0.4/32` and `10.0.0.5/32`), either filter in the **`DOCKER-USER`** chain or bind `127.0.0.1:8089:8080` behind a host `systemd-socket-proxyd` relay (which traverses `INPUT` and obeys `firewalld`). Also narrow `PACKSYNC_TRUSTED_PROXIES` strictly to your reverse-proxy peer IPs and loopback (do **not** include broad `172.16.0.0/12` on multi-tenant Docker hosts), enable `"selinux-enabled": true` in `/etc/docker/daemon.json` when using `:Z` bind mounts on SELinux-enforcing hosts, and install `server/deploy/packsync-gc.service` + `packsync-gc.timer` for automated daily GC and integrity checks.
+> **IMPORTANT (Docker + `firewalld` & `PACKSYNC_TRUSTED_PROXIES`):** Docker publishes container ports via `PREROUTING` DNAT + `FORWARD` (`DOCKER-USER` → `DOCKER`), which **bypasses `firewalld` `INPUT` rich rules**. The recommended fix is to filter in the **`DOCKER-USER`** chain allowing only your reverse-proxy peers (e.g. `10.0.0.4/32` and `10.0.0.5/32`), which preserves real proxy peer IPs matching `PACKSYNC_TRUSTED_PROXIES`. (If you instead bind `127.0.0.1:8089:8080` behind a host `systemd-socket-proxyd` relay, the container sees the Docker bridge gateway IP as TCP peer, so pin a dedicated Compose bridge subnet and add strictly that single gateway `/32` to `PACKSYNC_TRUSTED_PROXIES`.) Never include broad `172.16.0.0/12` in `PACKSYNC_TRUSTED_PROXIES` on multi-tenant Docker hosts. Note that enabling `"selinux-enabled": true` in `/etc/docker/daemon.json` enforces `container_t` confinement globally across **all** containers on the host—audit existing bind mounts for `:z`/`:Z` labels before flipping it on a multi-workload host. Finally, install `server/deploy/packsync-gc.service` + `packsync-gc.timer` for automated daily GC and integrity checks.
 
 ### Key Environment Variables
 
@@ -134,4 +136,5 @@ Both `server/deploy/nginx.conf` and `server/deploy/Caddyfile` enforce:
    packsync-srv cosign keys-revoke.psproposal --key ~/keys/m2-root.key \
      --push --server https://packs.example.com --token-env PACKSYNC_PUSH_TOKEN
    ```
-4. If they also held a cold Root key, rotate Root via `packsync-srv root propose --remove <root_key_id> ...` (see [Self-Update Architecture & Runbook](self-update.md)).
+4. **Tighten revocation latency for offline/MITM'd clients:** Because clients fall back to their cached `/client/keys.json` on transient network errors until its `expires` timestamp, set `min_keys_revision` to the new revoked keyset revision in your next signed pack manifest (`pack.json`) after any emergency key revocation so clients immediately fail closed if an attacker withholds `/client/keys.json`. Keep routine `keys.json` expiry moderate (90–180 days, renewing when `/admin` displays the `< 30d` warning).
+5. If they also held a cold Root key, rotate Root via `packsync-srv root propose --remove <root_key_id> ...` (see [Self-Update Architecture & Runbook](self-update.md)).

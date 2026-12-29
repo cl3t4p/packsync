@@ -320,7 +320,7 @@
     </div>
     <div class="user-box">
       <a href="/" target="_blank" rel="noopener noreferrer" class="muted">Public catalog &#8599;</a>
-      <a id="downloadCliBtn" class="btn sm" href="/api/admin/download/packsync-srv" download="packsync-srv" title="Download the running packsync-srv CLI binary from this server">Download packsync-srv</a>
+      <a id="downloadCliBtn" class="btn sm" data-dl-cli href="/api/admin/download/packsync-srv" download="packsync-srv" title="Download the running packsync-srv CLI binary (Linux-only; macOS/Windows maintainers should build from source)">Download packsync-srv (Linux)</a>
       <span id="livePill" class="pill nowrap" title="Live server-sent updates"><span id="liveDot" class="live-dot"></span><span id="liveText">Connecting…</span></span>
       <span id="userPill" class="pill accent">Loading...</span>
       <button type="button" id="keyBindPill" class="key-chip" style="display:none"></button>
@@ -483,7 +483,7 @@
     <div class="card">
       <div class="card-head" style="margin-bottom:0.5rem">
         <h3 style="margin:0">Local Signing Commands</h3>
-        <a class="btn sm" href="/api/admin/download/packsync-srv" download="packsync-srv">Download packsync-srv</a>
+        <a class="btn sm" data-dl-cli href="/api/admin/download/packsync-srv" download="packsync-srv" title="Linux-only binary; macOS/Windows maintainers should build from source">Download packsync-srv (Linux)</a>
       </div>
       <p class="muted">Seed your local verified trust cache once (<code>packsync-srv trust init --server &lt;url&gt; --root-keys packsync-root.json</code>), then sign locally:</p>
       <p class="muted">Option 1 — Build a signed <code>.psbundle</code> locally and upload above:</p>
@@ -573,7 +573,7 @@
     <div class="card">
       <div class="card-head" style="margin-bottom:0.5rem">
         <h3 style="margin:0">Adding or Rotating a Maintainer (TUF-lite)</h3>
-        <a class="btn sm" href="/api/admin/download/packsync-srv" download="packsync-srv">Download packsync-srv</a>
+        <a class="btn sm" data-dl-cli href="/api/admin/download/packsync-srv" download="packsync-srv" title="Linux-only binary; macOS/Windows maintainers should build from source">Download packsync-srv (Linux)</a>
       </div>
       <p class="muted">
         Operational signing keys, roles, pack scopes, and OIDC principal bindings are managed dynamically via Root-signed <code>/client/keys.json</code> proposals — no server restarts or client rebuilds required.

@@ -103,9 +103,29 @@ public final class PacksyncMigrator {
         FAILED_RETRY_NEXT_LAUNCH
     }
 
+    static String resolveJavaBinary(boolean isWindows) {
+        String fromHandle = ProcessHandle.current().info().command().orElse(null);
+        if (fromHandle != null && !fromHandle.isBlank()) {
+            return fromHandle;
+        }
+        String javaHome = System.getProperty("java.home");
+        if (javaHome == null || javaHome.isBlank()) {
+            return null;
+        }
+        Path binDir = Path.of(javaHome).resolve("bin");
+        String[] candidates = isWindows ? new String[]{"javaw.exe", "java.exe"} : new String[]{"java"};
+        for (String name : candidates) {
+            Path p = binDir.resolve(name).toAbsolutePath().normalize();
+            if (Files.isRegularFile(p)) {
+                return p.toString();
+            }
+        }
+        return null;
+    }
+
     private static void registerWindowsShutdownHook(Path gameDir, Path src, Path dst, String expectedSha) {
         Path selfModJar = resolveSelfModJar(gameDir);
-        String javaBin = ProcessHandle.current().info().command().orElse(null);
+        String javaBin = resolveJavaBinary(true);
         if (selfModJar == null || javaBin == null || javaBin.isBlank()) {
             return;
         }

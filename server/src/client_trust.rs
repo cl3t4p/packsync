@@ -932,6 +932,13 @@ pub fn verify_client_release_envelope(
             payload.origin
         ));
     }
+    let expected_url = format!("{}/files/{}", payload.origin, payload.sha256);
+    if payload.url != expected_url {
+        return Err(format!(
+            "client release url '{}' must equal canonical blob URL '{expected_url}'",
+            payload.url
+        ));
+    }
 
     Ok(VerifiedClientRelease { payload, signers })
 }
@@ -3622,6 +3629,13 @@ pub fn run_cosign(opts: CosignOptions<'_>) -> Result<(), String> {
                     next.origin
                 ));
             }
+            let expected_url = format!("{}/files/{}", next.origin, next.sha256);
+            if next.url != expected_url {
+                return Err(format!(
+                    "client release url '{}' must equal canonical blob URL '{expected_url}'",
+                    next.url
+                ));
+            }
             let verify_pool: Vec<HybridPublicKey> = synced
                 .as_ref()
                 .and_then(|s| s.keyset.as_ref())
@@ -4949,5 +4963,78 @@ mod tests {
 
         assert!(data_dir.join("blobs").join(&jar_sha).is_file());
         assert!(!draft_dir.join(&jar_sha).exists());
+    }
+
+    #[test]
+    fn client_release_rejects_non_canonical_blob_url() {
+        let origin = "https://packs.example.com";
+        let r1 = HybridKeyPair::generate(Some("r1".into())).unwrap();
+        let r2 = HybridKeyPair::generate(Some("r2".into())).unwrap();
+        let op1 = HybridKeyPair::generate(Some("op1".into())).unwrap();
+        let op2 = HybridKeyPair::generate(Some("op2".into())).unwrap();
+
+        let root_payload = RootPayload {
+            schema: 1,
+            version: 1,
+            generated: Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true),
+            origin: origin.into(),
+            threshold: 2,
+            keys: vec![r1.public_entry(), r2.public_entry()],
+        };
+        let root_env = sign_envelope(&serde_json::to_vec(&root_payload).unwrap(), CTX_ROOT, &[&r1, &r2]).unwrap();
+        let root = parse_pinned_root(&serde_json::to_string(&root_env).unwrap(), false).unwrap();
+
+        let ks_payload = OperationalKeysetPayload {
+            schema: 1,
+            revision: 1,
+            origin: origin.into(),
+            generated: Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true),
+            expires: (Utc::now() + Duration::days(30)).to_rfc3339_opts(SecondsFormat::Secs, true),
+            thresholds: RoleThresholds { client: 2, pack: 1, index: 1 },
+            keys: vec![
+                OperationalKeyEntry {
+                    key_id: op1.key_id.clone(),
+                    alg: "ed25519+ml-dsa-87".into(),
+                    label: op1.label.clone(),
+                    roles: vec!["client".into(), "pack".into(), "index".into()],
+                    packs: None,
+                    principals: None,
+                    ed25519: op1.public_entry().ed25519,
+                    ml_dsa_87: op1.public_entry().ml_dsa_87,
+                },
+                OperationalKeyEntry {
+                    key_id: op2.key_id.clone(),
+                    alg: "ed25519+ml-dsa-87".into(),
+                    label: op2.label.clone(),
+                    roles: vec!["client".into(), "pack".into(), "index".into()],
+                    packs: None,
+                    principals: None,
+                    ed25519: op2.public_entry().ed25519,
+                    ml_dsa_87: op2.public_entry().ml_dsa_87,
+                },
+            ],
+        };
+        let ks_env = sign_envelope(&serde_json::to_vec(&ks_payload).unwrap(), CTX_KEYS, &[&r1, &r2]).unwrap();
+        let ks = verify_keyset_envelope(&ks_env, &root, Some(origin), 1, true, false).unwrap();
+
+        let sha = "a".repeat(64);
+        let bad_rel = ClientReleasePayload {
+            schema: 1,
+            revision: 1,
+            version: "2.2.0".into(),
+            origin: origin.into(),
+            generated: Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true),
+            expires: (Utc::now() + Duration::days(30)).to_rfc3339_opts(SecondsFormat::Secs, true),
+            min_java: 17,
+            sha256: sha.clone(),
+            size: 1024,
+            url: format!("{origin}/not-files/{sha}"),
+            notes: None,
+        };
+        let bad_env = sign_envelope(&serde_json::to_vec(&bad_rel).unwrap(), CTX_CLIENT, &[&op1, &op2]).unwrap();
+        let err = verify_client_release_envelope(&bad_env, &ks, Some(origin), 1, true, false)
+            .err()
+            .unwrap();
+        assert!(err.contains("canonical blob URL"), "got: {err}");
     }
 }
