@@ -38,11 +38,11 @@ public final class Main {
             return 0;
         }
         switch (args[0]) {
-            case "install": Installer.cli(args); return 0;
+            case "install": return Installer.cli(args);
             case "gui": InstallerGui.open(); return 0;
             case "sync": return sync(args);
-            case "generate": generate(args); return 0;
-            case "verify": verifyFile(args); return 0;
+            case "generate": return generate(args);
+            case "verify": return verifyFile(args);
             case "hash":
                 for (int i = 1; i < args.length; i++) System.out.println(Sync.sha256(Path.of(args[i])) + "  " + args[i]);
                 return 0;
@@ -76,20 +76,38 @@ public final class Main {
                 "  hash <file>...                      print SHA-256"));
     }
 
-    private static void verifyFile(String[] args) throws Exception {
-        if (args.length < 2) { usage(); System.exit(2); }
+    private static int verifyFile(String[] args) throws Exception {
+        if (args.length < 2) { usage(); return 2; }
         boolean isIndex = false;
         Path file = null;
         for (int i = 1; i < args.length; i++) {
             if ("--index".equals(args[i])) isIndex = true;
             else file = Path.of(args[i]);
         }
-        if (file == null) { usage(); System.exit(2); }
+        if (file == null) { usage(); return 2; }
         String raw = Files.readString(file, StandardCharsets.UTF_8);
         String ctx = isIndex ? SignedPayload.CTX_INDEX : SignedPayload.CTX_MANIFEST;
+        SignedPayload.Keyset keyset = CoreMain.activeKeyset();
         SignedPayload.Verified v = SignedPayload.verifyAndParseObject(
-                raw, ctx, CoreMain.activeKeyset(), isIndex ? "index" : "pack");
+                raw, ctx, keyset, isIndex ? "index" : "pack");
+        if (!isIndex) {
+            Object packObj = v.object.get("pack");
+            if (!(packObj instanceof String pack) || !Sync.isValidPackName(pack)) {
+                throw new SecurityViolationException("Invalid or missing pack scope in manifest: " + packObj);
+            }
+            int scopedSigners = 0;
+            for (String kid : v.verifiedKeyIds) {
+                SignedPayload.TrustedKey tk = keyset.findById(kid);
+                if (tk != null && tk.allowsPack(pack)) scopedSigners++;
+            }
+            if (scopedSigners < keyset.packThreshold) {
+                throw new SecurityViolationException(
+                        "Manifest for pack '" + pack + "' was not signed by enough keys authorized for this pack ("
+                                + scopedSigners + " < " + keyset.packThreshold + ")");
+            }
+        }
         System.out.println("VERIFIED OK (" + ctx + ", rev " + v.revision + ", key " + v.keyId + ")");
+        return 0;
     }
 
     private static int sync(String[] args) throws Exception {
@@ -101,8 +119,8 @@ public final class Main {
         return r.failures.isEmpty() ? 0 : 1;
     }
 
-    private static void generate(String[] args) throws IOException, URISyntaxException {
-        if (args.length < 2) { usage(); System.exit(2); }
+    private static int generate(String[] args) throws IOException, URISyntaxException {
+        if (args.length < 2) { usage(); return 2; }
         Path root = Path.of(args[1]).toAbsolutePath().normalize();
         List<String> include = new ArrayList<>();
         List<Object> clean = new ArrayList<>();
@@ -170,5 +188,6 @@ public final class Main {
         Files.writeString(tmp, json, StandardCharsets.UTF_8);
         Update.move(tmp, out);
         System.out.println("Wrote " + out + " (" + files.size() + " files)");
+        return 0;
     }
 }

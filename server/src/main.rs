@@ -249,7 +249,7 @@ enum RootCmd {
         #[arg(long, default_value_t = 2)]
         threshold: usize,
         /// Maintainer public key JSON file(s) (repeatable)
-        #[arg(long = "pub-key")]
+        #[arg(long = "pub-key", alias = "pub")]
         pub_keys: Vec<PathBuf>,
         #[arg(long, env = "PACKSYNC_SIGNING_KEY")]
         key: PathBuf,
@@ -285,7 +285,7 @@ enum RootCmd {
         with: Option<PathBuf>,
         #[arg(long = "add")]
         add_pubs: Vec<PathBuf>,
-        #[arg(long = "remove")]
+        #[arg(long = "remove", alias = "remove-key")]
         remove_keys: Vec<String>,
         #[arg(long)]
         threshold: Option<usize>,
@@ -323,9 +323,9 @@ enum KeysetCmd {
         /// Add or update operational public key JSON file(s) (repeatable)
         #[arg(long = "add")]
         add_pubs: Vec<PathBuf>,
-        /// Comma-separated roles for added key(s): client,pack,index
-        #[arg(long, value_delimiter = ',', default_values_t = vec!["client".to_string(), "pack".to_string(), "index".to_string()])]
-        roles: Vec<String>,
+        /// Optional comma-separated roles for added/updated key(s): client,pack,index (defaults to all roles for new keys, or preserves existing roles when updating)
+        #[arg(long, value_delimiter = ',')]
+        roles: Option<Vec<String>>,
         /// Optional comma-separated pack scope for added key(s) (e.g. "*" or "val-di-foggia")
         #[arg(long, value_delimiter = ',')]
         packs: Option<Vec<String>>,

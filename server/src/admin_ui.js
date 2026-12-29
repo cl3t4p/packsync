@@ -390,11 +390,11 @@ function renderPacksList(packs, hitMap) {
 }
 
 function renderTrustedKeys() {
-  const canManage = Boolean(ME && ME.key_management_enabled);
+  const dynActive = Boolean(STATUS && STATUS.dynamic_keys_active);
+  const canManage = Boolean(ME && ME.key_management_enabled && !dynActive);
   const addCard = document.getElementById('addKeyCard');
   if (addCard) addCard.style.display = canManage ? '' : 'none';
   const bindings = STATUS.key_bindings || {};
-  const dynActive = Boolean(STATUS && STATUS.dynamic_keys_active);
   const signedPrinc = Boolean(STATUS && STATUS.signed_principals_active);
   const roBanner = dynActive
     ? `<div class="alert ok" style="margin-bottom:0.75rem"><b>Dynamic operational keyset (<code>/client/keys.json</code>) is active.</b> ${signedPrinc ? 'Maintainer principal bindings are enforced from signed <code>keys.json</code>.' : 'Legacy <code>packsync-keys.json</code> is deprecated and superseded.'}</div>`
@@ -2965,8 +2965,11 @@ async function handleProposalFile(file) {
   }
 }
 
-async function commitClientProposal() {
-  if (!PENDING_PROPOSAL) return;
+let COMMITTING_PROPOSAL = false;
+async function commitClientProposal(btn) {
+  if (!PENDING_PROPOSAL || COMMITTING_PROPOSAL) return;
+  COMMITTING_PROPOSAL = true;
+  if (btn) btn.disabled = true;
   try {
     const res = await api('/api/admin/client/proposal/apply', {
       method: 'POST',
@@ -2979,7 +2982,10 @@ async function commitClientProposal() {
     toast('Committed ' + res.committed_path, 'ok');
     await refreshStatus();
   } catch (err) {
+    if (btn) btn.disabled = false;
     toast('Commit failed: ' + err.message, 'err');
+  } finally {
+    COMMITTING_PROPOSAL = false;
   }
 }
 
@@ -3027,7 +3033,7 @@ document.addEventListener('click', (e) => {
     case 'mint-token': mintToken(); break;
     case 'add-public-key': addPublicKey(); break;
     case 'refresh-client-trust': refreshClientTrust(); break;
-    case 'commit-client-proposal': commitClientProposal(); break;
+    case 'commit-client-proposal': commitClientProposal(el); break;
     case 'run-verify': runVerify(); break;
     case 'run-gc': runGc(el.dataset.dryRun === 'true'); break;
     case 'load-audit': loadAudit(); break;

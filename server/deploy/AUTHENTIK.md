@@ -29,7 +29,7 @@
    OIDC_REQUIRED_GROUP=packsync-maintainers
    OIDC_GROUPS_CLAIM=groups
    SESSION_SECRET=<openssl rand -hex 32>
-   # Preferred: bind immutable Authentik `sub:` principals directly inside signed `/client/keys.json` (`--principal sub:<authentik_sub>`).
+   # Preferred: bind opaque immutable Authentik `sub:` principals directly inside signed `/client/keys.json` (`--principal sub:<authentik_sub>`; avoid `user:` since `/client/keys.json` is public).
    # Legacy fallback only before `/client/keys.json` defines `principals`:
    # PACKSYNC_PUB_KEYS=/config/packsync-keys.json
    # PACKSYNC_KEY_BINDINGS=sub:<your_authentik_sub>=<your_key_id>,sub:<friend1_sub>=<friend1_key_id>
@@ -49,5 +49,5 @@
 
 6. **Production security notes:**
    - **Never expose `data/` via a generic static web server.** `data/` contains internal state (`.packsync.db`, `draft-blobs/`, `publish.log`, `.gc-state.json`, `tmp/`). Always serve through `packsync-srv serve` (behind `nginx.conf` or `Caddyfile`), or if syncing to a static host, only copy `blobs/`, `packs/`, `client/`, `index.html`, and `packsync-installer.jar`.
-   - **Offboarding a maintainer:** Remove them from the Authentik group, revoke their active sessions and CLI tokens in one command (`packsync-srv sessions revoke --sub <authentik_sub> --with-tokens --data ./data` or `--user <username>`), and revoke their operational key remotely via `packsync-srv keyset propose --server https://packs.nocturn9x.space --revoke <key_id> ...` + 2-of-3 Root `cosign --push` (takes effect immediately across both server and all clients without rebuilding `packsync.jar`; if they held a cold Root key, also rotate Root via `packsync-srv root propose --remove-key <root_key_id> ...`).
+   - **Offboarding a maintainer:** Remove them from the Authentik group, revoke their active sessions and CLI tokens in one command (`packsync-srv sessions revoke --sub <authentik_sub> --with-tokens --data ./data` or `--user <username>`), and revoke their operational key remotely via `packsync-srv keyset propose --server https://packs.nocturn9x.space --revoke <key_id> ...` + 2-of-3 Root `cosign --push` (takes effect immediately across both server and all clients without rebuilding `packsync.jar`; if they held a cold Root key, also rotate Root via `packsync-srv root propose --remove <root_key_id> ...`).
    - **Pomni host hardening (Rocky Linux 10.2):** The container uses a shell-less, rootless `distroless/cc-debian12:nonroot` image (UID/GID `65532:65532`). Own the bind-mounted `data/` directory as `65532:65532`, keep `:Z` / `:ro,Z` SELinux labels on mounts, restrict the published port (`10.0.0.14:8089`) in `firewalld` strictly to Heimdall (`10.0.0.4/32`) and Pyra (`10.0.0.5/32`), and optionally pass secrets via `SESSION_SECRET_FILE` / `OIDC_CLIENT_SECRET_FILE` instead of raw env vars.

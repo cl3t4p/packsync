@@ -140,7 +140,7 @@ java -jar packsync.jar hash <file>...                                   # print 
 ```sh
 # Keys, TUF-lite trust cache & offline 2-of-3 co-signing
 packsync-srv keygen --out ~/keys/op.key --pub-out ./op.pub.json --label "primary-op"
-packsync-srv root init --origin https://packs.example.com --threshold 2 --pub m2-root.pub.json --pub m3-root.pub.json --key m1-root.key -o root-v1.psproposal
+packsync-srv root init --origin https://packs.example.com --threshold 2 --pub-key m2-root.pub.json --pub-key m3-root.pub.json --key m1-root.key -o root-v1.psproposal
 packsync-srv cosign root-v1.psproposal --key m2-root.key --raw-out packsync-root.json [--push --server https://packs.example.com --token-env PACKSYNC_PUSH_TOKEN]
 packsync-srv keyset propose --origin https://packs.example.com --add op.pub.json --principal sub:<authentik_sub> --key m1-root.key -o keys-rev1.psproposal
 packsync-srv client propose ./packsync-core.jar --version 2.2.0 --server https://packs.example.com --key op.key -o client-rev1.psproposal

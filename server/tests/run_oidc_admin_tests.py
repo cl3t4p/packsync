@@ -1918,6 +1918,19 @@ def main():
         assert st_j3["dynamic_keys_active"] is True, st_j3
         assert [k["key_id"] for k in st_j3["trusted_keys"]] == [bob_kid], st_j3
 
+        # /api/admin/client/status returns principals to OIDC UI sessions, but redacts them for CLI tokens
+        st_cs_ui, _, body_cs_ui = req_raw(op_p, f"{base_p}/api/admin/client/status")
+        assert st_cs_ui == 200, (st_cs_ui, body_cs_ui)
+        cs_ui = json.loads(body_cs_ui)
+        assert cs_ui["keys"]["keys"][0].get("principals") == ["sub:bob-sub"], cs_ui
+        st_cs_cli, _, body_cs_cli = req_raw(
+            op_anon, f"{base_p}/api/admin/client/status",
+            headers={"Authorization": f"Bearer {tok_trust}"},
+        )
+        assert st_cs_cli == 200, (st_cs_cli, body_cs_cli)
+        cs_cli = json.loads(body_cs_cli)
+        assert "principals" not in cs_cli["keys"]["keys"][0], f"CLI token should not receive principals: {cs_cli}" 
+
         # Verify server starts cleanly with a WARNING (not crash) when legacy PACKSYNC_KEY_BINDINGS references rotated-out alice_kid
         rotated_port = free_port()
         rot_proc = subprocess.Popen(

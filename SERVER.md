@@ -121,7 +121,7 @@ packsync-srv keygen --out ~/keys/m1-op.key   --pub-out ./m1-op.pub.json   --labe
 
 # Assemble and 2-of-3 co-sign Root v1, exporting the fully signed packsync-root.json trust anchor:
 packsync-srv root init --origin https://packs.example.com --threshold 2 \
-  --pub ./m2-root.pub.json --pub ./m3-root.pub.json --key ~/keys/m1-root.key -o root-v1.psproposal
+  --pub-key ./m2-root.pub.json --pub-key ./m3-root.pub.json --key ~/keys/m1-root.key -o root-v1.psproposal
 packsync-srv cosign root-v1.psproposal --key ~/keys/m2-root.key --raw-out ./packsync-root.json
 ```
 

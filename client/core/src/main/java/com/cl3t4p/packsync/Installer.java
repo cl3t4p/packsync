@@ -1103,10 +1103,26 @@ public final class Installer {
     public static Path extractJar(Path dir, Pack pack, Variant variant, int memoryGb) throws IOException {
         Path self = selfJar();
         if (self == null) throw new IOException("Can't find my own jar file: run the installer with java -jar packsync.jar");
-        Files.createDirectories(dir);
-        Path target = dir.resolve("packsync.jar").toAbsolutePath().normalize();
-        if (!self.equals(target)) Files.copy(self, target, StandardCopyOption.REPLACE_EXISTING);
-        Files.writeString(dir.resolve("PACKSYNC-README.txt"), manualInstructions(pack, variant, memoryGb), StandardCharsets.UTF_8);
+        Path normDir = dir.toAbsolutePath().normalize();
+        Files.createDirectories(normDir);
+        Path target = normDir.resolve("packsync.jar").toAbsolutePath().normalize();
+        if (!self.equals(target)) {
+            Sync.assertNoSymlinkUnderRoot(normDir, target);
+            copyAtomicUnderRoot(normDir, self, target);
+        }
+        Path readme = normDir.resolve("PACKSYNC-README.txt");
+        Sync.assertNoSymlinkUnderRoot(normDir, readme);
+        Path tmpReadme = Files.createTempFile(normDir, ".PACKSYNC-README.", ".tmp");
+        try {
+            Sync.assertNoSymlinkUnderRoot(normDir, tmpReadme);
+            Files.writeString(tmpReadme, manualInstructions(pack, variant, memoryGb), StandardCharsets.UTF_8);
+            Update.move(tmpReadme, readme);
+        } catch (Throwable t) {
+            try { Files.deleteIfExists(tmpReadme); } catch (IOException ignored) {}
+            if (t instanceof IOException io) throw io;
+            if (t instanceof RuntimeException re) throw re;
+            throw new IOException("failed to write PACKSYNC-README.txt", t);
+        }
         return target;
     }
 
@@ -1330,7 +1346,7 @@ public final class Installer {
     }
 
     /** {@code install <server> [--prism|--vanilla] [--pack N] [--variant V] [--minecraft-dir D] [--game-dir D] [--memory GB] [--no-sync]} */
-    public static void cli(String[] args) throws Exception {
+    public static int cli(String[] args) throws Exception {
         String server = null, packName = defaultPackName(), variantName = null;
         Path mcDir = null, gameDir = null;
         boolean memoryGiven = false;
@@ -1365,7 +1381,7 @@ public final class Installer {
                 @Override public void log(String line) { System.out.println(line); }
             });
             System.out.println("Open " + o.target.title + ", pick \"" + displayName(o.pack, o.variant) + "\" and press Play.");
-            return;
+            return 0;
         }
         if (server == null) server = embeddedServer();
         if (server == null) throw new IllegalArgumentException("usage: install <server-url> [--pack N] [--variant V] ...");
@@ -1377,7 +1393,7 @@ public final class Installer {
         if (o.pack == null) {
             System.out.println("Choose a pack with --pack:");
             packs.forEach(p -> System.out.println("  " + p));
-            System.exit(2);
+            return 2;
         }
         o.minecraftDir = mcDir != null ? mcDir : defaultLauncherDir(o.target);
         Existing old = cliGameDir(o, gameDir, memoryGiven);
@@ -1387,7 +1403,7 @@ public final class Installer {
         if (o.variant == null) {
             System.out.println("Unknown variant. Choose one with --variant:");
             o.pack.variants.forEach(v -> System.out.println("  " + v));
-            System.exit(2);
+            return 2;
         }
         System.out.println("Pack " + o.pack.name + ", variant " + o.variant.name + ", " + o.memoryGb + " GB, game dir " + o.gameDir);
         if (launcherRunning(o.target)) System.out.println("Warning: " + o.target.title + " seems to be open. Close it, or it may undo the new installation.");
@@ -1396,5 +1412,6 @@ public final class Installer {
             @Override public void log(String line) { System.out.println(line); }
         });
         System.out.println("Open " + o.target.title + ", pick \"" + displayName(o.pack, o.variant) + "\" and press Play.");
+        return 0;
     }
 }

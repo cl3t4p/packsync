@@ -108,6 +108,8 @@ public final class Bootstrapper {
             executeCandidates(prep, normGame, selfJar, agentArgs, null, true, bootLock != null);
         } catch (IOException e) {
             throw new BootSecurityException("Failed to release core cache lock: " + e.getMessage(), e);
+        } finally {
+            BootHttp.shutdown();
         }
     }
 
@@ -117,12 +119,16 @@ public final class Bootstrapper {
         Path normCache = cacheRoot.toAbsolutePath().normalize();
         Path coreDir = normCache.resolve("core");
         assertNoSymlinkUnderRoot(normCache, coreDir);
-        boolean localOnly = isLocalOnlyCliCommand(args);
+        boolean localOnly = isLocalOnlyCliCommand(args, serverHint);
         String origin = localOnly ? null : deriveOrigin(serverHint);
         boolean requireVerifiedKeys = !localOnly && (origin != null || isOnlineCliCommand(args));
 
-        PreparedBoot prep = prepare(normCache, coreDir, origin, requireVerifiedKeys, !localOnly);
-        return executeCandidates(prep, normCache, selfJar, null, args, false, false);
+        try {
+            PreparedBoot prep = prepare(normCache, coreDir, origin, requireVerifiedKeys, !localOnly);
+            return executeCandidates(prep, normCache, selfJar, null, args, false, false);
+        } finally {
+            BootHttp.shutdown();
+        }
     }
 
     private static boolean isOnlineCliCommand(String[] args) {
@@ -130,10 +136,34 @@ public final class Bootstrapper {
         return "install".equals(args[0]) || "gui".equals(args[0]) || "sync".equals(args[0]);
     }
 
-    private static boolean isLocalOnlyCliCommand(String[] args) {
-        if (args == null || args.length == 0) return false;
-        return "-h".equals(args[0]) || "--help".equals(args[0])
-                || "hash".equals(args[0]) || "generate".equals(args[0]);
+    private static boolean isLocalOnlyCliCommand(String[] args, String serverHint) {
+        if (args == null || args.length == 0) return serverHint == null && hasEmbeddedOfflineProperty();
+        if ("-h".equals(args[0]) || "--help".equals(args[0])
+                || "hash".equals(args[0]) || "generate".equals(args[0])) {
+            return true;
+        }
+        if ("gui".equals(args[0])) {
+            return serverHint == null && hasEmbeddedOfflineProperty();
+        }
+        if ("install".equals(args[0])) {
+            for (int i = 1; i < args.length; i++) {
+                if ("--zip".equals(args[i])) return true;
+            }
+            return serverHint == null && hasEmbeddedOfflineProperty();
+        }
+        return false;
+    }
+
+    private static boolean hasEmbeddedOfflineProperty() {
+        try (InputStream in = Bootstrapper.class.getResourceAsStream("/packsync-installer.properties")) {
+            if (in == null) return false;
+            java.util.Properties p = new java.util.Properties();
+            p.load(new java.io.InputStreamReader(in, StandardCharsets.UTF_8));
+            String s = p.getProperty("offline");
+            return s != null && !s.isBlank();
+        } catch (IOException ignored) {
+            return false;
+        }
     }
 
     private record PreparedBoot(
@@ -493,6 +523,7 @@ public final class Bootstrapper {
             Path tryingFile = prep.coreDir.resolve("trying.json");
             FileChannel tryingLock = null;
             boolean wroteTrying = false;
+            Thread tryingShutdownHook = null;
             if (!cand.sha256.equals(prep.state.lastGoodSha256)) {
                 tryingLock = tryAcquireTryingLock(prep.rootGuardDir, prep.coreDir);
                 if (tryingLock != null) {
@@ -503,6 +534,19 @@ public final class Bootstrapper {
                         tm.put("started", Instant.now().toString());
                         BootHttp.atomicWrite(tryingFile, BootJson.write(tm).getBytes(StandardCharsets.UTF_8));
                         wroteTrying = true;
+                        // In interactive CLI/GUI mode, remove trying.json on clean signal shutdown (Ctrl+C/SIGTERM)
+                        // so interrupting the installer window never falsely blacklists a healthy core.
+                        // Hard crashes (Runtime.halt / SIGKILL / JVM crash) still bypass shutdown hooks.
+                        if (!isAgent) {
+                            tryingShutdownHook = new Thread(() -> {
+                                try { Files.deleteIfExists(tryingFile); } catch (IOException ignored) {}
+                            }, "packsync-trying-cleanup");
+                            try {
+                                Runtime.getRuntime().addShutdownHook(tryingShutdownHook);
+                            } catch (IllegalStateException ignored) {
+                                tryingShutdownHook = null;
+                            }
+                        }
                     } catch (IOException e) {
                         BootLog.warn("Could not write trying.json: " + e.getMessage());
                     }
@@ -562,6 +606,10 @@ public final class Bootstrapper {
                     persistPostRunState(prep, bootLockHeld, false, cand.sha256, cand.clientRevision);
                 }
             } finally {
+                if (tryingShutdownHook != null) {
+                    try { Runtime.getRuntime().removeShutdownHook(tryingShutdownHook); }
+                    catch (IllegalStateException | IllegalArgumentException ignored) {}
+                }
                 if (wroteTrying) {
                     try { Files.deleteIfExists(tryingFile); } catch (IOException ignored) {}
                 }
@@ -661,8 +709,13 @@ public final class Bootstrapper {
                 }
                 merged.failedSha256s.addAll(prep.state.failedSha256s);
                 if (succeeded) {
-                    merged.lastGoodSha256 = candidateSha;
-                    merged.lastGoodClientRevision = candidateRev;
+                    // Never let an older concurrent CLI/GUI process downgrade a newer known-good core
+                    if (merged.lastGoodSha256 == null
+                            || merged.failedSha256s.contains(merged.lastGoodSha256)
+                            || candidateRev >= merged.lastGoodClientRevision) {
+                        merged.lastGoodSha256 = candidateSha;
+                        merged.lastGoodClientRevision = candidateRev;
+                    }
                 } else {
                     merged.failedSha256s.add(candidateSha);
                 }

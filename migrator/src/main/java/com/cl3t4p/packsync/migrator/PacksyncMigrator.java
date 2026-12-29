@@ -151,6 +151,18 @@ public final class PacksyncMigrator {
             if (PathSafety.isSafeUnderRoot(gameDir, staged)) {
                 Files.deleteIfExists(staged);
             }
+            Path dstParent = dst.getParent();
+            if (dstParent != null && Files.isDirectory(dstParent, LinkOption.NOFOLLOW_LINKS)) {
+                String prefix = "." + dst.getFileName() + ".";
+                try (DirectoryStream<Path> ds = Files.newDirectoryStream(dstParent, prefix + "*.new")) {
+                    for (Path entry : ds) {
+                        if (PathSafety.isSafeUnderRoot(gameDir, entry)
+                                && Files.isRegularFile(entry, LinkOption.NOFOLLOW_LINKS)) {
+                            Files.deleteIfExists(entry);
+                        }
+                    }
+                }
+            }
             Path migrateDir = gameDir.resolve(".packsync").resolve("migrate");
             if (PathSafety.isSafeUnderRoot(gameDir, migrateDir)
                     && Files.isDirectory(migrateDir, LinkOption.NOFOLLOW_LINKS)) {

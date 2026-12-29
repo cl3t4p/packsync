@@ -31,9 +31,14 @@ val nextShaProp = providers.gradleProperty("nextJarSha256").orNull?.trim()?.lowe
 val nextJarProp = providers.gradleProperty("nextJar").orNull?.trim()
 val shaGenDir = layout.buildDirectory.dir("generated-migrator-sha")
 
+val allowNoKeysProp = providers.gradleProperty("allowNoKeys").orNull ?: ""
+val allowLegacyKeysProp = providers.gradleProperty("allowLegacyKeys").orNull ?: ""
+
 val prepareNextJarSha by tasks.registering {
     inputs.property("nextJarSha256", nextShaProp ?: "")
     inputs.property("nextJar", nextJarProp ?: "")
+    inputs.property("allowNoKeys", allowNoKeysProp)
+    inputs.property("allowLegacyKeys", allowLegacyKeysProp)
     if (nextJarProp != null) {
         inputs.file(rootProject.file(nextJarProp))
     } else if (nextShaProp == null) {

@@ -143,8 +143,15 @@ class StaticServer:
         class Handler(http.server.BaseHTTPRequestHandler):
             def do_GET(self):
                 if self.path in parent.overrides:
-                    code, data = parent.overrides[self.path]
+                    entry = parent.overrides[self.path]
+                    if len(entry) == 3:
+                        code, data, extra_headers = entry
+                    else:
+                        code, data = entry
+                        extra_headers = {}
                     self.send_response(code)
+                    for hk, hv in extra_headers.items():
+                        self.send_header(hk, hv)
                     self.send_header("Content-Length", str(len(data)))
                     self.end_headers()
                     self.wfile.write(data)
@@ -1098,7 +1105,107 @@ public class UnionUriTest {
             assert not (offline_cache / "core" / "keys.json").exists(), "local-only CLI commands should not fetch remote keys.json"
             print("[PASS] 25: Offline local-only CLI commands (--help, hash) run without network self-update")
 
-            print("\nALL 25 SELF-UPDATE, MIGRATION & SECURITY REGRESSION TESTS PASSED!")
+            # ------------------------------------------------------------------
+            # 26. CLI exit-code-2 (usage errors in verify/install) cleanly deletes trying.json
+            #     without blacklisting the healthy core
+            # ------------------------------------------------------------------
+            exit2_cache = tmp / "exit2_cli_cache"
+            r_v_usage = run([
+                JAVA,
+                f"-Dpacksync.root={pinned_root}",
+                f"-Dpacksync.cacheDir={exit2_cache}",
+                "-Dpacksync.insecureDev=true",
+                "-Djava.awt.headless=true",
+                "-jar", str(BOOT_JAR),
+                "verify",
+            ], check=False)
+            assert r_v_usage.returncode == 2, (r_v_usage.returncode, r_v_usage.stdout, r_v_usage.stderr)
+            assert not (exit2_cache / "core" / "trying.json").exists(), "trying.json must be cleaned up on exit code 2"
+            st_e2 = json.loads((exit2_cache / "core" / "state.json").read_text())
+            assert st_e2.get("failed_sha256s", []) == [], f"healthy core must not be blacklisted: {st_e2}"
+            print("[PASS] 26: CLI exit-code-2 paths clean up trying.json without blacklisting healthy core")
+
+            # ------------------------------------------------------------------
+            # 27. BootHttp rejects cross-origin redirects on /client/keys.json fail-closed
+            # ------------------------------------------------------------------
+            redir_game = tmp / "game_xorigin_redir"
+            redir_game.mkdir()
+            srv.overrides["/client/keys.json"] = (302, b"", {"Location": "https://evil.example.com/client/keys.json"})
+            try:
+                r_xorig = run_agent(BOOT_JAR, dummy_jar, redir_game, manifest_url, root_path=pinned_root, check=False)
+                assert r_xorig.returncode != 0, "Cross-origin redirect must fail closed"
+                assert "cross-origin redirect" in (r_xorig.stdout + r_xorig.stderr).lower(), (r_xorig.stdout, r_xorig.stderr)
+            finally:
+                srv.overrides.pop("/client/keys.json", None)
+            print("[PASS] 27: BootHttp rejected cross-origin redirect on /client/keys.json fail-closed")
+
+            # ------------------------------------------------------------------
+            # 28. `java -jar packsync.jar verify <manifest.json>` enforces per-pack packs[] scope
+            # ------------------------------------------------------------------
+            scoped_sk, scoped_pk, _ = keygen(tmp, "scoped-side-op")
+            # Build a temporary standalone server whose /client/keys.json scopes scoped_sk ONLY to 'other-pack'
+            scoped_dir = tmp / "scoped_srv_data"
+            scoped_dir.mkdir()
+            scoped_srv = StaticServer(scoped_dir)
+            try:
+                s_orig = scoped_srv.origin
+                sr1_sk, sr1_pk, _ = keygen(tmp, "sr1")
+                sr1_prop = tmp / "sr1.psproposal"
+                sr1_raw = tmp / "sr1-root.json"
+                run([
+                    str(SRV), "root", "init",
+                    "--origin", s_orig, "--threshold", "1",
+                    "--pub", str(sr1_pk),
+                    "--key", str(sr1_sk),
+                    "-o", str(sr1_prop), "--raw-out", str(sr1_raw),
+                    "--insecure-dev", "--passphrase-env", "PACKSYNC_TEST_PASS",
+                ])
+                (scoped_dir / "client" / "root").mkdir(parents=True, exist_ok=True)
+                shutil.copy2(sr1_raw, scoped_dir / "client" / "root" / "1.json")
+                sks_prop = tmp / "sks.psproposal"
+                run([
+                    str(SRV), "keyset", "propose",
+                    "--origin", s_orig,
+                    "--add", str(scoped_pk),
+                    "--roles", "client,pack,index",
+                    "--packs", "other-pack",
+                    "--client-threshold", "1", "--pack-threshold", "1", "--index-threshold", "1",
+                    "--expires-days", "30",
+                    "--key", str(sr1_sk),
+                    "-o", str(sks_prop),
+                    "--insecure-dev", "--passphrase-env", "PACKSYNC_TEST_PASS",
+                ])
+                sks_env = json.loads(sks_prop.read_text())["envelope"]
+                (scoped_dir / "client" / "keys.json").write_text(json.dumps(sks_env))
+                # Publish 'demo' pack signed by scoped_sk (which is ONLY authorized for 'other-pack'!)
+                scoped_pub_data = tmp / "scoped_pub_data"
+                run([
+                    str(SRV), "publish", str(pack_src),
+                    "--data", str(scoped_pub_data),
+                    "--base-url", s_orig,
+                    "--key", str(scoped_sk),
+                    "--insecure-dev", "--passphrase-env", "PACKSYNC_TEST_PASS",
+                ])
+                scoped_mf = scoped_pub_data / "packs" / "demo" / "full" / "manifest.json"
+                scoped_cache = tmp / "scoped_verify_cache"
+                r_sv = run([
+                    JAVA,
+                    f"-Dpacksync.root={sr1_raw}",
+                    f"-Dpacksync.cacheDir={scoped_cache}",
+                    "-Dpacksync.insecureDev=true",
+                    "-Djava.awt.headless=true",
+                    "-jar", str(BOOT_JAR),
+                    "verify", str(scoped_mf),
+                ], check=False)
+                assert r_sv.returncode != 0, (r_sv.stdout, r_sv.stderr)
+                assert "not signed by enough keys authorized for this pack" in (r_sv.stdout + r_sv.stderr), (
+                    r_sv.stdout, r_sv.stderr
+                )
+            finally:
+                scoped_srv.close()
+            print("[PASS] 28: CLI verify enforces per-pack packs[] scope from dynamic /client/keys.json")
+
+            print("\nALL 28 SELF-UPDATE, MIGRATION & SECURITY REGRESSION TESTS PASSED!")
         finally:
             srv.close()
 

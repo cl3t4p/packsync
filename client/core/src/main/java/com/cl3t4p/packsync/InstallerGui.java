@@ -101,15 +101,22 @@ public final class InstallerGui {
         if (icon != null) frame.setIconImage(java.awt.Toolkit.getDefaultToolkit().createImage(icon));
         frame.setContentPane(buildContent());
         frame.getRootPane().setDefaultButton(install);
-        frame.setDefaultCloseOperation(JFrame.DISPOSE_ON_CLOSE);
-        if (closed != null) {
-            frame.addWindowListener(new java.awt.event.WindowAdapter() {
-                @Override
-                public void windowClosed(java.awt.event.WindowEvent e) {
-                    closed.countDown();
+        frame.setDefaultCloseOperation(JFrame.DO_NOTHING_ON_CLOSE);
+        frame.addWindowListener(new java.awt.event.WindowAdapter() {
+            @Override
+            public void windowClosing(java.awt.event.WindowEvent e) {
+                if (busy) {
+                    status.setText("Please wait for the current operation to finish before closing.");
+                    return;
                 }
-            });
-        }
+                frame.dispose();
+            }
+
+            @Override
+            public void windowClosed(java.awt.event.WindowEvent e) {
+                if (closed != null) closed.countDown();
+            }
+        });
         frame.pack();
         frame.setMinimumSize(new Dimension(640, frame.getHeight()));
         frame.setLocationRelativeTo(null);
@@ -186,7 +193,7 @@ public final class InstallerGui {
         }));
         install.addActionListener(e -> install());
         extract.addActionListener(e -> extract());
-        close.addActionListener(e -> { if (frame != null) frame.dispose(); });
+        close.addActionListener(e -> { if (!busy && frame != null) frame.dispose(); });
         install.setEnabled(false);
         extract.setEnabled(false);
         return root;
@@ -446,7 +453,7 @@ public final class InstallerGui {
 
     private void setBusy(boolean b) {
         busy = b;
-        for (JComponent c : new JComponent[] {launcher, server, load, pack, variant, memory, mcDir, gameDir, syncNow})
+        for (JComponent c : new JComponent[] {launcher, server, load, pack, variant, memory, mcDir, gameDir, syncNow, close})
             c.setEnabled(!b);
         install.setEnabled(!b && pack.getSelectedItem() != null);
         extract.setEnabled(!b && pack.getSelectedItem() != null);

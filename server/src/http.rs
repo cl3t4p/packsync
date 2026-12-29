@@ -1988,18 +1988,37 @@ impl Drop for VerifyFlagGuard {
     }
 }
 
-async fn api_client_status(State(st): State<Arc<AppState>>) -> Response {
+async fn api_client_status(
+    State(st): State<Arc<AppState>>,
+    Extension((_auth, ident)): Extension<(Arc<AuthManager>, AuthIdentity)>,
+) -> Response {
     let data_dir = st.data_dir.clone();
     let pinned = st.pinned_root_path.clone();
     let origin = st.public_origin.clone();
     let insecure_dev = st.insecure_dev;
+    let via_cli_token = ident.via_cli_token;
     let res = tokio::task::spawn_blocking(move || {
-        crate::client_trust::build_client_status_json(
+        let mut val = crate::client_trust::build_client_status_json(
             &data_dir,
             pinned.as_deref(),
             origin.as_deref(),
             insecure_dev,
-        )
+        );
+        // Consistent with /api/admin/status: omit maintainers' OIDC principal bindings from CLI token responses
+        if via_cli_token
+            && let Some(keys_arr) = val
+                .get_mut("keys")
+                .and_then(Value::as_object_mut)
+                .and_then(|k| k.get_mut("keys"))
+                .and_then(Value::as_array_mut)
+        {
+            for entry in keys_arr {
+                if let Some(obj) = entry.as_object_mut() {
+                    obj.remove("principals");
+                }
+            }
+        }
+        val
     })
     .await;
     match res {

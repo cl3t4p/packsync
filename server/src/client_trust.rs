@@ -1982,14 +1982,6 @@ fn trust_http_agent(timeout_secs: u64) -> ureq::Agent {
     ureq::Agent::new_with_config(cfg)
 }
 
-fn read_envelope_revision_hint(env: &SignedEnvelope) -> u64 {
-    B64.decode(&env.payload_b64)
-        .ok()
-        .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
-        .and_then(|v| v.get("revision").and_then(Value::as_u64))
-        .unwrap_or(0)
-}
-
 fn fetch_remote_json<T: for<'de> Deserialize<'de>>(url: &str) -> Result<Option<T>, String> {
     let agent = trust_http_agent(60);
     let resp = agent
@@ -2358,7 +2350,8 @@ pub fn sync_remote_trust(opts: &TrustSyncOptions) -> Result<SyncedRemoteTrust, S
     };
     let (keyset, keyset_error) = match fetch_remote_json::<SignedEnvelope>(&keys_url)? {
         Some(env) => {
-            remote_keyset_revision = remote_keyset_revision.max(read_envelope_revision_hint(&env));
+            // Never trust unverified remote revision fields before signature verification
+            // (defends against a compromised server setting revision=u64::MAX to DoS cosign/propose).
             match verify_keyset_envelope(
                 &env,
                 &root,
@@ -2417,8 +2410,7 @@ pub fn sync_remote_trust(opts: &TrustSyncOptions) -> Result<SyncedRemoteTrust, S
         let rel_url = format!("{origin}/client/release.json");
         match fetch_remote_json::<SignedEnvelope>(&rel_url)? {
             Some(env) => {
-                remote_release_revision =
-                    remote_release_revision.max(read_envelope_revision_hint(&env));
+                // Never trust unverified remote revision fields before signature verification.
                 match verify_client_release_envelope(
                     &env,
                     ks,
@@ -2826,7 +2818,7 @@ pub struct KeysetProposeOptions<'a> {
     pub trust_cache: Option<PathBuf>,
     pub trust_on_first_use: bool,
     pub add_pubs: Vec<PathBuf>,
-    pub roles: Vec<String>,
+    pub roles: Option<Vec<String>>,
     pub packs: Option<Vec<String>>,
     pub principals: Option<Vec<String>>,
     pub revoke: Vec<String>,
@@ -2886,11 +2878,17 @@ pub fn run_keyset_propose(opts: KeysetProposeOptions<'_>) -> Result<(), String> 
         }
     }
 
-    let add_roles = if opts.roles.is_empty() {
-        vec!["client".into(), "pack".into(), "index".into()]
-    } else {
-        opts.roles.clone()
-    };
+    let explicit_roles = opts.roles.as_ref().filter(|r| !r.is_empty()).cloned();
+    if let Some(ref ps) = opts.principals {
+        for p in ps {
+            if !p.trim().starts_with("sub:") {
+                eprintln!(
+                    "WARNING: principal '{}' does not use an opaque 'sub:' prefix; /client/keys.json is public, so prefer 'sub:<authentik_sub>' over usernames",
+                    sanitize_terminal_str(p)
+                );
+            }
+        }
+    }
     let add_entries = read_single_or_bundle_pubkeys(&opts.add_pubs)?;
     if opts.principals.as_ref().is_some_and(|p| !p.is_empty()) && add_entries.len() > 1 {
         return Err(
@@ -2899,18 +2897,30 @@ pub fn run_keyset_propose(opts: KeysetProposeOptions<'_>) -> Result<(), String> 
         );
     }
     for entry in add_entries {
-        let prev_principals = keys
-            .iter()
-            .find(|k| k.key_id == entry.key_id)
-            .and_then(|k| k.principals.clone());
+        let prev_entry = keys.iter().find(|k| k.key_id == entry.key_id).cloned();
+        let effective_roles = explicit_roles
+            .clone()
+            .or_else(|| prev_entry.as_ref().map(|k| k.roles.clone()))
+            .unwrap_or_else(|| vec!["client".into(), "pack".into(), "index".into()]);
+        let effective_packs = opts
+            .packs
+            .clone()
+            .or_else(|| prev_entry.as_ref().and_then(|k| k.packs.clone()));
+        let effective_principals = opts
+            .principals
+            .clone()
+            .or_else(|| prev_entry.as_ref().and_then(|k| k.principals.clone()));
+        let effective_label = entry
+            .label
+            .or_else(|| prev_entry.as_ref().and_then(|k| k.label.clone()));
         keys.retain(|k| k.key_id != entry.key_id);
         keys.push(OperationalKeyEntry {
             key_id: entry.key_id,
             alg: entry.alg,
-            label: entry.label,
-            roles: add_roles.clone(),
-            packs: opts.packs.clone(),
-            principals: opts.principals.clone().or(prev_principals),
+            label: effective_label,
+            roles: effective_roles,
+            packs: effective_packs,
+            principals: effective_principals,
             ed25519: entry.ed25519,
             ml_dsa_87: entry.ml_dsa_87,
         });
@@ -3240,9 +3250,28 @@ pub fn run_cosign(opts: CosignOptions<'_>) -> Result<(), String> {
                 .map_err(|e| format!("parse root payload: {e}"))?;
             let exp_origin = synced.as_ref().map(|s| s.origin.as_str());
             let next_pks = validate_root_payload(&next, exp_origin, opts.insecure_dev)?;
-            let prev = synced.as_ref().and_then(|s| s.root.as_ref());
+            let mut prev = synced.as_ref().and_then(|s| s.root.as_ref());
             if let Some(p) = prev {
-                if next.version != p.payload.version + 1 {
+                if next.version == 1 && p.payload.version == 1 {
+                    // If local trust cache was pre-seeded with Root v1 before initial server commit,
+                    // allow co-signing Root v1 iff remote /client/root/1.json does not exist yet
+                    // AND the proposal matches the cached pinned Root v1.
+                    let remote_v1_url = format!("{}/client/root/1.json", synced.as_ref().unwrap().origin);
+                    let remote_v1_exists = fetch_remote_json::<SignedEnvelope>(&remote_v1_url)?.is_some();
+                    if remote_v1_exists {
+                        return Err(format!(
+                            "SECURITY ERROR: root proposal version is v1, expected sequential v2 (server already has Root v1)"
+                        ));
+                    }
+                    let cached_ids: BTreeSet<&str> = p.keys.iter().map(|k| k.key_id.as_str()).collect();
+                    let prop_ids: BTreeSet<&str> = next_pks.iter().map(|k| k.key_id.as_str()).collect();
+                    if cached_ids != prop_ids || p.payload.threshold != next.threshold || p.payload.origin != next.origin {
+                        return Err(
+                            "SECURITY ERROR: Root v1 proposal does not match cached pinned Root v1".into()
+                        );
+                    }
+                    prev = None;
+                } else if next.version != p.payload.version + 1 {
                     return Err(format!(
                         "SECURITY ERROR: root proposal version is v{}, expected sequential v{} (server is at v{})",
                         next.version,
@@ -4357,5 +4386,241 @@ mod tests {
         })
         .unwrap_err();
         assert!(err.contains("expired"), "got: {err}");
+    }
+
+    #[test]
+    fn keyset_propose_preserves_existing_roles_and_packs_when_omitted() {
+        let dir = tempfile::tempdir().unwrap();
+        let origin = "https://packs.example.com";
+        let r1 = HybridKeyPair::generate(Some("r1".into())).unwrap();
+        let op_scoped = HybridKeyPair::generate(Some("side-op".into())).unwrap();
+        let op_admin = HybridKeyPair::generate(Some("admin-op".into())).unwrap();
+
+        let op_scoped_pub = dir.path().join("side-op.pub.json");
+        atomic_write_json(&op_scoped_pub, &op_scoped.public_entry()).unwrap();
+
+        let cur_ks = OperationalKeysetPayload {
+            schema: 1,
+            revision: 3,
+            origin: origin.into(),
+            generated: Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true),
+            expires: (Utc::now() + Duration::days(90)).to_rfc3339_opts(SecondsFormat::Secs, true),
+            thresholds: RoleThresholds { client: 1, pack: 1, index: 1 },
+            keys: vec![
+                OperationalKeyEntry {
+                    key_id: op_scoped.key_id.clone(),
+                    alg: "ed25519+ml-dsa-87".into(),
+                    label: op_scoped.label.clone(),
+                    roles: vec!["pack".into()],
+                    packs: Some(vec!["side-pack".into()]),
+                    principals: None,
+                    ed25519: op_scoped.public_entry().ed25519,
+                    ml_dsa_87: op_scoped.public_entry().ml_dsa_87,
+                },
+                OperationalKeyEntry {
+                    key_id: op_admin.key_id.clone(),
+                    alg: "ed25519+ml-dsa-87".into(),
+                    label: op_admin.label.clone(),
+                    roles: vec!["client".into(), "pack".into(), "index".into()],
+                    packs: Some(vec!["*".into()]),
+                    principals: Some(vec!["sub:admin-sub".into()]),
+                    ed25519: op_admin.public_entry().ed25519,
+                    ml_dsa_87: op_admin.public_entry().ml_dsa_87,
+                },
+            ],
+        };
+        let cur_path = dir.path().join("current-keys.json");
+        let cur_env = sign_envelope(&serde_json::to_vec_pretty(&cur_ks).unwrap(), CTX_KEYS, &[&r1]).unwrap();
+        atomic_write_json(&cur_path, &cur_env).unwrap();
+
+        // Update op_scoped ONLY to bind --principal, omitting --roles and --packs:
+        // must NOT silently escalate to client/index or wildcard "*" packs!
+        let out_prop = dir.path().join("keys-rev4.psproposal");
+        run_keyset_propose(KeysetProposeOptions {
+            server: None,
+            origin: None,
+            current_keys: Some(cur_path),
+            root_keys: None,
+            trust_cache: None,
+            trust_on_first_use: false,
+            add_pubs: vec![op_scoped_pub],
+            roles: None,
+            packs: None,
+            principals: Some(vec!["sub:side-sub".into()]),
+            revoke: vec![],
+            revision_override: None,
+            client_threshold: None,
+            pack_threshold: None,
+            index_threshold: None,
+            expires_days: 90,
+            signers: vec![&r1],
+            out: out_prop.clone(),
+            insecure_dev: false,
+        })
+        .unwrap();
+
+        let prop: ProposalFile = serde_json::from_str(&fs::read_to_string(&out_prop).unwrap()).unwrap();
+        let bytes = B64.decode(&prop.envelope.payload_b64).unwrap();
+        let next: OperationalKeysetPayload = serde_json::from_slice(&bytes).unwrap();
+        let updated = next.keys.iter().find(|k| k.key_id == op_scoped.key_id).unwrap();
+        assert_eq!(updated.roles, vec!["pack".to_string()]);
+        assert_eq!(updated.packs, Some(vec!["side-pack".to_string()]));
+        assert_eq!(updated.principals, Some(vec!["sub:side-sub".to_string()]));
+    }
+
+    #[test]
+    fn unverified_remote_huge_revision_does_not_dos_cosign_or_poison_propose() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::thread;
+
+        let dir = tempfile::tempdir().unwrap();
+        let r1 = HybridKeyPair::generate(Some("r1".into())).unwrap();
+        let r2 = HybridKeyPair::generate(Some("r2".into())).unwrap();
+        let attacker = HybridKeyPair::generate(Some("attacker".into())).unwrap();
+        let op1 = HybridKeyPair::generate(Some("op1".into())).unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let origin = format!("http://127.0.0.1:{port}");
+
+        let root1_env = make_root(&origin, 1, 2, &[&r1, &r2], &[&r1, &r2]);
+        let pinned_path = dir.path().join("pinned-root.json");
+        atomic_write_json(&pinned_path, &root1_env).unwrap();
+
+        // Serve forged /client/keys.json with u64::MAX revision signed by attacker (invalid signature!)
+        let forged_ks = OperationalKeysetPayload {
+            schema: 1,
+            revision: u64::MAX,
+            origin: origin.clone(),
+            generated: Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true),
+            expires: (Utc::now() + Duration::days(30)).to_rfc3339_opts(SecondsFormat::Secs, true),
+            thresholds: RoleThresholds { client: 1, pack: 1, index: 1 },
+            keys: vec![OperationalKeyEntry {
+                key_id: attacker.key_id.clone(),
+                alg: "ed25519+ml-dsa-87".into(),
+                label: None,
+                roles: vec!["client".into(), "pack".into(), "index".into()],
+                packs: None,
+                principals: None,
+                ed25519: attacker.public_entry().ed25519,
+                ml_dsa_87: attacker.public_entry().ml_dsa_87,
+            }],
+        };
+        let forged_env = sign_envelope(&serde_json::to_vec(&forged_ks).unwrap(), CTX_KEYS, &[&attacker]).unwrap();
+        let forged_body = serde_json::to_string(&forged_env).unwrap();
+
+        let srv = thread::spawn(move || {
+            for _ in 0..8 {
+                let Ok((mut stream, _)) = listener.accept() else { break };
+                let mut buf = [0u8; 2048];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let path = req.split_whitespace().nth(1).unwrap_or("/");
+                let resp = if path == "/client/keys.json" {
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        forged_body.len(),
+                        forged_body
+                    )
+                } else {
+                    "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string()
+                };
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+
+        let cache = dir.path().join("trust-cache");
+        // Seed local trust cache with Root v1 (even while remote /client/root/1.json returns 404)
+        let synced = sync_remote_trust(&TrustSyncOptions {
+            server_origin: origin.clone(),
+            root_keys: Some(pinned_path.clone()),
+            trust_cache: Some(cache.clone()),
+            trust_on_first_use: false,
+            interactive: false,
+            insecure_dev: true,
+        })
+        .unwrap();
+        assert!(synced.keyset_error.is_some());
+        assert_eq!(synced.remote_keyset_revision, 0, "unverified forged revision must NOT pollute remote_keyset_revision");
+
+        // Build legitimate rev 1 keys.json proposal and cosign against --server (must NOT be DoS'd by u64::MAX forged response!)
+        let legit_ks = OperationalKeysetPayload {
+            schema: 1,
+            revision: 1,
+            origin: origin.clone(),
+            generated: Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true),
+            expires: (Utc::now() + Duration::days(180)).to_rfc3339_opts(SecondsFormat::Secs, true),
+            thresholds: RoleThresholds { client: 1, pack: 1, index: 1 },
+            keys: vec![OperationalKeyEntry {
+                key_id: op1.key_id.clone(),
+                alg: "ed25519+ml-dsa-87".into(),
+                label: op1.label.clone(),
+                roles: vec!["client".into(), "pack".into(), "index".into()],
+                packs: None,
+                principals: None,
+                ed25519: op1.public_entry().ed25519,
+                ml_dsa_87: op1.public_entry().ml_dsa_87,
+            }],
+        };
+        let ks_prop = dir.path().join("legit-keys.psproposal");
+        atomic_write_json(
+            &ks_prop,
+            &ProposalFile {
+                format: PROPOSAL_FORMAT.into(),
+                kind: "keys".into(),
+                ctx: CTX_KEYS.into(),
+                envelope: sign_envelope(&serde_json::to_vec_pretty(&legit_ks).unwrap(), CTX_KEYS, &[&r1]).unwrap(),
+                core_jar_b64: None,
+            },
+        )
+        .unwrap();
+        run_cosign(CosignOptions {
+            input: ks_prop,
+            out: None,
+            raw_envelope_out: None,
+            signer: &r2,
+            push: false,
+            server: Some(origin.clone()),
+            root_keys: Some(pinned_path.clone()),
+            trust_cache: Some(cache.clone()),
+            trust_on_first_use: false,
+            token: None,
+            yes: true,
+            insecure_dev: true,
+        })
+        .unwrap();
+
+        // Also verify pre-seeded Root v1 cache allows cosigning Root v1 proposal while remote /client/root/1.json is 404
+        let r1_prop = dir.path().join("root-v1.psproposal");
+        let r1_only_env = make_root(&origin, 1, 2, &[&r1], &[&r1, &r2]);
+        atomic_write_json(
+            &r1_prop,
+            &ProposalFile {
+                format: PROPOSAL_FORMAT.into(),
+                kind: "root".into(),
+                ctx: CTX_ROOT.into(),
+                envelope: r1_only_env,
+                core_jar_b64: None,
+            },
+        )
+        .unwrap();
+        run_cosign(CosignOptions {
+            input: r1_prop,
+            out: None,
+            raw_envelope_out: None,
+            signer: &r2,
+            push: false,
+            server: Some(origin.clone()),
+            root_keys: Some(pinned_path),
+            trust_cache: Some(cache),
+            trust_on_first_use: false,
+            token: None,
+            yes: true,
+            insecure_dev: true,
+        })
+        .unwrap();
+
+        drop(srv);
     }
 }

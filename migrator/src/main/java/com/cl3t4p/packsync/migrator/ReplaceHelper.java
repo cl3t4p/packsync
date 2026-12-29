@@ -99,6 +99,11 @@ public final class ReplaceHelper {
         }
 
         try {
+            if (Files.exists(normDst, LinkOption.NOFOLLOW_LINKS)
+                    && PathSafety.jarContainsRootMetadata(normDst)) {
+                log(logFile, "INFO: destination already contains " + PathSafety.ROOT_ENTRY + "; skipping duplicate replace");
+                return true;
+            }
             String srcSha = PathSafety.sha256(normSrc);
             if (!expectedSha.equals(srcSha)) {
                 log(logFile, "WARN: source SHA-256 mismatch (got " + srcSha + ", expected " + expectedSha + ")");
@@ -109,13 +114,19 @@ public final class ReplaceHelper {
                 return false;
             }
 
-            Path staged = normDst.resolveSibling(normDst.getFileName() + ".new");
+            Path staged = Files.createTempFile(normDst.getParent(), "." + normDst.getFileName() + ".", ".new");
             if (!PathSafety.isSafeUnderRoot(normGame, staged)) {
+                try { Files.deleteIfExists(staged); } catch (IOException ignored) {}
                 log(logFile, "WARN: unsafe staged path " + staged);
                 return false;
             }
 
-            PathSafety.copyAndFsync(normSrc, staged);
+            try {
+                PathSafety.copyAndFsync(normSrc, staged);
+            } catch (IOException e) {
+                try { Files.deleteIfExists(staged); } catch (IOException ignored) {}
+                throw e;
+            }
             String stagedSha = PathSafety.sha256(staged);
             if (!expectedSha.equals(stagedSha)) {
                 try { Files.deleteIfExists(staged); } catch (IOException ignored) {}
