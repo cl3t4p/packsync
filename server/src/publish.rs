@@ -624,6 +624,15 @@ pub fn run_publish(opts: PublishOptions<'_>) -> Result<(), String> {
     let idx_val = serde_json::to_value(&index_payload).unwrap();
     write_index_html(&opts.data_dir.join("index.html"), &idx_val, &key_ids)?;
 
+    let mut pub_details = serde_json::Map::new();
+    pub_details.insert("index_revision".into(), json!(idx_rev));
+    pub_details.insert("packs".into(), json!(audit_packs));
+    if opts.client_jar.is_some() {
+        pub_details.insert("has_installer_jar".into(), json!(true));
+        if let Some(ref isha) = index_payload.installer_sha256 {
+            pub_details.insert("installer_sha256".into(), json!(isha));
+        }
+    }
     append_audit_log(
         &opts.data_dir,
         &AuditLogEntry {
@@ -631,10 +640,7 @@ pub fn run_publish(opts: PublishOptions<'_>) -> Result<(), String> {
             user: current_user(),
             action: "publish".to_string(),
             key_ids: key_ids.clone(),
-            details: json!({
-                "index_revision": idx_rev,
-                "packs": audit_packs,
-            }),
+            details: serde_json::Value::Object(pub_details),
         },
     )?;
 

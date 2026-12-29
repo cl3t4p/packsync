@@ -1318,6 +1318,30 @@ fn apply_bundle_reader<R: Read + Seek>(
     write_index_html(&data_dir.join("index.html"), &idx_val, &key_id_vec)?;
 
     // 6. Audit log
+    let aux_audit: Vec<Value> = verified
+        .aux_entries
+        .iter()
+        .map(|(_, zip_name, sha)| json!({ "path": zip_name, "sha256": sha }))
+        .collect();
+    let mut details_map = serde_json::Map::new();
+    details_map.insert("auth_via".into(), json!(auth_via));
+    details_map.insert("index_revision".into(), json!(verified.index_payload.revision));
+    details_map.insert("variants".into(), json!(verified.preview.variants));
+    details_map.insert("removed_variants".into(), json!(verified.meta.removed_variants));
+    details_map.insert("removed_packs".into(), json!(verified.meta.removed_packs));
+    if verified.preview.has_installer_jar {
+        details_map.insert("has_installer_jar".into(), json!(true));
+        if let Some(ref isha) = verified.index_payload.installer_sha256 {
+            details_map.insert("installer_sha256".into(), json!(isha));
+        }
+    }
+    if verified.preview.launcher_bundles > 0 {
+        details_map.insert("launcher_bundles".into(), json!(verified.preview.launcher_bundles));
+    }
+    if !aux_audit.is_empty() {
+        details_map.insert("aux_files".into(), Value::Array(aux_audit));
+    }
+
     append_audit_log(
         data_dir,
         &AuditLogEntry {
@@ -1325,13 +1349,7 @@ fn apply_bundle_reader<R: Read + Seek>(
             user: actor_user.to_string(),
             action: format!("remote-{}", verified.meta.action),
             key_ids: key_id_vec,
-            details: json!({
-                "auth_via": auth_via,
-                "index_revision": verified.index_payload.revision,
-                "variants": verified.preview.variants,
-                "removed_variants": verified.meta.removed_variants,
-                "removed_packs": verified.meta.removed_packs,
-            }),
+            details: Value::Object(details_map),
         },
     )?;
 
@@ -3028,5 +3046,30 @@ mod tests {
         let forged_other_pack = sign_envelope(b"{}", CTX_MANIFEST, &[&op_pack_only]).unwrap();
         assert!(owned.verify_manifest(&forged_other_pack, "main-pack").is_err(), "side-pack key must not verify main-pack");
         assert!(owned.verify_manifest(&forged_other_pack, "side-pack").is_ok());
+    }
+
+    #[test]
+    fn bundle_apply_records_installer_jar_and_aux_in_audit_log() {
+        let dir = tempfile::tempdir().unwrap();
+        let kp = HybridKeyPair::generate(Some("test".into())).unwrap();
+        let pk = kp.to_public().unwrap();
+        let fake_jar = b"PK\x03\x04fake-packsync-installer-jar";
+        let jar_sha = hex::encode(Sha256::digest(fake_jar));
+        let bundle = make_signed_bundle(
+            &kp,
+            "publish",
+            &[("packsync-installer.jar", fake_jar)],
+            true,
+            Some(jar_sha.clone()),
+        );
+        apply_psbundle(&bundle, dir.path(), &[pk], None, "alice", "oidc-ui").unwrap();
+        let log_raw = fs::read_to_string(dir.path().join("publish.log")).unwrap();
+        let entry: Value = serde_json::from_str(log_raw.lines().last().unwrap()).unwrap();
+        assert_eq!(entry["details"]["has_installer_jar"], Value::Bool(true));
+        assert_eq!(entry["details"]["installer_sha256"].as_str(), Some(jar_sha.as_str()));
+        let aux = entry["details"]["aux_files"].as_array().unwrap();
+        assert_eq!(aux.len(), 1);
+        assert_eq!(aux[0]["path"].as_str(), Some("packsync-installer.jar"));
+        assert_eq!(aux[0]["sha256"].as_str(), Some(jar_sha.as_str()));
     }
 }

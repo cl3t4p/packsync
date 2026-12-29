@@ -1042,6 +1042,11 @@ function auditActionTitle(action) {
     'bundle-preview-rejected': 'Bundle Preview Rejected',
     'bundle-apply-rejected': 'Bundle Apply Rejected',
     'publish-rejected': 'CLI Publish Rejected',
+    'client-root-update': 'Root Trust Updated',
+    'client-keys-update': 'Operational Keyset Updated',
+    'client-release-update': 'Client Core Release Published',
+    'client-proposal-preview-rejected': 'Trust Proposal Preview Rejected',
+    'client-proposal-apply-rejected': 'Trust Proposal Commit Rejected',
   };
   return map[action] || action;
 }
@@ -1051,6 +1056,8 @@ function renderAuditDetails(e, idx) {
   const lines = [];
   const metaPills = [];
   if (d.index_revision != null) metaPills.push(`<span class="pill">index rev ${esc(d.index_revision)}</span>`);
+  if (d.has_installer_jar) metaPills.push(`<span class="pill accent">installer JAR updated</span>`);
+  if (d.launcher_bundles) metaPills.push(`<span class="pill">${esc(d.launcher_bundles)} launcher bundle(s)</span>`);
   if (d.auth_via) metaPills.push(`<span class="pill">${esc(d.auth_via)}</span>`);
   if (d.ip) metaPills.push(`<span class="pill">ip ${esc(d.ip)}</span>`);
   if (d.token_id) metaPills.push(`<span class="pill">token ${esc(d.token_id)}</span>`);
@@ -1101,6 +1108,16 @@ function renderAuditDetails(e, idx) {
   }
   if (d.removed_key) {
     lines.push(`<div class="audit-line diff-rem">Removed key: <code>${esc(String(d.removed_key).slice(0, 12))}…</code></div>`);
+  }
+  if (e.action === 'client-root-update' && d.version != null) {
+    lines.push(`<div class="audit-line">Root <b>v${esc(d.version)}</b> <span class="muted">(threshold ${esc(d.threshold)}-of-${Array.isArray(d.key_ids) ? d.key_ids.length : '?'})</span></div>`);
+  } else if (e.action === 'client-keys-update' && d.revision != null) {
+    lines.push(`<div class="audit-line">Operational keyset <b>rev ${esc(d.revision)}</b> <span class="muted">(${Array.isArray(d.key_ids) ? d.key_ids.length : '?'} key(s), expires ${esc(d.expires || '—')})</span></div>`);
+  } else if (e.action === 'client-release-update' && d.version != null) {
+    lines.push(`<div class="audit-line"><code>packsync-core.jar</code> <b>v${esc(d.version)}</b> <span class="muted">(rev ${esc(d.revision)}, ${fmtBytes(Number(d.size) || 0)}, Java ${esc(d.min_java || 17)}+)</span></div>`);
+  }
+  if (d.installer_sha256) {
+    lines.push(`<div class="audit-line"><span class="muted">Installer SHA-256:</span> <code>${esc(String(d.installer_sha256).slice(0, 16))}…</code></div>`);
   }
   if (d.reason) {
     lines.push(`<div class="audit-line diff-rem">${esc(d.reason)}</div>`);
@@ -1209,6 +1226,9 @@ function openAuditModal(idx) {
     ['modrinth_files', 'Modrinth CDN Files', v => `<b>${esc(v)}</b>`],
     ['override_files', 'Override Files', v => `<b>${esc(v)}</b>`],
     ['skipped_files', 'Skipped Files', v => `<b>${esc(v)}</b>`],
+    ['has_installer_jar', 'Installer JAR Updated', v => `<span class="pill ${v ? 'accent' : ''}">${v ? 'Yes (packsync-installer.jar)' : 'No'}</span>`],
+    ['launcher_bundles', 'Launcher Bundles Updated', v => `<b>${esc(v)}</b>`],
+    ['installer_sha256', 'Installer SHA-256', v => `<button type="button" class="key-chip" title="${esc(v)} (click to copy)" data-copy="${esc(v)}" data-copy-label="Copied Installer SHA-256">${esc(v)}</button>`, true],
     ['removed_key', 'Removed Key ID', v => `<button type="button" class="key-chip" title="${esc(v)} (click to copy)" data-copy="${esc(v)}" data-copy-label="Copied Key ID">${esc(v)}</button>`, true],
   ];
   for (const [key, label, fmt, wide] of detailFields) {
@@ -1231,6 +1251,22 @@ function openAuditModal(idx) {
       <div class="audit-section">
         <h3>Added Trusted Key(s)</h3>
         <div class="chip-wrap">${d.added_keys.map(k => `<button type="button" class="key-chip" data-copy="${esc(k)}" data-copy-label="Copied Key ID">${esc(k)}</button>`).join(' ')}</div>
+      </div>
+    `;
+  }
+
+  if (Array.isArray(d.aux_files) && d.aux_files.length) {
+    consumedDetailKeys.add('aux_files');
+    sectionsHtml += `
+      <div class="audit-section">
+        <h3>Updated Installer &amp; Launcher Archives (${d.aux_files.length})</h3>
+        <div class="table-wrap"><table>
+          <thead><tr><th>Archive Path</th><th>SHA-256</th></tr></thead>
+          <tbody>${d.aux_files.map(a => `<tr>
+            <td><code>${esc(a.path)}</code></td>
+            <td><button type="button" class="key-chip" title="${esc(a.sha256)} (click to copy)" data-copy="${esc(a.sha256)}" data-copy-label="Copied SHA-256">${esc(a.sha256)}</button></td>
+          </tr>`).join('')}</tbody>
+        </table></div>
       </div>
     `;
   }
