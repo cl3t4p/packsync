@@ -508,18 +508,74 @@ impl<'a> TrustPolicy<'a> {
         env: &SignedEnvelope,
         required_key_ids: Option<&[String]>,
     ) -> Result<(Vec<u8>, String), String> {
+        let (bytes, primary, _) = self.verify_index_with_signers(env, required_key_ids)?;
+        Ok((bytes, primary))
+    }
+
+    fn verify_index_with_signers(
+        &self,
+        env: &SignedEnvelope,
+        required_key_ids: Option<&[String]>,
+    ) -> Result<(Vec<u8>, String, Vec<String>), String> {
         match self {
-            TrustPolicy::Dynamic(ks) => ks.verify_index_envelope(env, required_key_ids),
+            TrustPolicy::Dynamic(ks) => ks.verify_index_envelope_with_signers(env, required_key_ids),
             TrustPolicy::Static(keys) => match required_key_ids {
-                None => verify_envelope_for_key(env, CTX_INDEX, keys, None),
-                Some([single]) => verify_envelope_for_key(env, CTX_INDEX, keys, Some(single.as_str())),
+                None => {
+                    let (bytes, kid) = verify_envelope_for_key(env, CTX_INDEX, keys, None)?;
+                    Ok((bytes, kid.clone(), vec![kid]))
+                }
+                Some([single]) => {
+                    let (bytes, kid) = verify_envelope_for_key(env, CTX_INDEX, keys, Some(single.as_str()))?;
+                    Ok((bytes, kid.clone(), vec![kid]))
+                }
                 Some(many) => {
                     let (bytes, signers) = crate::crypto::verify_envelope_threshold(env, CTX_INDEX, keys, 1)?;
                     let kid = crate::client_trust::enforce_required_signer(&signers, Some(many))?;
-                    Ok((bytes, kid))
+                    Ok((bytes, kid, signers))
                 }
             },
         }
+    }
+
+    fn verify_index_pack_scope(
+        &self,
+        verified_signers: &[String],
+        old_index: Option<&IndexPayload>,
+        new_index: &IndexPayload,
+    ) -> Result<(), String> {
+        let TrustPolicy::Dynamic(ks) = self else {
+            return Ok(());
+        };
+        let mut affected = BTreeSet::new();
+        let old_map: HashMap<&str, &IndexPackInfo> = old_index
+            .map(|oi| oi.packs.iter().map(|p| (p.name.as_str(), p)).collect())
+            .unwrap_or_default();
+        let new_map: HashMap<&str, &IndexPackInfo> = new_index
+            .packs
+            .iter()
+            .map(|p| (p.name.as_str(), p))
+            .collect();
+        for (name, new_pack) in &new_map {
+            match old_map.get(name) {
+                None => {
+                    affected.insert((*name).to_string());
+                }
+                Some(old_pack) if *old_pack != *new_pack => {
+                    affected.insert((*name).to_string());
+                }
+                _ => {}
+            }
+        }
+        for name in old_map.keys() {
+            if !new_map.contains_key(name) {
+                affected.insert((*name).to_string());
+            }
+        }
+        let installer_changed = match old_index {
+            None => new_index.installer.is_some() || new_index.installer_sha256.is_some(),
+            Some(oi) => oi.installer != new_index.installer || oi.installer_sha256 != new_index.installer_sha256,
+        };
+        ks.verify_index_pack_scope(verified_signers, &affected, installer_changed)
     }
 
     fn verify_manifest(
@@ -587,9 +643,9 @@ fn verify_bundle_reader<R: Read + Seek>(
         .ok_or_else(|| "bundle missing packs/index.json".to_string())?;
     let index_envelope: SignedEnvelope = serde_json::from_slice(&idx_raw)
         .map_err(|e| format!("parse packs/index.json envelope: {e}"))?;
-    let (idx_bytes, index_key_id) =
+    let (idx_bytes, index_key_id, index_signers) =
         policy
-            .verify_index(&index_envelope, required_key_ids)
+            .verify_index_with_signers(&index_envelope, required_key_ids)
             .map_err(|e| format!("packs/index.json signature INVALID: {e}"))?;
     let index_payload: IndexPayload = serde_json::from_slice(&idx_bytes)
         .map_err(|e| format!("parse packs/index.json payload: {e}"))?;
@@ -603,6 +659,7 @@ fn verify_bundle_reader<R: Read + Seek>(
             index_payload.revision, old_idx_rev
         ));
     }
+    policy.verify_index_pack_scope(&index_signers, old_index.as_ref(), &index_payload)?;
 
     // 2. Scan all entries in the zip strictly (bounded decompression; stream-hash blobs without buffering in RAM)
     let mut total_uncompressed: u64 = (meta_bytes.len() + idx_raw.len()) as u64;
@@ -1426,9 +1483,9 @@ pub fn apply_commit_request_with_policy(
     let packs_dir = data_dir.join("packs");
 
     // 1. Verify signed index.json
-    let (idx_bytes, index_key_id) =
+    let (idx_bytes, index_key_id, index_signers) =
         policy
-            .verify_index(&req.index_envelope, required_key_ids)
+            .verify_index_with_signers(&req.index_envelope, required_key_ids)
             .map_err(|e| format!("packs/index.json signature INVALID: {e}"))?;
     let index_payload: IndexPayload = serde_json::from_slice(&idx_bytes)
         .map_err(|e| format!("parse index payload: {e}"))?;
@@ -1442,6 +1499,7 @@ pub fn apply_commit_request_with_policy(
             index_payload.revision, old_idx_rev
         ));
     }
+    policy.verify_index_pack_scope(&index_signers, old_index.as_ref(), &index_payload)?;
 
     // 2. Verify all manifests + confirm all referenced local blobs ALREADY exist on disk
     let mut verified_manifests = Vec::with_capacity(req.manifests.len());

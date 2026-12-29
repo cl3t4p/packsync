@@ -933,6 +933,27 @@ impl AuthManager {
         Some(sess)
     }
 
+    /// Checks whether a previously authenticated session ID is still present and unexpired in SQLite.
+    pub fn is_session_active(&self, sid: &str, user: &str) -> bool {
+        if sid.is_empty() {
+            return false;
+        }
+        let now_ts = Utc::now().timestamp();
+        let row: Option<i64> = self
+            .with_read_db(|conn| {
+                conn.query_row(
+                    "SELECT expires_at FROM sessions WHERE sid = ?1 AND user = ?2",
+                    params![sid, user],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(|e| e.to_string())
+            })
+            .ok()
+            .flatten();
+        matches!(row, Some(db_exp) if db_exp > now_ts)
+    }
+
     pub fn revoke_session(&self, sid: &str) -> bool {
         let Ok(conn) = self.db.lock() else {
             return false;
@@ -1796,5 +1817,46 @@ mod tests {
         let hist = mgr.list_expired_cli_tokens(Some("alice"), &alice.user, 1, 10);
         assert_eq!(hist.total, 1);
         assert_eq!(hist.items[0].label, "recent-exp");
+    }
+
+    #[test]
+    fn is_session_active_tracks_revocation_and_expiry() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = AuthManager::new(
+            OidcConfig {
+                issuer_url: "https://auth.example.com/o/packsync".into(),
+                client_id: "cid".into(),
+                client_secret: None,
+                required_group: "maintainers".into(),
+                groups_claim: "groups".into(),
+                public_base_url: "https://packs.example.com".into(),
+                session_key: [8u8; 32],
+                insecure_dev: false,
+                key_bindings: HashMap::new(),
+                cli_token_retention_days: 0,
+            },
+            &dir.path().join(".packsync.db"),
+        )
+        .unwrap();
+        let now = Utc::now().timestamp();
+        mgr.with_db(|c| {
+            c.execute(
+                "INSERT INTO sessions (sid, sub, user, created_at, expires_at) VALUES (?1, ?2, ?3, ?4, ?5)",
+                params!["sid-live", "sub-a", "alice", now, now + 3600],
+            )
+            .map_err(|e| e.to_string())?;
+            c.execute(
+                "INSERT INTO sessions (sid, sub, user, created_at, expires_at) VALUES (?1, ?2, ?3, ?4, ?5)",
+                params!["sid-exp", "sub-a", "alice", now - 7200, now - 10],
+            )
+            .map_err(|e| e.to_string())?;
+            Ok(())
+        })
+        .unwrap();
+        assert!(mgr.is_session_active("sid-live", "alice"));
+        assert!(!mgr.is_session_active("sid-live", "bob"));
+        assert!(!mgr.is_session_active("sid-exp", "alice"));
+        assert!(mgr.revoke_session("sid-live"));
+        assert!(!mgr.is_session_active("sid-live", "alice"));
     }
 }

@@ -2015,6 +2015,53 @@ def main():
             _, rot_err = rot_proc.communicate(timeout=5)
         assert "WARNING: PACKSYNC_KEY_BINDINGS bound key_id" in rot_err, rot_err
 
+        # Unsolicited OAuth error callback without valid tx cookie must NOT pollute publish.log
+        audit_log_p = data / "publish.log"
+        before_audit_lines = len(audit_log_p.read_text(encoding="utf-8").splitlines()) if audit_log_p.is_file() else 0
+        st_unsol, _, _ = req_raw(op_anon, f"{base_p}/auth/callback?error=access_denied&state=forged")
+        assert st_unsol == 403, st_unsol
+        time.sleep(0.2)
+        after_audit_lines = len(audit_log_p.read_text(encoding="utf-8").splitlines()) if audit_log_p.is_file() else 0
+        assert after_audit_lines == before_audit_lines, (
+            f"unsolicited OAuth error callback polluted publish.log ({before_audit_lines} -> {after_audit_lines})"
+        )
+
+        # Revoking/logging out the session MUST immediately close an open /api/admin/events SSE stream
+        cookie_hdr_lo = ""
+        for h in op_p.handlers:
+            if isinstance(h, urllib.request.HTTPCookieProcessor):
+                cookie_hdr_lo = "; ".join(f"{c.name}={c.value}" for c in h.cookiejar)
+                break
+        sse_lo_ready = threading.Event()
+        sse_lo_done = threading.Event()
+        def sse_logout_reader():
+            req = urllib.request.Request(f"{base_p}/api/admin/events", headers={"Cookie": cookie_hdr_lo})
+            try:
+                with urllib.request.urlopen(req, timeout=30) as resp:
+                    assert resp.status == 200
+                    ev_name = None
+                    for raw_line in resp:
+                        line = raw_line.decode("utf-8", errors="replace").rstrip("\r\n")
+                        if line.startswith("event:"):
+                            ev_name = line.split(":", 1)[1].strip()
+                        elif line.startswith("data:") and ev_name == "ready":
+                            sse_lo_ready.set()
+            except Exception:
+                pass
+            finally:
+                sse_lo_done.set()
+
+        t_sse_lo = threading.Thread(target=sse_logout_reader, daemon=True)
+        t_sse_lo.start()
+        assert sse_lo_ready.wait(timeout=5), "SSE stream did not emit ready"
+        assert not sse_lo_done.is_set(), "SSE stream closed prematurely before logout"
+        st_lo, _, _ = req_raw(
+            op_p, f"{base_p}/auth/logout", method="POST",
+            headers={"X-CSRF-Token": csrf_p},
+        )
+        assert st_lo == 200, st_lo
+        assert sse_lo_done.wait(timeout=4), "SSE stream did not close immediately after session logout"
+
         # Graceful SIGTERM cleans leftover files in data/tmp/ (even while an SSE stream is open!)
         stale_tmp = data_p / "tmp" / ".sigterm-leftover"
         stale_tmp.parent.mkdir(parents=True, exist_ok=True)

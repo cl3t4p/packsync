@@ -196,10 +196,71 @@ pub struct AuditLogEntry {
     pub details: Value,
 }
 
+pub const MAX_AUDIT_LOG_BYTES: u64 = 10 * 1024 * 1024; // 10 MiB per active publish.log
+pub const MAX_AUDIT_LOG_BACKUPS: usize = 5;
+
 pub fn append_audit_log(data_dir: &Path, entry: &AuditLogEntry) -> Result<(), String> {
+    append_audit_log_with_limit(data_dir, entry, MAX_AUDIT_LOG_BYTES, MAX_AUDIT_LOG_BACKUPS)
+}
+
+pub fn append_audit_log_with_limit(
+    data_dir: &Path,
+    entry: &AuditLogEntry,
+    max_bytes: u64,
+    max_backups: usize,
+) -> Result<(), String> {
+    fs::create_dir_all(data_dir)
+        .map_err(|e| format!("create data dir {}: {e}", data_dir.display()))?;
+    let lock_path = data_dir.join(".publish.log.lock");
+    let lock_file = OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(&lock_path)
+        .map_err(|e| format!("open audit lockfile {}: {e}", lock_path.display()))?;
+    set_mode_0600(&lock_path);
+    let rc = unsafe { libc::flock(lock_file.as_raw_fd(), libc::LOCK_EX) };
+    if rc != 0 {
+        return Err(format!(
+            "failed to acquire audit lock {}: {}",
+            lock_path.display(),
+            io::Error::last_os_error()
+        ));
+    }
+
     let path = data_dir.join("publish.log");
     let mut line = serde_json::to_string(entry).map_err(|e| format!("serialize audit log: {e}"))?;
     line.push('\n');
+
+    if max_bytes > 0
+        && let Ok(meta) = fs::symlink_metadata(&path)
+        && meta.is_file()
+        && meta.len() > 0
+        && meta.len().saturating_add(line.len() as u64) > max_bytes
+    {
+        if max_backups == 0 {
+            let _ = fs::remove_file(&path);
+        } else {
+            let oldest = data_dir.join(format!("publish.log.{max_backups}"));
+            let _ = fs::remove_file(&oldest);
+            for i in (1..max_backups).rev() {
+                let src = data_dir.join(format!("publish.log.{i}"));
+                let dst = data_dir.join(format!("publish.log.{}", i + 1));
+                if src.is_file() {
+                    let _ = fs::rename(&src, &dst);
+                    set_mode_0600(&dst);
+                }
+            }
+            let first = data_dir.join("publish.log.1");
+            if fs::rename(&path, &first).is_ok() {
+                set_mode_0600(&first);
+            }
+        }
+        let _ = fsync_dir(data_dir);
+    }
+
     let mut f = OpenOptions::new()
         .create(true)
         .append(true)
@@ -1182,5 +1243,34 @@ mod tests {
             "got: {:?}",
             bad_rep.errors
         );
+    }
+
+    #[test]
+    fn audit_log_rotates_and_preserves_0600() {
+        let dir = tempfile::tempdir().unwrap();
+        for i in 0..8 {
+            append_audit_log_with_limit(
+                dir.path(),
+                &AuditLogEntry {
+                    timestamp: format!("2026-12-29T00:00:0{i}Z"),
+                    user: "alice".into(),
+                    action: "test-rotate".into(),
+                    key_ids: vec![],
+                    details: serde_json::json!({ "seq": i, "pad": "x".repeat(120) }),
+                },
+                260,
+                3,
+            )
+            .unwrap();
+        }
+        assert!(dir.path().join("publish.log").is_file());
+        assert!(dir.path().join("publish.log.1").is_file());
+        assert!(dir.path().join("publish.log.2").is_file());
+        assert!(dir.path().join("publish.log.3").is_file());
+        assert!(!dir.path().join("publish.log.4").exists());
+        let mode = fs::metadata(dir.path().join("publish.log")).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        let mode1 = fs::metadata(dir.path().join("publish.log.1")).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode1, 0o600);
     }
 }

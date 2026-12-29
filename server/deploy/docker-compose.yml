@@ -2,14 +2,18 @@ services:
   # packsync-srv: public read-only pack endpoints + Authentik OIDC Admin UI (/admin) & zero-key upload API.
   # Never mount private signing keys into this container — only mount public packsync-root.json read-only (:ro,Z)!
   #
-  # Pomni host prep (Rocky Linux 10.2, SELinux enforcing, firewalld):
+  # Pomni host prep (Rocky Linux 10.2, SELinux enforcing, Docker + firewalld):
   #   1. Own the bind-mounted data directory as distroless nonroot (UID/GID 65532):
-  #        sudo mkdir -p ./data && sudo chown -R 65532:65532 ./data
-  #   2. Keep .env (or secret files) mode 0600 outside git & outside ./data.
-  #   3. Restrict the published port in firewalld strictly to Heimdall (10.0.0.4) and Pyra (10.0.0.5):
-  #        sudo firewall-cmd --permanent --add-rich-rule='rule family="ipv4" source address="10.0.0.4/32" port protocol="tcp" port="8089" accept'
-  #        sudo firewall-cmd --permanent --add-rich-rule='rule family="ipv4" source address="10.0.0.5/32" port protocol="tcp" port="8089" accept'
-  #        sudo firewall-cmd --reload
+  #        sudo mkdir -p ./data && sudo chmod 0700 ./data && sudo chown -R 65532:65532 ./data
+  #   2. Prefer file-mounted secrets (0400 owned by 65532:65532 under ./secrets/) over raw env vars so
+  #      secrets are never exposed in `docker inspect`. Keep .env mode 0600 outside git & outside ./data.
+  #   3. IMPORTANT — Docker DNAT bypasses firewalld INPUT rich rules!
+  #      Published container ports traverse PREROUTING -> FORWARD (DOCKER-USER -> DOCKER).
+  #      To restrict 10.0.0.14:8089 strictly to Heimdall (10.0.0.4) and Pyra (10.0.0.5), either:
+  #        (a) Filter in DOCKER-USER (for the container IP/bridge) dropping all non-ingress sources, OR
+  #        (b) Bind `127.0.0.1:8089:8080` here and expose `10.0.0.14:8089` via a host
+  #            `systemd-socket-proxyd` relay (which traverses INPUT and obeys firewalld rich rules).
+  #   4. Install `packsync-gc.service` + `packsync-gc.timer` for automated daily blob GC and integrity verification.
   packsync:
     build:
       context: ..
@@ -26,24 +30,29 @@ services:
       PACKSYNC_ROOT_KEYS: /config/packsync-root.json
       OIDC_ISSUER_URL: https://auth.nocturn9x.space/application/o/packsync/
       OIDC_CLIENT_ID: ${OIDC_CLIENT_ID}
-      OIDC_CLIENT_SECRET: ${OIDC_CLIENT_SECRET}
-      # Alternative to raw env vars (mount secret files :ro,Z and unset raw vars above):
-      # OIDC_CLIENT_SECRET_FILE: /run/secrets/oidc_client_secret
-      # SESSION_SECRET_FILE: /run/secrets/session_secret
+      # Recommended: pass secrets via 0400 files owned by 65532:65532 mounted :ro,Z under /run/secrets/
+      # (keeps secrets out of `docker inspect`; unset raw OIDC_CLIENT_SECRET / SESSION_SECRET when using *_FILE):
+      OIDC_CLIENT_SECRET_FILE: ${OIDC_CLIENT_SECRET_FILE:-}
+      SESSION_SECRET_FILE: ${SESSION_SECRET_FILE:-}
+      OIDC_CLIENT_SECRET: ${OIDC_CLIENT_SECRET:-}
       OIDC_REQUIRED_GROUP: ${OIDC_REQUIRED_GROUP:-packsync-maintainers}
       OIDC_GROUPS_CLAIM: groups
-      SESSION_SECRET: ${SESSION_SECRET}
+      SESSION_SECRET: ${SESSION_SECRET:-}
       # Bounded staging & temporary upload disk quotas (2 GiB each)
       PACKSYNC_MAX_DRAFT_BLOB_BYTES: "2147483648"
       PACKSYNC_MAX_TMP_BYTES: "2147483648"
-      # Honor X-Real-IP / rightmost X-Forwarded-For ONLY from Heimdall, Pyra, loopback, or Docker bridge
+      # Honor X-Real-IP / rightmost X-Forwarded-For ONLY from Heimdall, Pyra, and loopback
+      # (do NOT include broad 172.16.0.0/12 on multi-tenant Docker hosts like Pomni!)
       PACKSYNC_TRUST_PROXY: "true"
-      PACKSYNC_TRUSTED_PROXIES: "127.0.0.1/32,::1/128,10.0.0.4/32,10.0.0.5/32,172.16.0.0/12"
+      PACKSYNC_TRUSTED_PROXIES: "127.0.0.1/32,::1/128,10.0.0.4/32,10.0.0.5/32"
       # Legacy fallback for per-user signing key binding (superseded once signed `/client/keys.json` defines `principals`)
       PACKSYNC_KEY_BINDINGS: ${PACKSYNC_KEY_BINDINGS:-}
     volumes:
       - ../../data:/data:Z
       - ../../packsync-root.json:/config/packsync-root.json:ro,Z
+      # Recommended file-based secret mounts (0400, UID/GID 65532:65532):
+      # - ./secrets/oidc_client_secret:/run/secrets/oidc_client_secret:ro,Z
+      # - ./secrets/session_secret:/run/secrets/session_secret:ro,Z
     read_only: true
     tmpfs:
       - /tmp:noexec,nosuid,size=64m

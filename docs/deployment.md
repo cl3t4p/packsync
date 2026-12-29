@@ -51,12 +51,17 @@ packsync-srv cosign root-v1.psproposal --key ~/keys/m2-root.key --raw-out ./pack
 
 `server/deploy/docker-compose.yml` configures `read_only: true`, `cap_drop: [ALL]`, `no-new-privileges:true`, bounded CPU/RAM/PIDs, and a `noexec,nosuid` `/tmp` tmpfs.
 
-### Host Prep
+### Host Prep & Firewall Hardening
 ```sh
 sudo mkdir -p ./data
+sudo chmod 0700 ./data
 sudo chown -R 65532:65532 ./data
-# Keep .env (mode 0600) outside git and outside ./data
+# Prefer 0400 secret files owned by 65532:65532 mounted :ro,Z under /run/secrets/
+# (keeps OIDC_CLIENT_SECRET and SESSION_SECRET out of `docker inspect`).
+# Keep .env (mode 0600) outside git and outside ./data.
 ```
+
+> **IMPORTANT (Docker + `firewalld`):** Docker publishes container ports via `PREROUTING` DNAT + `FORWARD` (`DOCKER-USER` → `DOCKER`), which **bypasses `firewalld` `INPUT` rich rules**. To restrict the backend port strictly to your reverse-proxy peers (e.g. `10.0.0.4/32` and `10.0.0.5/32`), either filter in the **`DOCKER-USER`** chain or bind `127.0.0.1:8089:8080` behind a host `systemd-socket-proxyd` relay (which traverses `INPUT` and obeys `firewalld`). Also narrow `PACKSYNC_TRUSTED_PROXIES` strictly to your reverse-proxy peer IPs and loopback (do **not** include broad `172.16.0.0/12` on multi-tenant Docker hosts), enable `"selinux-enabled": true` in `/etc/docker/daemon.json` when using `:Z` bind mounts on SELinux-enforcing hosts, and install `server/deploy/packsync-gc.service` + `packsync-gc.timer` for automated daily GC and integrity checks.
 
 ### Key Environment Variables
 

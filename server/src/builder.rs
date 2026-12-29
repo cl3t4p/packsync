@@ -425,6 +425,7 @@ pub fn import_live_pack_to_draft(data_dir: &Path, pack_name: &str) -> Result<Dra
 const MAX_MRPACK_ENTRIES: usize = 10_000;
 const MAX_MRPACK_INDEX_BYTES: u64 = 16 * 1024 * 1024; // 16 MiB
 const MAX_MRPACK_OVERRIDE_ENTRY_BYTES: u64 = 256 * 1024 * 1024; // 256 MiB per override file
+const MAX_MRPACK_TOTAL_OVERRIDE_BYTES: u64 = 2 * 1024 * 1024 * 1024; // 2 GiB cumulative decompressed cap across all overrides
 const MAX_MRPACK_MODRINTH_FILE_BYTES: u64 = 512 * 1024 * 1024; // 512 MiB per CDN download
 const MAX_MRPACK_FILES: usize = 2_000;
 
@@ -589,6 +590,29 @@ pub fn import_mrpack_file_to_draft_with_progress<F>(
     data_dir: &Path,
     name_override: Option<&str>,
     max_draft_blob_bytes: u64,
+    draft_quota_lock: &std::sync::Mutex<()>,
+    on_progress: F,
+) -> Result<MrpackImportResult, String>
+where
+    F: Fn(MrpackProgressEvent) + Sync,
+{
+    import_mrpack_file_to_draft_with_limits(
+        mrpack_path,
+        data_dir,
+        name_override,
+        max_draft_blob_bytes,
+        MAX_MRPACK_TOTAL_OVERRIDE_BYTES,
+        draft_quota_lock,
+        on_progress,
+    )
+}
+
+fn import_mrpack_file_to_draft_with_limits<F>(
+    mrpack_path: &Path,
+    data_dir: &Path,
+    name_override: Option<&str>,
+    max_draft_blob_bytes: u64,
+    max_total_override_bytes: u64,
     draft_quota_lock: &std::sync::Mutex<()>,
     on_progress: F,
 ) -> Result<MrpackImportResult, String>
@@ -821,6 +845,7 @@ where
         });
     }
     let mut override_files = 0usize;
+    let mut total_override_uncompressed = 0u64;
     for (ov_idx, (_, rel_path, zip_idx)) in override_entries.into_iter().enumerate() {
         if rel_path.eq_ignore_ascii_case("packsync.jar")
             || rel_path.eq_ignore_ascii_case("PACKSYNC-README.txt")
@@ -856,6 +881,14 @@ where
             if size > MAX_MRPACK_OVERRIDE_ENTRY_BYTES {
                 return Err(format!(
                     "override '{rel_path}' exceeds maximum file size ({MAX_MRPACK_OVERRIDE_ENTRY_BYTES} bytes)"
+                ));
+            }
+            total_override_uncompressed = total_override_uncompressed
+                .checked_add(n as u64)
+                .ok_or_else(|| ".mrpack override uncompressed size overflow".to_string())?;
+            if total_override_uncompressed > max_total_override_bytes {
+                return Err(format!(
+                    ".mrpack overrides exceed maximum total decompressed size ({max_total_override_bytes} bytes)"
                 ));
             }
             h.update(&buf[..n]);
@@ -3297,5 +3330,45 @@ mod tests {
         assert_eq!(res.draft.files.len(), 1);
         assert_eq!(res.draft.files[0].path, "config/test.json");
         assert!(data_dir.join(DRAFT_BLOBS_DIR).join(&res.draft.files[0].sha256).is_file());
+    }
+
+    #[test]
+    fn mrpack_import_rejects_cumulative_override_zip_bomb() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().join("data");
+        let mr_path = dir.path().join("bomb.mrpack");
+        let idx = serde_json::json!({
+            "formatVersion": 1,
+            "game": "minecraft",
+            "name": "ZipBombTest",
+            "dependencies": { "minecraft": "1.20.1", "forge": "47.4.28" },
+            "files": []
+        });
+        let chunk = vec![0u8; 64 * 1024]; // 64 KiB identical zeros (deduplicates in draft-blobs/)
+        {
+            let f = File::create(&mr_path).unwrap();
+            let mut zw = ZipWriter::new(f);
+            let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+            zw.start_file("modrinth.index.json", opts).unwrap();
+            zw.write_all(serde_json::to_string(&idx).unwrap().as_bytes()).unwrap();
+            for i in 0..20 {
+                zw.start_file(format!("overrides/config/dup-{i}.bin"), opts).unwrap();
+                zw.write_all(&chunk).unwrap();
+            }
+            zw.finish().unwrap();
+        }
+        let ql = std::sync::Mutex::new(());
+        // 20 * 64 KiB = 1280 KiB > 512 KiB cumulative cap, even though unique blob size is only 64 KiB
+        let err = import_mrpack_file_to_draft_with_limits(
+            &mr_path,
+            &data_dir,
+            None,
+            10 * 1024 * 1024,
+            512 * 1024,
+            &ql,
+            |_| {},
+        )
+        .unwrap_err();
+        assert!(err.contains("total decompressed size"), "got: {err}");
     }
 }

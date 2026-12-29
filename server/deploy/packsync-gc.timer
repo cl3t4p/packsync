@@ -1,0 +1,10 @@
+[Unit]
+Description=Run packsync daily GC and integrity verification
+
+[Timer]
+OnCalendar=*-*-* 04:15:00
+RandomizedDelaySec=10m
+Persistent=true
+
+[Install]
+WantedBy=timers.target

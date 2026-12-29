@@ -677,11 +677,17 @@ public final class Installer {
             throw new IOException(offline() ? "installer.properties has no minecraft= (e.g. minecraft=1.20.1)"
                     : "The server doesn't say which Minecraft version this pack uses (\"minecraft\" in pack.json)");
         String mcv = pack.minecraft.trim();
+        if (!isSafeVersionSegment(mcv)) {
+            throw new SecurityViolationException("Unsafe Minecraft version string: " + mcv);
+        }
         String[] parts = pack.loader == null ? new String[0] : pack.loader.trim().split("\\s+");
         String kind = parts.length == 0 ? "vanilla" : parts[0].toLowerCase(Locale.ROOT);
         if (kind.equals("vanilla") || kind.equals("none")) return mcv;
         if (parts.length != 2) throw new IOException("Unknown loader '" + pack.loader + "' (expected e.g. 'forge 47.4.28')");
         String ver = parts[1];
+        if (!isSafeVersionSegment(ver)) {
+            throw new SecurityViolationException("Unsafe loader version string: " + ver);
+        }
         switch (kind) {
             case "fabric":
                 return installProfileJson(mc, "https://meta.fabricmc.net/v2/versions/loader/" + mcv + "/" + ver + "/profile/json", FABRIC_HOSTS, l);
@@ -705,6 +711,21 @@ public final class Installer {
             default:
                 throw new IOException("Unsupported loader '" + kind + "' (forge, neoforge, fabric, quilt or vanilla)");
         }
+    }
+
+    /** Validates a Minecraft or mod-loader version token before interpolating into upstream metadata/Maven URLs. */
+    static boolean isSafeVersionSegment(String s) {
+        if (s == null || s.isEmpty() || s.length() > 64) return false;
+        if (s.contains("..")) return false;
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            boolean ok = (c >= 'A' && c <= 'Z')
+                    || (c >= 'a' && c <= 'z')
+                    || (c >= '0' && c <= '9')
+                    || c == '.' || c == '_' || c == '+' || c == '-';
+            if (!ok) return false;
+        }
+        return true;
     }
 
     /** Validates a loader profile/version ID that becomes a directory and filename under versions/. */

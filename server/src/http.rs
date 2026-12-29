@@ -297,6 +297,7 @@ struct AppState {
     tmp_quota_lock: Arc<std::sync::Mutex<()>>,
     tmp_reserved_bytes: Arc<std::sync::atomic::AtomicU64>,
     events_tx: tokio::sync::broadcast::Sender<AdminEvent>,
+    session_revoked_tx: tokio::sync::broadcast::Sender<String>,
     shutdown_rx: tokio::sync::watch::Receiver<bool>,
     sse_semaphore: Arc<tokio::sync::Semaphore>,
 }
@@ -1246,12 +1247,16 @@ async fn auth_callback(
             })
             .unwrap_or(false);
         let (safe_code, safe_desc) = describe_oauth_error(&err);
-        log_security_audit(&st,
-            "anonymous".to_string(),
-            "auth-denied",
-            Vec::new(),
-            json!({ "ip": client_ip, "reason": safe_code }),
-        );
+        if tx_matches {
+            log_security_audit(&st,
+                "anonymous".to_string(),
+                "auth-denied",
+                Vec::new(),
+                json!({ "ip": client_ip, "reason": safe_code }),
+            );
+        } else {
+            eprintln!("Ignoring unsolicited OAuth error callback ({safe_code}) from {client_ip}");
+        }
         let mut resp = (
             StatusCode::FORBIDDEN,
             Html(format!(
@@ -1372,7 +1377,7 @@ async fn auth_logout(
         json!({ "sub": ident.sub, "ip": client_ip }),
     );
     let auth_c = Arc::clone(&auth);
-    let sid_opt = ident.sid;
+    let sid_opt = ident.sid.clone();
     let end_session_url = tokio::task::spawn_blocking(move || {
         if let Some(sid) = sid_opt {
             let _ = auth_c.revoke_session(&sid);
@@ -1382,6 +1387,9 @@ async fn auth_logout(
     .await
     .ok()
     .flatten();
+    if let Some(ref sid) = ident.sid {
+        let _ = st.session_revoked_tx.send(sid.clone());
+    }
     let clear = auth.format_cookie(auth.session_cookie_name(), "", 0);
     let mut resp = Json(json!({ "ok": true, "end_session_url": end_session_url })).into_response();
     resp.headers_mut()
@@ -2376,7 +2384,7 @@ async fn api_tokens_expired(
 
 async fn api_events(
     State(st): State<Arc<AppState>>,
-    Extension((_auth, ident)): Extension<(Arc<AuthManager>, AuthIdentity)>,
+    Extension((auth, ident)): Extension<(Arc<AuthManager>, AuthIdentity)>,
 ) -> Response {
     if ident.via_cli_token {
         return json_error(
@@ -2384,6 +2392,10 @@ async fn api_events(
             "CLI tokens cannot subscribe to admin event streams",
         );
     }
+    let Some(sid) = ident.sid.clone() else {
+        return json_error(StatusCode::UNAUTHORIZED, "Invalid session");
+    };
+    let user = ident.user.clone();
     let Ok(permit) = Arc::clone(&st.sse_semaphore).try_acquire_owned() else {
         return json_error(
             StatusCode::TOO_MANY_REQUESTS,
@@ -2391,7 +2403,11 @@ async fn api_events(
         );
     };
     let rx = st.events_tx.subscribe();
+    let revoked_rx = st.session_revoked_tx.subscribe();
     let shutdown_rx = st.shutdown_rx.clone();
+    let mut sess_check = tokio::time::interval(std::time::Duration::from_secs(15));
+    sess_check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    sess_check.tick().await;
     let ready_payload = json!({
         "ok": true,
         "ts": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
@@ -2401,36 +2417,67 @@ async fn api_events(
         Ok::<Event, std::convert::Infallible>(Event::default().event("ready").data(ready_payload))
     });
     let updates = futures_util::stream::unfold(
-        (rx, shutdown_rx, permit),
-        |(mut rx, mut shutdown_rx, permit)| async move {
-            if *shutdown_rx.borrow() {
-                return None;
-            }
-            tokio::select! {
-                res = rx.recv() => match res {
-                    Ok(ev) => {
-                        let data = serde_json::to_string(&ev).unwrap_or_else(|_| "{}".into());
-                        Some((
-                            Ok::<Event, std::convert::Infallible>(Event::default().event("update").data(data)),
-                            (rx, shutdown_rx, permit),
-                        ))
+        (rx, revoked_rx, shutdown_rx, sess_check, auth, sid, user, permit),
+        |(mut rx, mut revoked_rx, mut shutdown_rx, mut sess_check, auth, sid, user, permit)| async move {
+            loop {
+                if *shutdown_rx.borrow() {
+                    return None;
+                }
+                tokio::select! {
+                    res = rx.recv() => match res {
+                        Ok(ev) => {
+                            let data = serde_json::to_string(&ev).unwrap_or_else(|_| "{}".into());
+                            return Some((
+                                Ok::<Event, std::convert::Infallible>(Event::default().event("update").data(data)),
+                                (rx, revoked_rx, shutdown_rx, sess_check, auth, sid, user, permit),
+                            ));
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                            let data = json!({
+                                "kind": "resync",
+                                "action": "resync",
+                                "actor": "",
+                                "ts": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+                            })
+                            .to_string();
+                            return Some((
+                                Ok::<Event, std::convert::Infallible>(Event::default().event("update").data(data)),
+                                (rx, revoked_rx, shutdown_rx, sess_check, auth, sid, user, permit),
+                            ));
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => return None,
+                    },
+                    rev = revoked_rx.recv() => match rev {
+                        Ok(rev_sid) if rev_sid == sid => return None,
+                        Ok(_) => continue,
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                            let a = Arc::clone(&auth);
+                            let s = sid.clone();
+                            let u = user.clone();
+                            let active = tokio::task::spawn_blocking(move || a.is_session_active(&s, &u))
+                                .await
+                                .unwrap_or(false);
+                            if !active {
+                                return None;
+                            }
+                            continue;
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => return None,
+                    },
+                    _ = sess_check.tick() => {
+                        let a = Arc::clone(&auth);
+                        let s = sid.clone();
+                        let u = user.clone();
+                        let active = tokio::task::spawn_blocking(move || a.is_session_active(&s, &u))
+                            .await
+                            .unwrap_or(false);
+                        if !active {
+                            return None;
+                        }
+                        continue;
                     }
-                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                        let data = json!({
-                            "kind": "resync",
-                            "action": "resync",
-                            "actor": "",
-                            "ts": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
-                        })
-                        .to_string();
-                        Some((
-                            Ok::<Event, std::convert::Infallible>(Event::default().event("update").data(data)),
-                            (rx, shutdown_rx, permit),
-                        ))
-                    }
-                    Err(tokio::sync::broadcast::error::RecvError::Closed) => None,
-                },
-                _ = shutdown_rx.changed() => None,
+                    _ = shutdown_rx.changed() => return None,
+                }
             }
         },
     );
@@ -3345,6 +3392,7 @@ pub fn run_serve(cfg: ServeConfig) -> Result<(), String> {
     rt.block_on(async move {
         let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
         let (events_tx, _) = tokio::sync::broadcast::channel(SSE_EVENT_CHANNEL_CAP);
+        let (session_revoked_tx, _) = tokio::sync::broadcast::channel(64);
         let state = Arc::new(AppState {
             data_dir: cfg.data_dir.clone(),
             auth: cfg.auth,
@@ -3378,6 +3426,7 @@ pub fn run_serve(cfg: ServeConfig) -> Result<(), String> {
             tmp_quota_lock: Arc::new(std::sync::Mutex::new(())),
             tmp_reserved_bytes: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             events_tx,
+            session_revoked_tx,
             shutdown_rx: stop_rx.clone(),
             sse_semaphore: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_SSE)),
         });

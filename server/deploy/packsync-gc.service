@@ -1,0 +1,9 @@
+[Unit]
+Description=packsync daily garbage collection and cryptographic integrity verify
+After=docker.service
+Requires=docker.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/docker exec deploy-packsync-1 /usr/local/bin/packsync-srv gc --data /data --grace-secs 86400
+ExecStartPost=/usr/bin/docker exec deploy-packsync-1 /usr/local/bin/packsync-srv verify --data /data --root-keys /config/packsync-root.json

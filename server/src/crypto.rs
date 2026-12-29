@@ -313,6 +313,21 @@ impl HybridKeyPair {
             .decode(&enc.aead.ciphertext_b64)
             .map_err(|e| format!("bad ciphertext base64: {e}"))?;
 
+        const MAX_ARGON2_M_COST_KIB: u32 = 1_048_576; // 1 GiB
+        const MAX_ARGON2_T_COST: u32 = 32;
+        const MAX_ARGON2_P_COST: u32 = 16;
+        if enc.kdf.m_cost_kib == 0
+            || enc.kdf.m_cost_kib > MAX_ARGON2_M_COST_KIB
+            || enc.kdf.t_cost == 0
+            || enc.kdf.t_cost > MAX_ARGON2_T_COST
+            || enc.kdf.p_cost == 0
+            || enc.kdf.p_cost > MAX_ARGON2_P_COST
+        {
+            return Err(format!(
+                "argon2 KDF parameters out of safe bounds (m_cost_kib={}, t_cost={}, p_cost={})",
+                enc.kdf.m_cost_kib, enc.kdf.t_cost, enc.kdf.p_cost
+            ));
+        }
         let params = Params::new(enc.kdf.m_cost_kib, enc.kdf.t_cost, enc.kdf.p_cost, Some(32))
             .map_err(|e| format!("argon2 params: {e}"))?;
         let argon2 = Argon2::new(Algorithm::Argon2id, Version::V0x13, params);
@@ -729,6 +744,20 @@ mod tests {
         // Domain separation: manifest envelope replayed as CTX_CLIENT must fail
         let mf_env = sign_envelope(payload, CTX_MANIFEST, &[&k1, &k2]).unwrap();
         assert!(verify_envelope_threshold(&mf_env, CTX_CLIENT, &pks, 2).is_err());
+    }
+
+    #[test]
+    fn decrypt_rejects_excessive_argon2_params() {
+        let kp = HybridKeyPair::generate(Some("kdf-bound".into())).unwrap();
+        let mut enc = kp.encrypt(b"pass").unwrap();
+        enc.kdf.m_cost_kib = 2_000_000;
+        let err = HybridKeyPair::decrypt(&enc, b"pass").err().unwrap();
+        assert!(err.contains("safe bounds"), "got: {err}");
+
+        enc.kdf.m_cost_kib = 65_536;
+        enc.kdf.t_cost = 64;
+        let err2 = HybridKeyPair::decrypt(&enc, b"pass").err().unwrap();
+        assert!(err2.contains("safe bounds"), "got: {err2}");
     }
 
     #[test]

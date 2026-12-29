@@ -46,7 +46,7 @@ pub struct ManifestPayload {
     pub min_client_revision: Option<u64>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IndexVariantInfo {
     pub url: String,
     pub files: usize,
@@ -65,7 +65,7 @@ pub struct IndexVariantInfo {
     pub prism_sha256: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IndexPackInfo {
     pub name: String,
     #[serde(skip_serializing_if = "Option::is_none")]

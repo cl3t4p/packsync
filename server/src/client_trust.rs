@@ -92,6 +92,28 @@ impl OperationalKeyEntry {
             Some(list) => list.iter().any(|p| p == "*" || p == pack_name),
         }
     }
+
+    /// Returns true if this operational key has the `"index"` role and is scoped to alter `pack_name` in `index.json`.
+    pub fn allows_index_pack(&self, pack_name: &str) -> bool {
+        if !self.has_role("index") {
+            return false;
+        }
+        match &self.packs {
+            None => true,
+            Some(list) => list.iter().any(|p| p == "*" || p == pack_name),
+        }
+    }
+
+    /// Returns true if this operational key has wildcard pack scope for global `index.json` metadata (e.g. installer JAR).
+    pub fn allows_global_index(&self) -> bool {
+        if !self.has_role("index") {
+            return false;
+        }
+        match &self.packs {
+            None => true,
+            Some(list) => list.iter().any(|p| p == "*"),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -261,6 +283,16 @@ impl VerifiedKeyset {
         env: &SignedEnvelope,
         required_key_ids: Option<&[String]>,
     ) -> Result<(Vec<u8>, String), String> {
+        let (bytes, primary, _) = self.verify_index_envelope_with_signers(env, required_key_ids)?;
+        Ok((bytes, primary))
+    }
+
+    /// Verifies a `packs/index.json` envelope and also returns all distinct verified `"index"` signer key IDs.
+    pub fn verify_index_envelope_with_signers(
+        &self,
+        env: &SignedEnvelope,
+        required_key_ids: Option<&[String]>,
+    ) -> Result<(Vec<u8>, String, Vec<String>), String> {
         self.check_not_expired()?;
         let allowed = self.keys_for_role("index");
         let (bytes, signers) = verify_envelope_threshold(
@@ -269,8 +301,52 @@ impl VerifiedKeyset {
             &allowed,
             self.payload.thresholds.index,
         )?;
-        enforce_required_signer(&signers, required_key_ids)
-            .map(|primary| (bytes, primary))
+        let primary = enforce_required_signer(&signers, required_key_ids)?;
+        Ok((bytes, primary, signers))
+    }
+
+    /// Enforces per-pack scope (`packs[]`) on `"index"` signers whenever `packs/index.json`
+    /// adds, modifies, or removes a pack entry (or alters global `installer` metadata).
+    pub fn verify_index_pack_scope(
+        &self,
+        verified_signers: &[String],
+        affected_packs: &BTreeSet<String>,
+        installer_changed: bool,
+    ) -> Result<(), String> {
+        let needed = self.payload.thresholds.index;
+        for pack_name in affected_packs {
+            let scoped_count = verified_signers
+                .iter()
+                .filter(|kid| {
+                    self.keys
+                        .iter()
+                        .find(|(e, _)| &e.key_id == *kid)
+                        .is_some_and(|(e, _)| e.allows_index_pack(pack_name))
+                })
+                .count();
+            if scoped_count < needed {
+                return Err(format!(
+                    "packs/index.json modifies or removes pack '{pack_name}', but only {scoped_count}/{needed} verified index signer(s) are authorized for pack '{pack_name}'"
+                ));
+            }
+        }
+        if installer_changed {
+            let global_count = verified_signers
+                .iter()
+                .filter(|kid| {
+                    self.keys
+                        .iter()
+                        .find(|(e, _)| &e.key_id == *kid)
+                        .is_some_and(|(e, _)| e.allows_global_index())
+                })
+                .count();
+            if global_count < needed {
+                return Err(format!(
+                    "packs/index.json modifies global installer metadata, but only {global_count}/{needed} verified index signer(s) have wildcard pack scope ('*')"
+                ));
+            }
+        }
+        Ok(())
     }
 
     /// Verifies a `packs/<pack>/<variant>/manifest.json` envelope enforcing live expiry,
@@ -1899,10 +1975,24 @@ pub fn apply_client_proposal(
                 }
             } else {
                 if !blob_dest.is_file() {
-                    return Err(format!(
-                        "missing core JAR blob {} (attach JAR in proposal or upload via /api/admin/blobs/{})",
-                        verified.payload.sha256, verified.payload.sha256
-                    ));
+                    let draft_blob = data_dir
+                        .join(crate::storage::DRAFT_BLOBS_DIR)
+                        .join(&verified.payload.sha256);
+                    if draft_blob.is_file() {
+                        let (actual_sha, actual_size) = sha256_file(&draft_blob)?;
+                        if actual_sha != verified.payload.sha256 || actual_size != verified.payload.size {
+                            return Err(format!(
+                                "staged draft blob {} does not match signed release metadata",
+                                verified.payload.sha256
+                            ));
+                        }
+                        crate::storage::promote_draft_blob(data_dir, &verified.payload.sha256)?;
+                    } else {
+                        return Err(format!(
+                            "missing core JAR blob {} (attach JAR in proposal or upload via /api/admin/blobs/{})",
+                            verified.payload.sha256, verified.payload.sha256
+                        ));
+                    }
                 }
                 let (actual_sha, actual_size) = sha256_file(&blob_dest)?;
                 if actual_sha != verified.payload.sha256 || actual_size != verified.payload.size {
@@ -2821,6 +2911,7 @@ pub struct KeysetProposeOptions<'a> {
     pub roles: Option<Vec<String>>,
     pub packs: Option<Vec<String>>,
     pub principals: Option<Vec<String>>,
+    pub allow_non_sub_principals: bool,
     pub revoke: Vec<String>,
     pub revision_override: Option<u64>,
     pub client_threshold: Option<usize>,
@@ -2882,8 +2973,14 @@ pub fn run_keyset_propose(opts: KeysetProposeOptions<'_>) -> Result<(), String> 
     if let Some(ref ps) = opts.principals {
         for p in ps {
             if !p.trim().starts_with("sub:") {
+                if !opts.allow_non_sub_principals {
+                    return Err(format!(
+                        "refusing non-'sub:' principal '{}': /client/keys.json is public, so use opaque 'sub:<authentik_sub>' (or pass --allow-non-sub-principal to acknowledge publishing a username)",
+                        sanitize_terminal_str(p)
+                    ));
+                }
                 eprintln!(
-                    "WARNING: principal '{}' does not use an opaque 'sub:' prefix; /client/keys.json is public, so prefer 'sub:<authentik_sub>' over usernames",
+                    "WARNING: publishing non-'sub:' principal '{}' into public /client/keys.json (--allow-non-sub-principal)",
                     sanitize_terminal_str(p)
                 );
             }
@@ -4447,6 +4544,7 @@ mod tests {
             roles: None,
             packs: None,
             principals: Some(vec!["sub:side-sub".into()]),
+            allow_non_sub_principals: false,
             revoke: vec![],
             revision_override: None,
             client_threshold: None,
@@ -4622,5 +4720,234 @@ mod tests {
         .unwrap();
 
         drop(srv);
+    }
+
+    #[test]
+    fn keyset_propose_rejects_non_sub_principal_unless_explicitly_allowed() {
+        let dir = tempfile::tempdir().unwrap();
+        let r1 = HybridKeyPair::generate(Some("r1".into())).unwrap();
+        let op = HybridKeyPair::generate(Some("op".into())).unwrap();
+        let op_pub = dir.path().join("op.pub.json");
+        atomic_write_json(&op_pub, &op.public_entry()).unwrap();
+
+        let err = run_keyset_propose(KeysetProposeOptions {
+            server: None,
+            origin: Some("https://packs.example.com".into()),
+            current_keys: None,
+            root_keys: None,
+            trust_cache: None,
+            trust_on_first_use: false,
+            add_pubs: vec![op_pub.clone()],
+            roles: Some(vec!["client".into(), "pack".into(), "index".into()]),
+            packs: None,
+            principals: Some(vec!["user:alice".into()]),
+            allow_non_sub_principals: false,
+            revoke: vec![],
+            revision_override: Some(1),
+            client_threshold: Some(1),
+            pack_threshold: Some(1),
+            index_threshold: Some(1),
+            expires_days: 90,
+            signers: vec![&r1],
+            out: dir.path().join("out1.psproposal"),
+            insecure_dev: false,
+        })
+        .unwrap_err();
+        assert!(err.contains("refusing non-'sub:' principal"), "got: {err}");
+
+        run_keyset_propose(KeysetProposeOptions {
+            server: None,
+            origin: Some("https://packs.example.com".into()),
+            current_keys: None,
+            root_keys: None,
+            trust_cache: None,
+            trust_on_first_use: false,
+            add_pubs: vec![op_pub],
+            roles: Some(vec!["client".into(), "pack".into(), "index".into()]),
+            packs: None,
+            principals: Some(vec!["user:alice".into()]),
+            allow_non_sub_principals: true,
+            revoke: vec![],
+            revision_override: Some(1),
+            client_threshold: Some(1),
+            pack_threshold: Some(1),
+            index_threshold: Some(1),
+            expires_days: 90,
+            signers: vec![&r1],
+            out: dir.path().join("out2.psproposal"),
+            insecure_dev: false,
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn verify_index_pack_scope_blocks_cross_pack_and_installer_mutations() {
+        let r1 = HybridKeyPair::generate(Some("r1".into())).unwrap();
+        let scoped = HybridKeyPair::generate(Some("scoped".into())).unwrap();
+        let global = HybridKeyPair::generate(Some("global".into())).unwrap();
+        let origin = "https://packs.example.com";
+        let root_payload = RootPayload {
+            schema: 1,
+            version: 1,
+            generated: Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true),
+            origin: origin.into(),
+            threshold: 1,
+            keys: vec![r1.public_entry()],
+        };
+        let root_env = sign_envelope(&serde_json::to_vec(&root_payload).unwrap(), CTX_ROOT, &[&r1]).unwrap();
+        let vroot = parse_pinned_root(&serde_json::to_string(&root_env).unwrap(), false).unwrap();
+
+        let ks_payload = OperationalKeysetPayload {
+            schema: 1,
+            revision: 1,
+            origin: origin.into(),
+            generated: Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true),
+            expires: (Utc::now() + Duration::days(90)).to_rfc3339_opts(SecondsFormat::Secs, true),
+            thresholds: RoleThresholds { client: 1, pack: 1, index: 1 },
+            keys: vec![
+                OperationalKeyEntry {
+                    key_id: scoped.key_id.clone(),
+                    alg: "ed25519+ml-dsa-87".into(),
+                    label: scoped.label.clone(),
+                    roles: vec!["pack".into(), "index".into()],
+                    packs: Some(vec!["pack-a".into()]),
+                    principals: None,
+                    ed25519: scoped.public_entry().ed25519,
+                    ml_dsa_87: scoped.public_entry().ml_dsa_87,
+                },
+                OperationalKeyEntry {
+                    key_id: global.key_id.clone(),
+                    alg: "ed25519+ml-dsa-87".into(),
+                    label: global.label.clone(),
+                    roles: vec!["client".into(), "pack".into(), "index".into()],
+                    packs: Some(vec!["*".into()]),
+                    principals: None,
+                    ed25519: global.public_entry().ed25519,
+                    ml_dsa_87: global.public_entry().ml_dsa_87,
+                },
+            ],
+        };
+        let ks_env = sign_envelope(&serde_json::to_vec(&ks_payload).unwrap(), CTX_KEYS, &[&r1]).unwrap();
+        let vks = verify_keyset_envelope(&ks_env, &vroot, Some(origin), 1, true, false).unwrap();
+
+        let only_a: BTreeSet<String> = ["pack-a".to_string()].into_iter().collect();
+        let only_b: BTreeSet<String> = ["pack-b".to_string()].into_iter().collect();
+        assert!(vks.verify_index_pack_scope(&[scoped.key_id.clone()], &only_a, false).is_ok());
+        let err_b = vks.verify_index_pack_scope(&[scoped.key_id.clone()], &only_b, false).unwrap_err();
+        assert!(err_b.contains("pack-b"), "got: {err_b}");
+        let err_inst = vks.verify_index_pack_scope(&[scoped.key_id.clone()], &only_a, true).unwrap_err();
+        assert!(err_inst.contains("installer"), "got: {err_inst}");
+        assert!(vks.verify_index_pack_scope(&[global.key_id.clone()], &only_b, true).is_ok());
+    }
+
+    #[test]
+    fn client_proposal_promotes_staged_draft_blob() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().join("data");
+        let r1 = HybridKeyPair::generate(Some("r1".into())).unwrap();
+        let op = HybridKeyPair::generate(Some("op".into())).unwrap();
+        let origin = "https://packs.example.com";
+
+        let root_payload = RootPayload {
+            schema: 1,
+            version: 1,
+            generated: Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true),
+            origin: origin.into(),
+            threshold: 1,
+            keys: vec![r1.public_entry()],
+        };
+        let root_env = sign_envelope(&serde_json::to_vec(&root_payload).unwrap(), CTX_ROOT, &[&r1]).unwrap();
+        let pinned = dir.path().join("packsync-root.json");
+        atomic_write_json(&pinned, &root_env).unwrap();
+        apply_client_proposal(
+            &data_dir,
+            Some(&pinned),
+            Some(origin),
+            &ProposalFile {
+                format: PROPOSAL_FORMAT.into(),
+                kind: "root".into(),
+                ctx: CTX_ROOT.into(),
+                envelope: root_env,
+                core_jar_b64: None,
+            },
+            false,
+            "alice",
+        )
+        .unwrap();
+
+        let ks_payload = OperationalKeysetPayload {
+            schema: 1,
+            revision: 1,
+            origin: origin.into(),
+            generated: Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true),
+            expires: (Utc::now() + Duration::days(90)).to_rfc3339_opts(SecondsFormat::Secs, true),
+            thresholds: RoleThresholds { client: 1, pack: 1, index: 1 },
+            keys: vec![OperationalKeyEntry {
+                key_id: op.key_id.clone(),
+                alg: "ed25519+ml-dsa-87".into(),
+                label: op.label.clone(),
+                roles: vec!["client".into(), "pack".into(), "index".into()],
+                packs: Some(vec!["*".into()]),
+                principals: None,
+                ed25519: op.public_entry().ed25519,
+                ml_dsa_87: op.public_entry().ml_dsa_87,
+            }],
+        };
+        let ks_env = sign_envelope(&serde_json::to_vec(&ks_payload).unwrap(), CTX_KEYS, &[&r1]).unwrap();
+        apply_client_proposal(
+            &data_dir,
+            Some(&pinned),
+            Some(origin),
+            &ProposalFile {
+                format: PROPOSAL_FORMAT.into(),
+                kind: "keys".into(),
+                ctx: CTX_KEYS.into(),
+                envelope: ks_env,
+                core_jar_b64: None,
+            },
+            false,
+            "alice",
+        )
+        .unwrap();
+
+        // Stage core JAR in draft-blobs/ (as PUT /api/admin/blobs/<sha> does), NOT blobs/
+        let jar_bytes = b"PKfake-staged-core-jar";
+        let jar_sha = hex::encode(Sha256::digest(jar_bytes));
+        let draft_dir = data_dir.join(crate::storage::DRAFT_BLOBS_DIR);
+        fs::create_dir_all(&draft_dir).unwrap();
+        fs::write(draft_dir.join(&jar_sha), jar_bytes).unwrap();
+
+        let rel_payload = ClientReleasePayload {
+            schema: 1,
+            revision: 1,
+            version: "2.3.0".into(),
+            origin: origin.into(),
+            generated: Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true),
+            expires: (Utc::now() + Duration::days(90)).to_rfc3339_opts(SecondsFormat::Secs, true),
+            min_java: 17,
+            sha256: jar_sha.clone(),
+            size: jar_bytes.len() as u64,
+            url: format!("{origin}/files/{jar_sha}"),
+            notes: None,
+        };
+        let rel_env = sign_envelope(&serde_json::to_vec(&rel_payload).unwrap(), CTX_CLIENT, &[&op]).unwrap();
+        apply_client_proposal(
+            &data_dir,
+            Some(&pinned),
+            Some(origin),
+            &ProposalFile {
+                format: PROPOSAL_FORMAT.into(),
+                kind: "client".into(),
+                ctx: CTX_CLIENT.into(),
+                envelope: rel_env,
+                core_jar_b64: None,
+            },
+            false,
+            "alice",
+        )
+        .unwrap();
+
+        assert!(data_dir.join("blobs").join(&jar_sha).is_file());
+        assert!(!draft_dir.join(&jar_sha).exists());
     }
 }

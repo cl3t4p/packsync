@@ -308,6 +308,9 @@ enum KeysetCmd {
         /// Optional OIDC principal binding(s) for added key (e.g. "sub:<authentik_sub>")
         #[arg(long = "principal", value_delimiter = ',')]
         principals: Option<Vec<String>>,
+        /// Explicitly allow non-'sub:' principals (e.g. 'user:<name>') to be published in public /client/keys.json
+        #[arg(long = "allow-non-sub-principal")]
+        allow_non_sub_principal: bool,
         /// Revoke operational key_id(s) (repeatable)
         #[arg(long = "revoke")]
         revoke: Vec<String>,
@@ -1824,6 +1827,7 @@ fn run() -> Result<(), String> {
                 roles,
                 packs,
                 principals,
+                allow_non_sub_principal,
                 revoke,
                 revision,
                 client_threshold,
@@ -1850,6 +1854,7 @@ fn run() -> Result<(), String> {
                     roles,
                     packs,
                     principals,
+                    allow_non_sub_principals: allow_non_sub_principal,
                     revoke,
                     revision_override: revision,
                     client_threshold,
@@ -2000,6 +2005,11 @@ fn run() -> Result<(), String> {
             cli_token_retention_days,
             insecure_dev,
         } => {
+            #[cfg(unix)]
+            unsafe {
+                // Ensure newly created SQLite -wal/-shm sidecars and temporary files are owner-only (0600/0700)
+                libc::umask(0o077);
+            }
             let public_origin = public_url.as_deref().and_then(storage::canonical_origin_key);
             let parsed_trusted_proxies = http::parse_trusted_proxies(trusted_proxies.as_deref())?;
             if let Some(ref rk) = root_keys {
