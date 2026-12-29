@@ -461,14 +461,12 @@ fn read_zip_entry_opt<R: Read + Seek>(
 #[derive(Clone)]
 pub enum OwnedTrustPolicy {
     Dynamic(crate::client_trust::VerifiedKeyset),
-    Static(Vec<HybridPublicKey>),
 }
 
 impl OwnedTrustPolicy {
     pub fn as_policy(&self) -> TrustPolicy<'_> {
         match self {
             OwnedTrustPolicy::Dynamic(ks) => TrustPolicy::Dynamic(ks),
-            OwnedTrustPolicy::Static(keys) => TrustPolicy::Static(keys),
         }
     }
 
@@ -488,7 +486,6 @@ impl OwnedTrustPolicy {
                 .filter(|(e, _)| e.has_role("pack") || e.has_role("index"))
                 .map(|(_, pk)| pk.clone())
                 .collect(),
-            OwnedTrustPolicy::Static(keys) => keys.clone(),
         }
     }
 }
@@ -1705,12 +1702,12 @@ fn verify_remote_envelope(
             .map(|(bytes, _kid)| bytes)
             .map_err(|e| {
                 format!(
-                    "remote {what} signature could not be verified with your local signing key ({e});                      run `packsync-srv trust init --server <url>` or pass --pub packsync-keys.json to verify multi-maintainer releases                      (refusing to merge/sign unverified remote state)"
+                    "remote {what} signature could not be verified with your local signing key ({e});                      run `packsync-srv trust init --server <url> --root-keys packsync-root.json` (or pass --root-keys) to verify multi-maintainer releases                      (refusing to merge/sign unverified remote state)"
                 )
             });
     }
     Err(format!(
-        "cannot verify remote {what}: no trusted public keys available (run `packsync-srv trust init` or pass --pub packsync-keys.json)"
+        "cannot verify remote {what}: no trusted public keys available (run `packsync-srv trust init --server <url> --root-keys packsync-root.json`)"
     ))
 }
 

@@ -1,6 +1,6 @@
 use crate::builder::{self, DraftPack};
 use crate::search;
-use crate::crypto::{HybridPublicKey, KEYSET_FORMAT, PublicKeyBundle, parse_public_keys_json, save_public_keys, verify_envelope, CTX_INDEX, CTX_MANIFEST};
+use crate::crypto::{HybridPublicKey, verify_envelope, CTX_INDEX, CTX_MANIFEST};
 use crate::oidc::{
     AuthIdentity, AuthManager, CLI_SCOPE_CLIENT_RELEASE, CLI_SCOPE_PACK_PUBLISH,
     CLI_SCOPE_TRUST_ADMIN, constant_time_eq, extract_cookie,
@@ -259,11 +259,8 @@ pub struct ServeConfig {
     pub data_dir: PathBuf,
     pub listen: String,
     pub auth: Option<Arc<AuthManager>>,
-    pub trusted_keys: Vec<HybridPublicKey>,
-    pub pub_keys_path: Option<PathBuf>,
     pub pinned_root_path: Option<PathBuf>,
     pub public_origin: Option<String>,
-    pub allow_key_management: bool,
     pub max_draft_blob_bytes: u64,
     pub max_tmp_bytes: u64,
     pub trust_proxy: bool,
@@ -278,10 +275,8 @@ struct AppState {
     auth: Option<Arc<AuthManager>>,
     trusted_keys: Arc<std::sync::RwLock<Vec<HybridPublicKey>>>,
     active_keyset: Arc<std::sync::RwLock<Option<crate::client_trust::VerifiedKeyset>>>,
-    pub_keys_path: Option<PathBuf>,
     pinned_root_path: Option<PathBuf>,
     public_origin: Option<String>,
-    allow_key_management: bool,
     max_draft_blob_bytes: u64,
     max_tmp_bytes: u64,
     trust_proxy: bool,
@@ -1454,7 +1449,11 @@ async fn api_me(
         "public_base_url": auth.cfg.public_base_url,
         "bound_key_id": primary_bound,
         "bound_key_ids": bound_keys,
-        "key_management_enabled": st.allow_key_management,
+        "server_binary": {
+            "os": std::env::consts::OS,
+            "arch": std::env::consts::ARCH,
+            "version": env!("CARGO_PKG_VERSION"),
+        },
     }))
     .into_response()
 }
@@ -1805,16 +1804,17 @@ async fn api_bundle_preview(
             Err(r) => return r,
         };
     let data_dir = st.data_dir.clone();
-    let keys = st.snapshot_keys();
-    let active_ks = st.snapshot_active_keyset();
+    let Some(active_ks) = st.snapshot_active_keyset() else {
+        return json_error(
+            StatusCode::FORBIDDEN,
+            "No verified operational keyset (/client/keys.json) is active; commit Root v1 and an operational keyset proposal first",
+        );
+    };
     let insecure_dev = st.insecure_dev;
 
     let res = tokio::task::spawn_blocking(move || {
         let _keep = (&streamed, bundle_permit);
-        let policy = match active_ks.as_ref() {
-            Some(ks) => TrustPolicy::Dynamic(ks),
-            None => TrustPolicy::Static(&keys),
-        };
+        let policy = TrustPolicy::Dynamic(&active_ks);
         preview_psbundle_file_with_policy(&streamed.file.0, &data_dir, &policy, bound.as_deref(), insecure_dev)
     })
     .await;
@@ -1866,18 +1866,19 @@ async fn api_bundle_apply(
             Err(r) => return r,
         };
     let data_dir = st.data_dir.clone();
-    let keys = st.snapshot_keys();
-    let active_ks = st.snapshot_active_keyset();
+    let Some(active_ks) = st.snapshot_active_keyset() else {
+        return json_error(
+            StatusCode::FORBIDDEN,
+            "No verified operational keyset (/client/keys.json) is active; commit Root v1 and an operational keyset proposal first",
+        );
+    };
     let user = ident.user.clone();
     let via = via_str.to_string();
     let insecure_dev = st.insecure_dev;
 
     let res = tokio::task::spawn_blocking(move || {
         let _keep = (&streamed, bundle_permit);
-        let policy = match active_ks.as_ref() {
-            Some(ks) => TrustPolicy::Dynamic(ks),
-            None => TrustPolicy::Static(&keys),
-        };
+        let policy = TrustPolicy::Dynamic(&active_ks);
         apply_psbundle_file_with_policy(&streamed.file.0, &data_dir, &policy, bound.as_deref(), &user, &via, insecure_dev)
     })
     .await;
@@ -1922,7 +1923,6 @@ async fn api_publish_commit(
 ) -> Response {
     let client_ip = st.client_ip(&headers, Some(peer.ip())).to_string();
     let data_dir = st.data_dir.clone();
-    let keys = st.snapshot_keys();
     let via_str = if ident.via_cli_token { "cli-token" } else { "oidc-ui" };
     let bound = match st.resolve_required_keys_for_identity(&auth, &ident) {
         Ok(opt) => opt,
@@ -1936,16 +1936,18 @@ async fn api_publish_commit(
             return json_error(StatusCode::FORBIDDEN, e);
         }
     };
-    let active_ks = st.snapshot_active_keyset();
+    let Some(active_ks) = st.snapshot_active_keyset() else {
+        return json_error(
+            StatusCode::FORBIDDEN,
+            "No verified operational keyset (/client/keys.json) is active; commit Root v1 and an operational keyset proposal first",
+        );
+    };
     let user = ident.user.clone();
     let via = via_str.to_string();
     let insecure_dev = st.insecure_dev;
 
     let res = tokio::task::spawn_blocking(move || {
-        let policy = match active_ks.as_ref() {
-            Some(ks) => TrustPolicy::Dynamic(ks),
-            None => TrustPolicy::Static(&keys),
-        };
+        let policy = TrustPolicy::Dynamic(&active_ks);
         apply_commit_request_with_policy(req, &data_dir, &policy, bound.as_deref(), &user, &via, insecure_dev)
     })
     .await;
@@ -2194,14 +2196,12 @@ async fn api_verify(State(st): State<Arc<AppState>>) -> Response {
     }
     let _flag_guard = VerifyFlagGuard(Arc::clone(&st.verify_in_progress));
     let data_dir = st.data_dir.clone();
-    let keys = st.snapshot_keys();
     let pinned_root = st.pinned_root_path.clone();
     let origin = st.public_origin.clone();
     let insecure_dev = st.insecure_dev;
     let res = tokio::task::spawn_blocking(move || {
         crate::storage::verify_data_report_with_root(
             &data_dir,
-            Some(&keys),
             pinned_root.as_deref(),
             origin.as_deref(),
             insecure_dev,
@@ -3285,199 +3285,51 @@ async fn api_versions_loader(
 }
 
 
-#[derive(Deserialize)]
-struct AddKeyReq {
-    /// Raw JSON string (either packsync-keys-v1 bundle or single PublicKeyEntry)
-    key_json: String,
-    #[serde(default)]
-    label: Option<String>,
-}
-
-async fn api_keys_add(
-    State(st): State<Arc<AppState>>,
+/// Streams the running `packsync-srv` binary from the container/host to authenticated Admin UI users.
+async fn api_download_server_binary(
     Extension((_auth, ident)): Extension<(Arc<AuthManager>, AuthIdentity)>,
-    Json(req): Json<AddKeyReq>,
+    method: Method,
 ) -> Response {
-    if !st.allow_key_management {
-        return json_error(
-            StatusCode::FORBIDDEN,
-            "Runtime public key management is disabled; manage packsync-keys.json offline and mount read-only (or enable --allow-key-management)",
-        );
-    }
     if ident.via_cli_token {
-        return json_error(StatusCode::FORBIDDEN, "CLI tokens cannot modify trusted signing keys");
-    }
-    if st.snapshot_active_keyset().is_some() || crate::client_trust::keys_path(&st.data_dir).is_file() {
         return json_error(
             StatusCode::FORBIDDEN,
-            "Dynamic operational keyset (/client/keys.json) is active; manage keys via signed `packsync-srv keyset propose` + `cosign` proposals",
+            "Downloading packsync-srv requires an interactive Admin UI session",
         );
     }
-    let Some(ref pub_path) = st.pub_keys_path else {
-        return json_error(StatusCode::BAD_REQUEST, "Server has no PACKSYNC_PUB_KEYS path configured");
-    };
-    let mut parsed = match parse_public_keys_json(&req.key_json) {
-        Ok(v) if !v.is_empty() => v,
-        Ok(_) => return json_error(StatusCode::BAD_REQUEST, "Provided key JSON contains no keys"),
-        Err(e) => return json_error(StatusCode::BAD_REQUEST, e),
-    };
-    if let Some(ref lbl) = req.label
-        && !lbl.trim().is_empty()
-        && parsed.len() == 1
-    {
-        parsed[0].label = Some(lbl.trim().chars().take(64).collect());
-    }
-
-    let keys_lock = Arc::clone(&st.trusted_keys);
-    let pub_path_owned = pub_path.clone();
-    let data_dir = st.data_dir.clone();
-    let actor_add = ident.user.clone();
-    let user = ident.user;
-    let res = tokio::task::spawn_blocking(move || -> Result<Vec<String>, (StatusCode, String)> {
-        let mut added_ids = Vec::new();
-        {
-            let mut guard = keys_lock
-                .write()
-                .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "keys lock poisoned".into()))?;
-            let mut next = guard.clone();
-            for k in parsed {
-                if next.iter().any(|existing| existing.key_id == k.key_id) {
-                    return Err((
-                        StatusCode::CONFLICT,
-                        format!("Key '{}' is already in packsync-keys.json", k.key_id),
-                    ));
-                }
-                added_ids.push(k.key_id.clone());
-                next.push(k);
-            }
-            save_public_keys(&pub_path_owned, &next)
-                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("Failed to persist keys: {e}")))?;
-            *guard = next;
-        }
-        let _ = append_audit_log(
-            &data_dir,
-            &AuditLogEntry {
-                timestamp: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
-                user,
-                action: "key-add".to_string(),
-                key_ids: added_ids.clone(),
-                details: json!({ "added_keys": added_ids }),
-            },
-        );
-        Ok(added_ids)
-    })
-    .await;
-    match res {
-        Ok(Ok(added_ids)) => {
-            st.emit_event(
-                "keys",
-                "key-add",
-                actor_add,
-                None,
-                Some(format!("Added {} trusted key(s)", added_ids.len())),
+    let exe_path = match std::env::current_exe().and_then(|p| p.canonicalize().or(Ok(p))) {
+        Ok(p) => p,
+        Err(e) => {
+            return json_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("Unable to locate running packsync-srv binary: {e}"),
             );
-            Json(json!({ "ok": true, "added": added_ids })).into_response()
         }
-        Ok(Err((code, msg))) => json_error(code, msg),
-        Err(_) => json_error(StatusCode::INTERNAL_SERVER_ERROR, "key add failed"),
-    }
-}
-
-async fn api_keys_remove(
-    State(st): State<Arc<AppState>>,
-    Extension((_auth, ident)): Extension<(Arc<AuthManager>, AuthIdentity)>,
-    AxumPath(key_id): AxumPath<String>,
-) -> Response {
-    if !st.allow_key_management {
-        return json_error(
-            StatusCode::FORBIDDEN,
-            "Runtime public key management is disabled; manage packsync-keys.json offline and mount read-only (or enable --allow-key-management)",
-        );
-    }
-    if ident.via_cli_token {
-        return json_error(StatusCode::FORBIDDEN, "CLI tokens cannot modify trusted signing keys");
-    }
-    if st.snapshot_active_keyset().is_some() || crate::client_trust::keys_path(&st.data_dir).is_file() {
-        return json_error(
-            StatusCode::FORBIDDEN,
-            "Dynamic operational keyset (/client/keys.json) is active; manage keys via signed `packsync-srv keyset propose` + `cosign` proposals",
-        );
-    }
-    let Some(ref pub_path) = st.pub_keys_path else {
-        return json_error(StatusCode::BAD_REQUEST, "Server has no PACKSYNC_PUB_KEYS path configured");
     };
-    let keys_lock = Arc::clone(&st.trusted_keys);
-    let pub_path_owned = pub_path.clone();
-    let data_dir = st.data_dir.clone();
-    let actor_rem = ident.user.clone();
-    let key_id_ev = key_id.clone();
-    let user = ident.user;
-    let res = tokio::task::spawn_blocking(move || -> Result<(), (StatusCode, String)> {
-        {
-            let mut guard = keys_lock
-                .write()
-                .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "keys lock poisoned".into()))?;
-            if !guard.iter().any(|k| k.key_id == key_id) {
-                return Err((StatusCode::NOT_FOUND, format!("Key '{key_id}' not found")));
-            }
-            if guard.len() <= 1 {
-                return Err((
-                    StatusCode::BAD_REQUEST,
-                    "Cannot remove the last remaining trusted key (add a replacement key first)".into(),
-                ));
-            }
-            let mut next = guard.clone();
-            next.retain(|k| k.key_id != key_id);
-            save_public_keys(&pub_path_owned, &next)
-                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("Failed to persist keys: {e}")))?;
-            *guard = next;
-        }
-        let _ = append_audit_log(
-            &data_dir,
-            &AuditLogEntry {
-                timestamp: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
-                user,
-                action: "key-remove".to_string(),
-                key_ids: vec![key_id.clone()],
-                details: json!({ "removed_key": key_id }),
-            },
-        );
-        Ok(())
-    })
-    .await;
-    match res {
-        Ok(Ok(())) => {
-            st.emit_event(
-                "keys",
-                "key-remove",
-                actor_rem,
-                Some(key_id_ev),
-                Some("Removed a trusted key".to_string()),
-            );
-            Json(json!({ "ok": true })).into_response()
-        }
-        Ok(Err((code, msg))) => json_error(code, msg),
-        Err(_) => json_error(StatusCode::INTERNAL_SERVER_ERROR, "key remove failed"),
-    }
-}
-
-async fn api_keys_download(State(st): State<Arc<AppState>>) -> Response {
-    let bundle = PublicKeyBundle {
-        format: KEYSET_FORMAT.to_string(),
-        keys: st.snapshot_keys().iter().map(HybridPublicKey::to_entry).collect(),
-    };
-    let body = serde_json::to_string_pretty(&bundle).unwrap() + "
-";
-    (
-        StatusCode::OK,
-        [
-            (header::CONTENT_TYPE, "application/json; charset=utf-8"),
-            (header::CONTENT_DISPOSITION, "attachment; filename=\"packsync-keys.json\""),
-            (header::CACHE_CONTROL, "no-store"),
-        ],
-        body,
+    serve_static_file(
+        exe_path,
+        "application/octet-stream",
+        "no-store",
+        Some("attachment; filename=\"packsync-srv\"".to_string()),
+        method == Method::HEAD,
     )
-        .into_response()
+    .await
+}
+
+/// Returns a read-only `DraftPack` snapshot reconstructed from a live published pack (for Pack Builder diff view).
+async fn api_pack_live_draft(
+    State(st): State<Arc<AppState>>,
+    AxumPath(pack): AxumPath<String>,
+) -> Response {
+    if !is_valid_pack_name(&pack) {
+        return json_error(StatusCode::BAD_REQUEST, "Invalid pack name");
+    }
+    let data_dir = st.data_dir.clone();
+    let res = tokio::task::spawn_blocking(move || builder::import_live_pack_to_draft(&data_dir, &pack)).await;
+    match res {
+        Ok(Ok(draft)) => Json(draft).into_response(),
+        Ok(Err(e)) => json_error(StatusCode::NOT_FOUND, e),
+        Err(_) => json_error(StatusCode::INTERNAL_SERVER_ERROR, "live draft load failed"),
+    }
 }
 
 async fn fallback_handler() -> Response {
@@ -3496,12 +3348,10 @@ pub fn run_serve(cfg: ServeConfig) -> Result<(), String> {
         let state = Arc::new(AppState {
             data_dir: cfg.data_dir.clone(),
             auth: cfg.auth,
-            trusted_keys: Arc::new(std::sync::RwLock::new(cfg.trusted_keys)),
+            trusted_keys: Arc::new(std::sync::RwLock::new(Vec::new())),
             active_keyset: Arc::new(std::sync::RwLock::new(None)),
-            pub_keys_path: cfg.pub_keys_path,
             pinned_root_path: cfg.pinned_root_path,
             public_origin: cfg.public_origin,
-            allow_key_management: cfg.allow_key_management,
             max_draft_blob_bytes: cfg.max_draft_blob_bytes,
             max_tmp_bytes: cfg.max_tmp_bytes,
             trust_proxy: cfg.trust_proxy,
@@ -3565,6 +3415,8 @@ pub fn run_serve(cfg: ServeConfig) -> Result<(), String> {
             .route("/api/admin/status", get(api_status))
             .route("/api/admin/client/status", get(api_client_status))
             .route("/api/admin/packs/search", get(api_packs_search))
+            .route("/api/admin/download/packsync-srv", get(api_download_server_binary).head(api_download_server_binary))
+            .route("/api/admin/packs/{pack}/live-draft", get(api_pack_live_draft))
             .route("/api/admin/packs/{pack}/unpublish-unsigned", post(api_pack_unpublish_unsigned))
             .route("/api/admin/packs/{pack}/{variant}", get(api_pack_variant_detail))
             .route("/api/admin/blobs/check", post(api_blobs_check))
@@ -3576,9 +3428,6 @@ pub fn run_serve(cfg: ServeConfig) -> Result<(), String> {
             .route("/api/admin/tokens", get(api_tokens_list).post(api_tokens_mint))
             .route("/api/admin/tokens/expired", get(api_tokens_expired))
             .route("/api/admin/tokens/{id}", delete(api_tokens_revoke))
-            .route("/api/admin/keys", post(api_keys_add))
-            .route("/api/admin/keys/download", get(api_keys_download))
-            .route("/api/admin/keys/{key_id}", delete(api_keys_remove))
             // Pack Builder & Modrinth
             .route("/api/admin/versions/minecraft", get(api_versions_minecraft))
             .route("/api/admin/versions/loader", get(api_versions_loader))

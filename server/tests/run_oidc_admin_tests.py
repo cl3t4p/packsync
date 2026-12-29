@@ -36,6 +36,8 @@ def b64url(b: bytes) -> str:
 
 
 KNOWN_REVS_PATH = None
+TRUST_CACHE_PATH = None
+XDG_CACHE_PATH = None
 
 
 def run(cmd, env=None, check=True):
@@ -43,6 +45,10 @@ def run(cmd, env=None, check=True):
     e["PACKSYNC_TEST_PASS"] = PASS
     if KNOWN_REVS_PATH is not None and "PACKSYNC_KNOWN_REVISIONS" not in e:
         e["PACKSYNC_KNOWN_REVISIONS"] = str(KNOWN_REVS_PATH)
+    if TRUST_CACHE_PATH is not None and "PACKSYNC_TRUST_CACHE" not in e:
+        e["PACKSYNC_TRUST_CACHE"] = str(TRUST_CACHE_PATH)
+    if XDG_CACHE_PATH is not None:
+        e["XDG_CACHE_HOME"] = str(XDG_CACHE_PATH)
     if env:
         e.update(env)
     r = subprocess.run(cmd, capture_output=True, text=True, env=e)
@@ -216,10 +222,9 @@ def oidc_login(opener, server_url: str):
 def start_server(
     data: Path,
     port: int,
-    pub_keys: Path,
+    root_keys: Path | None,
     idp: MockAuthentikIdP,
     key_bindings: str | None = None,
-    allow_key_management: bool = False,
     extra_args: list[str] | None = None,
 ):
     cmd = [
@@ -227,7 +232,6 @@ def start_server(
         "--data", str(data),
         "--listen", f"127.0.0.1:{port}",
         "--public-url", f"http://127.0.0.1:{port}",
-        "--pub", str(pub_keys),
         "--oidc-issuer", idp.issuer,
         "--oidc-client-id", "packsync-test-client",
         "--oidc-client-secret", "super-secret-oidc",
@@ -235,10 +239,10 @@ def start_server(
         "--session-secret", "test-session-secret-0123456789abcdef",
         "--insecure-dev",
     ]
+    if root_keys is not None:
+        cmd += ["--root-keys", str(root_keys)]
     if key_bindings:
         cmd += ["--key-bindings", key_bindings]
-    if allow_key_management:
-        cmd += ["--allow-key-management"]
     if extra_args:
         cmd += extra_args
     proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
@@ -257,30 +261,60 @@ def start_server(
 
 
 def main():
-    global KNOWN_REVS_PATH
+    global KNOWN_REVS_PATH, TRUST_CACHE_PATH, XDG_CACHE_PATH
     tmp = Path(tempfile.mkdtemp(prefix="packsync-oidc-"))
     KNOWN_REVS_PATH = tmp / "known-revisions.json"
+    TRUST_CACHE_PATH = tmp / "trust-cache-main"
+    XDG_CACHE_PATH = tmp / "xdg-cache"
     idp = MockAuthentikIdP(tmp)
     srv = None
     try:
-        # 1. Generate TWO separate maintainer keys (Alice + Bob) into ONE shared packsync-keys.json
-        print("[1] Generating separate offline keys for Alice and Bob...")
+        # 1. Generate cold Root key + TWO separate maintainer operational keys (Alice + Bob) and initialize TUF-lite trust
+        print("[1] Generating offline Root + operational keys for Alice and Bob (TUF-lite)...")
+        root_sk = tmp / "main-root.key"
+        root_pk = tmp / "main-root.pub.json"
         key_alice = tmp / "alice.key"
+        pub_alice = tmp / "alice.pub.json"
         key_bob = tmp / "bob.key"
-        pub_bundle = tmp / "packsync-keys.json"
-        run([str(SRV), "keygen", "--out", str(key_alice), "--pub-out", str(pub_bundle),
+        pub_bob = tmp / "bob.pub.json"
+        run([str(SRV), "keygen", "--out", str(root_sk), "--pub-out", str(root_pk),
+             "--label", "main-root", "--passphrase-env", "PACKSYNC_TEST_PASS"])
+        run([str(SRV), "keygen", "--out", str(key_alice), "--pub-out", str(pub_alice),
              "--label", "alice", "--passphrase-env", "PACKSYNC_TEST_PASS"])
-        run([str(SRV), "keygen", "--out", str(key_bob), "--pub-out", str(pub_bundle),
-             "--label", "bob", "--append-pub", "--passphrase-env", "PACKSYNC_TEST_PASS"])
-        keys_json = json.loads(pub_bundle.read_text())
-        alice_kid = keys_json["keys"][0]["key_id"]
-        bob_kid = keys_json["keys"][1]["key_id"]
+        run([str(SRV), "keygen", "--out", str(key_bob), "--pub-out", str(pub_bob),
+             "--label", "bob", "--passphrase-env", "PACKSYNC_TEST_PASS"])
+        alice_kid = json.loads(pub_alice.read_text())["keys"][0]["key_id"]
+        bob_kid = json.loads(pub_bob.read_text())["keys"][0]["key_id"]
         assert alice_kid != bob_kid
 
         data = tmp / "data"
         port = free_port()
         base = f"http://127.0.0.1:{port}"
-        srv = start_server(data, port, pub_bundle, idp)
+        pinned_root = tmp / "packsync-root.json"
+        root_prop = tmp / "main-root-v1.psproposal"
+        run([
+            str(SRV), "root", "init",
+            "--origin", base, "--threshold", "1",
+            "--pub-key", str(root_pk), "--key", str(root_sk),
+            "-o", str(root_prop), "--raw-out", str(pinned_root),
+            "--insecure-dev", "--passphrase-env", "PACKSYNC_TEST_PASS",
+        ])
+        (data / "client" / "root").mkdir(parents=True, exist_ok=True)
+        shutil.copy2(pinned_root, data / "client" / "root" / "1.json")
+        ks_prop = tmp / "main-keys-rev1.psproposal"
+        run([
+            str(SRV), "keyset", "propose",
+            "--origin", base, "--revision", "1",
+            "--add", str(pub_alice), "--add", str(pub_bob),
+            "--roles", "client,pack,index",
+            "--client-threshold", "1", "--pack-threshold", "1", "--index-threshold", "1",
+            "--key", str(root_sk), "-o", str(ks_prop),
+            "--insecure-dev", "--passphrase-env", "PACKSYNC_TEST_PASS",
+        ])
+        (data / "client" / "keys.json").write_text(json.dumps(json.loads(ks_prop.read_text())["envelope"], indent=2))
+
+        pub_bundle = pinned_root  # alias for pinned Root trust anchor
+        srv = start_server(data, port, pinned_root, idp)
 
         # 2. Unauthenticated access checks
         print("[2] Checking unauthenticated /admin redirect & /api/admin 401...")
@@ -368,7 +402,7 @@ def main():
 
         # Real Java packsync.jar syncs Alice's release!
         g = tmp / "game"
-        rs = run(["java", f"-Dpacksync.keys={pub_bundle}", "-jar", str(JAR),
+        rs = run(["java", f"-Dpacksync.root={pinned_root}", "-jar", str(JAR),
                   "sync", f"{base}/packs/survival-1.21.1/full/manifest.json", str(g)])
         assert "0 failed" in rs.stdout
 
@@ -426,19 +460,19 @@ def main():
         srv = start_server(data, port, pub_bundle, idp)
         assert (data / ".packsync.db").is_file(), "SQLite token DB missing"
 
-        # Bob updates sodium-options.json: pushing WITHOUT --pub MUST fail closed (server signed by Alice)!
+        # Bob updates sodium-options.json: pushing WITHOUT --root-keys or initialized trust cache MUST fail closed!
         (pack1 / "config/sodium-options.json").write_text('{"quality": "ultra"}\n')
         rpush_nopub = run(
             [str(SRV), "push", str(pack1), "--server", base, "--key", str(key_bob),
              "--token-env", "BOB_TOK", "--passphrase-env", "PACKSYNC_TEST_PASS"],
             env={"BOB_TOK": bob_token}, check=False,
         )
-        assert rpush_nopub.returncode != 0 and "--pub" in rpush_nopub.stderr, rpush_nopub.stderr
+        assert rpush_nopub.returncode != 0 and ("trust init" in rpush_nopub.stderr or "root-keys" in rpush_nopub.stderr), rpush_nopub.stderr
 
-        # With --pub packsync-keys.json, Bob verifies Alice's remote index and pushes cleanly!
+        # With --root-keys packsync-root.json, Bob verifies Alice's remote index via /client/keys.json and pushes cleanly!
         rpush = run(
             [str(SRV), "push", str(pack1), "--server", base, "--key", str(key_bob),
-             "--pub", str(pub_bundle),
+             "--root-keys", str(pinned_root),
              "--token-env", "BOB_TOK", "--passphrase-env", "PACKSYNC_TEST_PASS"],
             env={"BOB_TOK": bob_token},
         )
@@ -446,7 +480,7 @@ def main():
         assert "PUSH OK" in rpush.stdout
 
         # Client seamlessly updates from Alice's rev 1 -> Bob's rev 2!
-        rs2 = run(["java", f"-Dpacksync.keys={pub_bundle}", "-jar", str(JAR),
+        rs2 = run(["java", f"-Dpacksync.root={pinned_root}", "-jar", str(JAR),
                    "sync", f"{base}/packs/survival-1.21.1/full/manifest.json", str(g)])
         assert "1 downloaded" in rs2.stdout and "0 failed" in rs2.stdout, rs2.stdout
         assert (g / "config/sodium-options.json").read_text().strip() == '{"quality": "ultra"}'
@@ -469,7 +503,7 @@ def main():
         assert st == 200
         r_revoked = run(
             [str(SRV), "push", str(pack1), "--server", base, "--key", str(key_bob),
-             "--pub", str(pub_bundle),
+             "--root-keys", str(pinned_root),
              "--token-env", "BOB_TOK", "--passphrase-env", "PACKSYNC_TEST_PASS"],
             env={"BOB_TOK": bob_token}, check=False,
         )
@@ -623,7 +657,7 @@ def main():
 
         rsign = run([
             str(SRV), "sign", str(unsigned_path),
-            "--server", base, "--pub", str(pub_bundle),
+            "--server", base, "--root-keys", str(pinned_root),
             "--key", str(key_bob), "-o", str(signed_out),
             "--yes", "--passphrase-env", "PACKSYNC_TEST_PASS",
         ])
@@ -646,7 +680,7 @@ def main():
 
         # Sync the UI-built pack with real Java packsync.jar!
         g_ui = tmp / "game_ui_built"
-        rs_ui = run(["java", f"-Dpacksync.keys={pub_bundle}", "-jar", str(JAR),
+        rs_ui = run(["java", f"-Dpacksync.root={pinned_root}", "-jar", str(JAR),
                      "sync", f"{base}/packs/ui-built-1.21.1/full/manifest.json", str(g_ui)])
         assert "0 failed" in rs_ui.stdout and (g_ui / "mods/custommod-1.0.jar").is_file()
         assert (g_ui / "config/custom.json").read_text().strip() == '{"mode":"full"}'
@@ -668,14 +702,20 @@ def main():
         assert "mods/custommod-1.0.jar" in shits[0]["matched_files"], shits
 
         # CLI local FTS5 search + audit + keys + draft list
-        r_cli_s = run([str(SRV), "search", "custommod", "--data", str(data), "--pub", str(pub_bundle)])
+        r_cli_s = run([str(SRV), "search", "custommod", "--data", str(data), "--root-keys", str(pinned_root)])
         assert "ui-built-1.21.1" in r_cli_s.stdout, r_cli_s.stdout
         r_cli_a = run([str(SRV), "audit", "--data", str(data)])
         assert "bob" in r_cli_a.stdout, r_cli_a.stdout
-        r_cli_k = run([str(SRV), "keys", "list", "--pub", str(pub_bundle)])
-        assert alice_kid in r_cli_k.stdout and bob_kid in r_cli_k.stdout, r_cli_k.stdout
         r_cli_d = run([str(SRV), "draft", "list", "--data", str(data)])
         assert "ui-built-1.21.1" in r_cli_d.stdout, r_cli_d.stdout
+
+        # Read-only live-draft snapshot for Pack Builder Diff View (does not create/overwrite a draft)
+        st_ld, _, ld_b = req_raw(op_bob, f"{base}/api/admin/packs/ui-built-1.21.1/live-draft")
+        assert st_ld == 200, (st_ld, ld_b)
+        ld_j = json.loads(ld_b)
+        assert ld_j["name"] == "ui-built-1.21.1" and len(ld_j["files"]) > 0, ld_j
+        st_ld404, _, _ = req_raw(op_bob, f"{base}/api/admin/packs/nonexistent-pack/live-draft")
+        assert st_ld404 == 404, st_ld404
 
         # Unsigned unpublish from Web UI -> local sign -> apply
         st, _, uu = req_raw(
@@ -687,7 +727,7 @@ def main():
         uu_file = tmp / uu_obj["filename"]
         uu_file.write_text(json.dumps(uu_obj["proposal"], indent=2))
         uu_signed = tmp / "uu_signed.psbundle"
-        run([str(SRV), "sign", str(uu_file), "--server", base, "--pub", str(pub_bundle),
+        run([str(SRV), "sign", str(uu_file), "--server", base, "--root-keys", str(pinned_root),
              "--key", str(key_bob), "-o", str(uu_signed),
              "--yes", "--passphrase-env", "PACKSYNC_TEST_PASS"])
         st, _, uu_app = req_raw(
@@ -700,42 +740,47 @@ def main():
         st, _, sr2 = req_raw(op_bob, f"{base}/api/admin/packs/search?q=custommod")
         assert st == 200 and json.loads(sr2)["hits"] == []
 
-        # 12. Dynamic Public Key Management guard (disabled by default; opt-in with --allow-key-management)
-        print("[12] Testing key management disabled by default + opt-in with --allow-key-management...")
-        key_charlie = tmp / "charlie.key"
-        pub_charlie = tmp / "charlie-pub.json"
-        run([str(SRV), "keygen", "--out", str(key_charlie), "--pub-out", str(pub_charlie),
-             "--label", "charlie", "--passphrase-env", "PACKSYNC_TEST_PASS"])
-        charlie_kid = json.loads(pub_charlie.read_text())["keys"][0]["key_id"]
-
-        # Default server MUST refuse runtime key mutations with 403
-        st, _, add_blocked = req_raw(
+        # 12. Legacy /api/admin/keys removed + Admin packsync-srv download + live-draft diff endpoint
+        print("[12] Testing legacy /api/admin/keys removal, Admin packsync-srv binary download & read-only live-draft snapshot...")
+        st, _, _ = req_raw(op_bob, f"{base}/api/admin/keys/download")
+        assert st == 404, f"Legacy /api/admin/keys/download should be removed (404), got {st}"
+        st, _, _ = req_raw(
             op_bob, f"{base}/api/admin/keys", method="POST",
-            data=json.dumps({"key_json": pub_charlie.read_text(), "label": "charlie-ui"}).encode(),
+            data=b"{}", headers={"Content-Type": "application/json", "X-CSRF-Token": csrf_bob},
+        )
+        assert st == 404, f"Legacy POST /api/admin/keys should be removed (404), got {st}"
+
+        # /api/admin/me exposes server_binary platform info
+        st, _, me_b = req_raw(op_bob, f"{base}/api/admin/me")
+        assert st == 200
+        me_info = json.loads(me_b)
+        assert "server_binary" in me_info and me_info["server_binary"].get("os") and me_info["server_binary"].get("arch"), me_info
+        assert "key_management_enabled" not in me_info, me_info
+
+        # Authenticated OIDC admin can stream packsync-srv binary (exact SHA-256 match); HEAD works; anon=401, active CLI token=403
+        st_mt_dl, _, mt_dl_b = req_raw(
+            op_bob, f"{base}/api/admin/tokens", method="POST",
+            data=json.dumps({"label": "dl-scope-check", "ttl_mins": 5, "scope": "pack-publish"}).encode(),
             headers={"Content-Type": "application/json", "X-CSRF-Token": csrf_bob},
         )
-        assert st == 403 and b"disabled" in add_blocked, (st, add_blocked)
+        assert st_mt_dl == 200, (st_mt_dl, mt_dl_b)
+        dl_check_tok = json.loads(mt_dl_b)["token"]
+        st_dl_anon, _, _ = req_raw(op_anon, f"{base}/api/admin/download/packsync-srv")
+        assert st_dl_anon == 401, st_dl_anon
+        st_dl_tok, _, _ = req_raw(op_anon, f"{base}/api/admin/download/packsync-srv", headers={"Authorization": f"Bearer {dl_check_tok}"})
+        assert st_dl_tok == 403, st_dl_tok
+        st_dl_head, hdrs_head, body_head = req_raw(op_bob, f"{base}/api/admin/download/packsync-srv", method="HEAD")
+        assert st_dl_head == 200 and body_head == b"" and int(hdrs_head.get("content-length", "0")) == SRV.stat().st_size, (st_dl_head, hdrs_head)
+        st_dl, hdrs_dl, bin_bytes = req_raw(op_bob, f"{base}/api/admin/download/packsync-srv")
+        assert st_dl == 200, st_dl
+        assert 'filename="packsync-srv"' in hdrs_dl.get("content-disposition", ""), hdrs_dl
+        assert hdrs_dl.get("cache-control") == "no-store", hdrs_dl
+        assert hashlib.sha256(bin_bytes).hexdigest() == hashlib.sha256(SRV.read_bytes()).hexdigest(), "Downloaded packsync-srv SHA-256 mismatch!"
 
-        # Restart with --allow-key-management and verify OIDC session can add/download/remove
+        # Restart with per-user key_bindings for remaining tests
         srv.terminate()
         srv.wait(timeout=5)
-        srv = start_server(data, port, pub_bundle, idp, key_bindings=f"alice={alice_kid},bob={bob_kid}", allow_key_management=True)
-
-        st, _, add_r = req_raw(
-            op_bob, f"{base}/api/admin/keys", method="POST",
-            data=json.dumps({"key_json": pub_charlie.read_text(), "label": "charlie-ui"}).encode(),
-            headers={"Content-Type": "application/json", "X-CSRF-Token": csrf_bob},
-        )
-        assert st == 200 and charlie_kid in json.loads(add_r)["added"], (st, add_r)
-
-        st, _, dl_b = req_raw(op_bob, f"{base}/api/admin/keys/download")
-        assert st == 200 and charlie_kid in dl_b.decode(), st
-
-        st, _, rm_r = req_raw(
-            op_bob, f"{base}/api/admin/keys/{charlie_kid}", method="DELETE",
-            headers={"X-CSRF-Token": csrf_bob},
-        )
-        assert st == 200, (st, rm_r)
+        srv = start_server(data, port, pinned_root, idp, key_bindings=f"alice={alice_kid},bob={bob_kid}")
 
         # 13. Security regression tests (XSS escaping, CSP/headers, CLI token scoping, signed aux files, logout revocation, loader SSRF, offline sign index validation)
         print("[13] Running security regression tests (XSS, headers, CLI token scope, signed aux files, logout revocation, offline sign)...")
@@ -756,7 +801,7 @@ def main():
         run([
             str(SRV), "bundle", str(pack1),
             "--base-url", base, "--server", base,
-            "--key", str(key_bob), "--pub", str(pub_bundle),
+            "--key", str(key_bob), "--root-keys", str(pinned_root),
             "--client-jar", str(JAR), "--out", str(fresh_inst_b),
             "--passphrase-env", "PACKSYNC_TEST_PASS",
         ])
@@ -786,7 +831,7 @@ def main():
         st, _, _ = req_raw(op_anon, f"{base}/api/admin/blobs/check", method="POST", data=b'{"hashes":[]}', headers=cli_hdr)
         assert st == 200, st
         for forbidden_method, forbidden_path, payload in [
-            ("POST", "/api/admin/keys", json.dumps({"key_json": pub_charlie.read_text()}).encode()),
+            ("GET", "/api/admin/download/packsync-srv", None),
             ("POST", "/api/admin/gc", b'{"grace_secs":3600,"dry_run":true}'),
             ("GET", "/api/admin/drafts", None),
             ("POST", "/api/admin/tokens", b'{"label":"nested"}'),
@@ -805,7 +850,7 @@ def main():
         bad_prop_path = tmp / "bad_prop.psunsigned"
         bad_prop_path.write_text(json.dumps(bad_prop))
         r_bad_sign = run(
-            [str(SRV), "sign", str(bad_prop_path), "--key", str(key_bob), "--pub", str(pub_bundle),
+            [str(SRV), "sign", str(bad_prop_path), "--key", str(key_bob), "--root-keys", str(pinned_root),
              "--yes", "--passphrase-env", "PACKSYNC_TEST_PASS"],
             check=False,
         )
@@ -852,7 +897,7 @@ def main():
         # Try pushing with Bob's key using Alice's CLI token -> MUST fail because alice-sub is bound to alice_kid!
         r_sub_bypass = run(
             [str(SRV), "push", str(pack1), "--server", base, "--key", str(key_bob),
-             "--pub", str(pub_bundle),
+             "--root-keys", str(pinned_root),
              "--token-env", "ALICE_TOK", "--passphrase-env", "PACKSYNC_TEST_PASS"],
             env={"ALICE_TOK": alice_cli_tok}, check=False,
         )
@@ -865,14 +910,14 @@ def main():
         esc_prop_path.write_text(json.dumps(esc_prop))
         esc_out = tmp / "esc_signed.psbundle"
         r_esc = run([
-            str(SRV), "sign", str(esc_prop_path), "--key", str(key_bob), "--pub", str(pub_bundle),
+            str(SRV), "sign", str(esc_prop_path), "--key", str(key_bob), "--root-keys", str(pinned_root),
             "-o", str(esc_out), "--yes", "--allow-index-changes", "--passphrase-env", "PACKSYNC_TEST_PASS",
         ])
         assert "\x1b" not in r_esc.stdout and "\r" not in r_esc.stdout, repr(r_esc.stdout)
 
         # 13k. `sign --push` without explicit --server MUST fail closed (refuse untrusted prop.base_url)
         r_push_nosrv = run([
-            str(SRV), "sign", str(unsigned_path), "--key", str(key_bob), "--pub", str(pub_bundle),
+            str(SRV), "sign", str(unsigned_path), "--key", str(key_bob), "--root-keys", str(pinned_root),
             "--push", "--token-env", "ALICE_TOK", "--yes", "--passphrase-env", "PACKSYNC_TEST_PASS",
         ], env={"ALICE_TOK": alice_cli_tok}, check=False)
         assert r_push_nosrv.returncode != 0 and "--server" in r_push_nosrv.stderr, r_push_nosrv.stderr
@@ -880,7 +925,7 @@ def main():
         # 13l. Empty OIDC_REQUIRED_GROUP MUST fail closed at server startup
         r_empty_grp = run([
             str(SRV), "serve", "--data", str(data), "--listen", f"127.0.0.1:{free_port()}",
-            "--public-url", base, "--pub", str(pub_bundle),
+            "--public-url", base, "--root-keys", str(pinned_root),
             "--oidc-issuer", idp.issuer, "--oidc-client-id", "c",
             "--oidc-required-group", "", "--insecure-dev",
         ], check=False)
@@ -912,7 +957,7 @@ def main():
         run([
             str(SRV), "bundle", str(pack1),
             "--base-url", base, "--server", base,
-            "--key", str(key_alice), "--pub", str(pub_bundle),
+            "--key", str(key_alice), "--root-keys", str(pinned_root),
             "--out", str(dup_bundle), "--passphrase-env", "PACKSYNC_TEST_PASS",
         ])
         with zipfile.ZipFile(dup_bundle, "r") as zf:
@@ -935,7 +980,7 @@ def main():
         # Publish survival-1.21.1 cleanly as Alice so Java client tests can sync it
         run([
             str(SRV), "push", str(pack1), "--server", base, "--key", str(key_alice),
-            "--pub", str(pub_bundle), "--token-env", "ALICE_TOK",
+            "--root-keys", str(pinned_root), "--token-env", "ALICE_TOK",
             "--passphrase-env", "PACKSYNC_TEST_PASS",
         ], env={"ALICE_TOK": alice_cli_tok})
 
@@ -946,7 +991,7 @@ def main():
         outside.write_bytes(b"do-not-overwrite")
         os.symlink(outside, g_sym / "mods/sodium-0.6.5.jar")
         r_sym = run(
-            ["java", f"-Dpacksync.keys={pub_bundle}", "-jar", str(JAR),
+            ["java", f"-Dpacksync.root={pinned_root}", "-jar", str(JAR),
              "sync", f"{base}/packs/survival-1.21.1/full/manifest.json", str(g_sym)],
             check=False,
         )
@@ -957,7 +1002,7 @@ def main():
         raw_mf = (data / "packs/survival-1.21.1/full/manifest.json").read_text()
         dup_env_path.write_text(raw_mf.replace('"format":', '"format": "bogus", "format":', 1))
         r_dup_json = run(
-            ["java", f"-Dpacksync.keys={pub_bundle}", "-jar", str(JAR), "verify", str(dup_env_path)],
+            ["java", f"-Dpacksync.root={pinned_root}", "-jar", str(JAR), "verify", "--server", base, str(dup_env_path)],
             check=False,
         )
         assert r_dup_json.returncode != 0 and "duplicate key" in (r_dup_json.stderr + r_dup_json.stdout), (r_dup_json.stdout, r_dup_json.stderr)
@@ -1002,7 +1047,7 @@ def main():
         tampered_prop_path.write_text(json.dumps(tampered_prop, indent=2))
         r_tamp_sign = run([
             str(SRV), "sign", str(tampered_prop_path),
-            "--server", base, "--pub", str(pub_bundle),
+            "--server", base, "--root-keys", str(pinned_root),
             "--key", str(key_bob), "-o", str(tmp / "should_fail.psbundle"),
             "--yes", "--passphrase-env", "PACKSYNC_TEST_PASS",
         ], check=False)
@@ -1019,23 +1064,24 @@ def main():
         ml_b[0] ^= 0xFF
         idx_env_bad["signatures"][0]["ml_dsa_87"] = base64.b64encode(bytes(ml_b)).decode()
         idx_f.write_text(json.dumps(idx_env_bad))
+        shutil.copytree(data / "client", local_data / "client", dirs_exist_ok=True)
         r_loc_pub = run([
             str(SRV), "publish", str(pack1), "--data", str(local_data),
-            "--base-url", base, "--key", str(key_alice), "--pub", str(pub_bundle),
-            "--passphrase-env", "PACKSYNC_TEST_PASS",
+            "--base-url", base, "--key", str(key_alice), "--root-keys", str(pinned_root),
+            "--insecure-dev", "--passphrase-env", "PACKSYNC_TEST_PASS",
         ], check=False)
         assert r_loc_pub.returncode != 0 and "unverified existing packs/index.json" in r_loc_pub.stderr, r_loc_pub.stderr
         r_loc_unpub = run([
             str(SRV), "unpublish", "survival-1.21.1", "--data", str(local_data),
-            "--key", str(key_alice), "--pub", str(pub_bundle),
-            "--passphrase-env", "PACKSYNC_TEST_PASS",
+            "--key", str(key_alice), "--root-keys", str(pinned_root),
+            "--insecure-dev", "--passphrase-env", "PACKSYNC_TEST_PASS",
         ], check=False)
         assert r_loc_unpub.returncode != 0 and "unverified existing packs/index.json" in r_loc_unpub.stderr, r_loc_unpub.stderr
 
         # 13v. Production OIDC server fails closed if SESSION_SECRET is unset/empty
         r_no_sec = run([
             str(SRV), "serve", "--data", str(data), "--listen", f"127.0.0.1:{free_port()}",
-            "--public-url", "https://packs.example.com", "--pub", str(pub_bundle),
+            "--public-url", "https://packs.example.com",
             "--oidc-issuer", "https://auth.example.com/application/o/packsync/",
             "--oidc-client-id", "c", "--oidc-required-group", "packsync-maintainers",
         ], env={"SESSION_SECRET": ""}, check=False)
@@ -1069,7 +1115,7 @@ def main():
         unpub_rogue_src = tmp / "unpub_rogue_src.psbundle"
         run([
             str(SRV), "bundle-unpublish", "survival-1.21.1",
-            "--server", base, "--key", str(key_bob), "--pub", str(pub_bundle),
+            "--server", base, "--key", str(key_bob), "--root-keys", str(pinned_root),
             "-o", str(unpub_rogue_src), "--passphrase-env", "PACKSYNC_TEST_PASS",
         ])
         rogue_payload = b"arbitrary-unsigned-file-bytes"
@@ -1090,7 +1136,7 @@ def main():
         # 13y. Offline `sign --server --yes` fails closed on unreachable server AND on injected mrpack launcher bundle
         r_unreach = run([
             str(SRV), "sign", str(tampered_prop_path),
-            "--server", f"http://127.0.0.1:{free_port()}", "--pub", str(pub_bundle),
+            "--server", f"http://127.0.0.1:{free_port()}",
             "--key", str(key_bob), "-o", str(tmp / "should_fail_unreach.psbundle"),
             "--yes", "--passphrase-env", "PACKSYNC_TEST_PASS",
         ], check=False)
@@ -1118,7 +1164,7 @@ def main():
         mr_prop_path.write_text(json.dumps(mr_prop, indent=2))
         r_mr_sign = run([
             str(SRV), "sign", str(mr_prop_path),
-            "--server", base, "--pub", str(pub_bundle),
+            "--server", base, "--root-keys", str(pinned_root),
             "--key", str(key_bob), "-o", str(tmp / "should_fail_mrpack.psbundle"),
             "--yes", "--passphrase-env", "PACKSYNC_TEST_PASS",
         ], check=False)
@@ -1138,7 +1184,7 @@ def main():
         target_in_game.parent.mkdir(parents=True, exist_ok=True)
         os.symlink(outside_copy, target_in_game)
         r_sym2 = run([
-            "java", f"-Dpacksync.keys={pub_bundle}", "-jar", str(JAR),
+            "java", f"-Dpacksync.root={pinned_root}", "-jar", str(JAR),
             "sync", f"{base}/packs/survival-1.21.1/full/manifest.json", str(g_sym2),
         ], check=False)
         assert r_sym2.returncode != 0 and "symbolic link" in (r_sym2.stdout + r_sym2.stderr), (
@@ -1170,7 +1216,7 @@ def main():
             (pack1 / "config" / f"extra-{bi}.json").write_text(f'{{"idx": {bi}}}\n')
         r_push_many = run(
             [str(SRV), "push", str(pack1), "--server", base, "--key", str(key_bob),
-             "--pub", str(pub_bundle), "--token-env", "BOB_TOK2", "--passphrase-env", "PACKSYNC_TEST_PASS"],
+             "--root-keys", str(pinned_root), "--token-env", "BOB_TOK2", "--passphrase-env", "PACKSYNC_TEST_PASS"],
             env={"BOB_TOK2": bob_tok2},
         )
         assert "Uploading 10 missing blob(s)" in r_push_many.stdout and "PUSH OK" in r_push_many.stdout, (
@@ -1195,7 +1241,7 @@ def main():
         outside_state.write_text("keep-me")
         os.symlink(outside_state, g_sym_state / ".packsync" / "state.json")
         r_sym_st = run([
-            "java", f"-Dpacksync.keys={pub_bundle}", "-jar", str(JAR),
+            "java", f"-Dpacksync.root={pinned_root}", "-jar", str(JAR),
             "sync", f"{base}/packs/survival-1.21.1/full/manifest.json", str(g_sym_state),
         ], check=False)
         assert r_sym_st.returncode != 0 and "symbolic link" in (r_sym_st.stdout + r_sym_st.stderr), (
@@ -1216,7 +1262,7 @@ def main():
         try:
             r_404 = run([
                 str(SRV), "sign", str(tampered_prop_path),
-                "--server", f"http://127.0.0.1:{fake404_port}", "--pub", str(pub_bundle),
+                "--server", f"http://127.0.0.1:{fake404_port}",
                 "--key", str(key_bob), "-o", str(tmp / "should_fail_404.psbundle"),
                 "--yes", "--passphrase-env", "PACKSYNC_TEST_PASS",
             ], check=False)
@@ -1243,7 +1289,7 @@ def main():
         new_pack_mr_path.write_text(json.dumps(new_pack_mr, indent=2))
         r_new_mr = run([
             str(SRV), "sign", str(new_pack_mr_path),
-            "--server", base, "--pub", str(pub_bundle),
+            "--server", base, "--root-keys", str(pinned_root),
             "--key", str(key_bob), "-o", str(tmp / "should_fail_new_mr.psbundle"),
             "--yes", "--passphrase-env", "PACKSYNC_TEST_PASS",
         ], check=False)
@@ -1260,7 +1306,7 @@ def main():
         off_origin_path.write_text(json.dumps(off_origin_prop, indent=2))
         r_off_orig = run([
             str(SRV), "sign", str(off_origin_path),
-            "--server", base, "--pub", str(pub_bundle),
+            "--server", base, "--root-keys", str(pinned_root),
             "--key", str(key_bob), "-o", str(tmp / "should_fail_origin.psbundle"),
             "--yes", "--passphrase-env", "PACKSYNC_TEST_PASS",
         ], check=False)
@@ -1341,7 +1387,7 @@ def main():
         desc_prop_path.write_text(json.dumps(desc_prop, indent=2))
         r_desc = run([
             str(SRV), "sign", str(desc_prop_path),
-            "--server", base, "--pub", str(pub_bundle),
+            "--server", base, "--root-keys", str(pinned_root),
             "--key", str(key_bob), "-o", str(tmp / "desc_signed.psbundle"),
             "--yes", "--passphrase-env", "PACKSYNC_TEST_PASS",
         ])
@@ -1361,7 +1407,7 @@ def main():
         jumped_path.write_text(json.dumps(jumped_prop, indent=2))
         r_jump = run([
             str(SRV), "sign", str(jumped_path),
-            "--server", base, "--pub", str(pub_bundle),
+            "--server", base, "--root-keys", str(pinned_root),
             "--key", str(key_bob), "-o", str(tmp / "jump_fail.psbundle"),
             "--yes", "--passphrase-env", "PACKSYNC_TEST_PASS",
         ], check=False)
@@ -1408,7 +1454,7 @@ def main():
             rb_prop_path.write_text(json.dumps(rb_prop, indent=2))
             r_rb = run([
                 str(SRV), "sign", str(rb_prop_path),
-                "--server", rb_base, "--pub", str(pub_bundle),
+                "--server", rb_base,
                 "--key", str(key_bob), "-o", str(tmp / "rb_should_fail.psbundle"),
                 "--yes", "--passphrase-env", "PACKSYNC_TEST_PASS",
             ], check=False)
@@ -1436,7 +1482,7 @@ def main():
         # 14j. Startup PACKSYNC_KEY_BINDINGS fails fast on malformed key_id syntax (rotated-out valid hex warns instead of blocking startup)
         r_bad_bind = run([
             str(SRV), "serve", "--data", str(data), "--listen", f"127.0.0.1:{free_port()}",
-            "--public-url", base, "--pub", str(pub_bundle),
+            "--public-url", base, "--root-keys", str(pinned_root),
             "--oidc-issuer", idp.issuer, "--oidc-client-id", "c",
             "--oidc-required-group", "packsync-maintainers",
             "--key-bindings", "alice=not-valid-hex-key", "--insecure-dev",
@@ -1479,7 +1525,7 @@ def main():
             rev1_path.write_text(json.dumps(rev1_prop, indent=2))
             r_404_rb = run([
                 str(SRV), "sign", str(rev1_path),
-                "--server", fake404_rb_base, "--pub", str(pub_bundle),
+                "--server", fake404_rb_base,
                 "--key", str(key_bob), "-o", str(tmp / "rev1_404_fail.psbundle"),
                 "--yes", "--passphrase-env", "PACKSYNC_TEST_PASS",
             ], check=False)
@@ -1524,7 +1570,7 @@ def main():
         port_rl = free_port()
         base_rl = f"http://127.0.0.1:{port_rl}"
         srv = start_server(
-            data, port_rl, pub_bundle, idp,
+            data, port_rl, None, idp,
             key_bindings=f"sub:alice-sub={alice_kid},sub:bob-sub={bob_kid}",
             extra_args=["--auth-rate-limit", "3", "--admin-rate-limit", "4"],
         )
@@ -1547,7 +1593,7 @@ def main():
         port_rl2 = free_port()
         base_rl2 = f"http://127.0.0.1:{port_rl2}"
         srv = start_server(
-            data, port_rl2, pub_bundle, idp,
+            data, port_rl2, None, idp,
             key_bindings=f"sub:alice-sub={alice_kid},sub:bob-sub={bob_kid}",
             extra_args=["--trust-proxy", "--auth-rate-limit", "2"],
         )
@@ -1571,7 +1617,7 @@ def main():
         port_p = free_port()
         base_p = f"http://127.0.0.1:{port_p}"
         srv = start_server(
-            data, port_p, pub_bundle, idp,
+            data, port_p, None, idp,
             key_bindings=f"sub:alice-sub={alice_kid},sub:bob-sub={bob_kid}",
             extra_args=["--trust-proxy", "--trusted-proxies", "10.0.0.4/32,10.0.0.5/32", "--max-tmp-bytes", "512"],
         )
@@ -1755,13 +1801,14 @@ def main():
         )
         assert st_pq in (413, 507), (st_pq, b_pq)
 
-        # Restart with standard tmp quota for full Root/Keyset/Principal lifecycle tests
+        # Restart with standard tmp quota on clean data_p for full Root/Keyset/Principal lifecycle tests
         srv.terminate()
         srv.wait(timeout=5)
+        data_p = tmp / "data_p"
         port_p = free_port()
         base_p = f"http://127.0.0.1:{port_p}"
         srv = start_server(
-            data, port_p, pub_bundle, idp,
+            data_p, port_p, None, idp,
             key_bindings=f"sub:alice-sub={alice_kid},sub:bob-sub={bob_kid}",
         )
         idp.next_user = {"sub": "alice-sub", "preferred_username": "alice", "email": "alice@example.com", "groups": ["packsync-maintainers"]}
@@ -1778,10 +1825,8 @@ def main():
         assert st_mt2 == 200, (st_mt2, b_mt2)
         tok_trust = json.loads(b_mt2)["token"]
 
-        alice_pub_single = tmp / "alice-single.pub.json"
-        bob_pub_single = tmp / "bob-single.pub.json"
-        alice_pub_single.write_text(json.dumps({"format": "packsync-keys-v1", "keys": [keys_json["keys"][0]]}))
-        bob_pub_single.write_text(json.dumps({"format": "packsync-keys-v1", "keys": [keys_json["keys"][1]]}))
+        alice_pub_single = pub_alice
+        bob_pub_single = pub_bob
 
         r1_sk = tmp / "r1.key"
         r1_pk = tmp / "r1.pub.json"
@@ -1936,7 +1981,7 @@ def main():
         rot_proc = subprocess.Popen(
             [
                 str(SRV), "serve",
-                "--data", str(data),
+                "--data", str(data_p),
                 "--listen", f"127.0.0.1:{rotated_port}",
                 "--public-url", base_p,
                 "--root-keys", str(r1_raw),
@@ -1971,7 +2016,7 @@ def main():
         assert "WARNING: PACKSYNC_KEY_BINDINGS bound key_id" in rot_err, rot_err
 
         # Graceful SIGTERM cleans leftover files in data/tmp/ (even while an SSE stream is open!)
-        stale_tmp = data / "tmp" / ".sigterm-leftover"
+        stale_tmp = data_p / "tmp" / ".sigterm-leftover"
         stale_tmp.parent.mkdir(parents=True, exist_ok=True)
         stale_tmp.write_bytes(b"cleanup-me")
         srv.terminate()

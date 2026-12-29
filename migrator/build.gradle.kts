@@ -32,13 +32,11 @@ val nextJarProp = providers.gradleProperty("nextJar").orNull?.trim()
 val shaGenDir = layout.buildDirectory.dir("generated-migrator-sha")
 
 val allowNoKeysProp = providers.gradleProperty("allowNoKeys").orNull ?: ""
-val allowLegacyKeysProp = providers.gradleProperty("allowLegacyKeys").orNull ?: ""
 
 val prepareNextJarSha by tasks.registering {
     inputs.property("nextJarSha256", nextShaProp ?: "")
     inputs.property("nextJar", nextJarProp ?: "")
     inputs.property("allowNoKeys", allowNoKeysProp)
-    inputs.property("allowLegacyKeys", allowLegacyKeysProp)
     if (nextJarProp != null) {
         inputs.file(rootProject.file(nextJarProp))
     } else if (nextShaProp == null) {
@@ -60,7 +58,6 @@ val prepareNextJarSha by tasks.registering {
                 val f = rootProject.file(nextJarProp)
                 if (!f.isFile) throw GradleException("-PnextJar file not found: $f")
                 val allowNoRoot = providers.gradleProperty("allowNoKeys").orNull?.equals("true", ignoreCase = true) == true
-                    || providers.gradleProperty("allowLegacyKeys").orNull?.equals("true", ignoreCase = true) == true
                 if (!allowNoRoot) {
                     val hasRoot = ZipFile(f).use { it.getEntry("packsync-root.json") != null }
                     if (!hasRoot) {
@@ -75,7 +72,6 @@ val prepareNextJarSha by tasks.registering {
             else -> {
                 val f = bootShadowTask.get().outputs.files.singleFile
                 val allowNoRoot = providers.gradleProperty("allowNoKeys").orNull?.equals("true", ignoreCase = true) == true
-                    || providers.gradleProperty("allowLegacyKeys").orNull?.equals("true", ignoreCase = true) == true
                 if (!allowNoRoot) {
                     val hasRoot = ZipFile(f).use { it.getEntry("packsync-root.json") != null }
                     if (!hasRoot) {

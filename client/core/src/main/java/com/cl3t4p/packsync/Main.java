@@ -72,7 +72,7 @@ public final class Main {
                 "      --base-url <url>  write absolute download URLs (default: relative to the manifest)",
                 "      -o <file>         output file (default: <root>/manifest.json)",
                 "      --allow-empty     publish a pack without files: clients delete everything they installed from it",
-                "  verify <file> [--index]             verify a signed manifest (or index) using pinned/-Dpacksync.keys",
+                "  verify <file> [--index] [--server <url>]  verify a signed manifest (or index) using pinned Root & /client/keys.json",
                 "  hash <file>...                      print SHA-256"));
     }
 
@@ -82,6 +82,7 @@ public final class Main {
         Path file = null;
         for (int i = 1; i < args.length; i++) {
             if ("--index".equals(args[i])) isIndex = true;
+            else if ("--server".equals(args[i]) && i + 1 < args.length) i++; // consumed by bootstrapper
             else file = Path.of(args[i]);
         }
         if (file == null) { usage(); return 2; }

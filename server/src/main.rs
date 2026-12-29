@@ -18,7 +18,7 @@ use builder::{
     modrinth_project, modrinth_required_deps, modrinth_resolve_version, modrinth_search, modrinth_versions, run_sign_proposal, save_draft,
 };
 use clap::{Parser, Subcommand};
-use crypto::{HybridPublicKey, HybridKeyPair, KEYSET_FORMAT, PublicKeyBundle, load_public_keys, parse_public_keys_json, save_public_keys};
+use crypto::{HybridPublicKey, HybridKeyPair, KEYSET_FORMAT, PublicKeyBundle};
 use http::{ServeConfig, run_serve};
 use oidc::{AuthManager, OidcConfig};
 use publish::{PublishOptions, run_example, run_publish, run_resign, run_unpublish};
@@ -142,30 +142,6 @@ enum DraftCmd {
         base_url: String,
         #[arg(short, long)]
         out: Option<PathBuf>,
-    },
-}
-
-#[derive(Subcommand)]
-enum KeysCmd {
-    /// List trusted public keys in packsync-keys.json
-    List {
-        #[arg(long = "pub", env = "PACKSYNC_PUB_KEYS", default_value = "packsync-keys.json")]
-        pub_keys: PathBuf,
-    },
-    /// Add a maintainer's public key JSON (from `keygen --pub-out`) into packsync-keys.json
-    Add {
-        /// Path to friend's public key JSON file
-        file: PathBuf,
-        #[arg(long = "pub", env = "PACKSYNC_PUB_KEYS", default_value = "packsync-keys.json")]
-        pub_keys: PathBuf,
-        #[arg(long)]
-        label: Option<String>,
-    },
-    /// Remove a trusted public key by key_id from packsync-keys.json
-    Remove {
-        key_id: String,
-        #[arg(long = "pub", env = "PACKSYNC_PUB_KEYS", default_value = "packsync-keys.json")]
-        pub_keys: PathBuf,
     },
 }
 
@@ -406,7 +382,7 @@ enum ClientCmd {
 
 #[derive(Subcommand)]
 enum TrustCmd {
-    /// Seed & verify the local maintainer trust cache for a server origin (eliminates --root-keys / --pub on future commands)
+    /// Seed & verify the local maintainer trust cache for a server origin (eliminates --root-keys on future commands)
     Init {
         #[arg(long)]
         server: String,
@@ -446,12 +422,10 @@ enum Commands {
     Keygen {
         #[arg(long, default_value = "packsync-signing.key")]
         out: PathBuf,
-        #[arg(long, default_value = "packsync-keys.json")]
+        #[arg(long, default_value = "packsync-key.pub.json")]
         pub_out: PathBuf,
         #[arg(long)]
         label: Option<String>,
-        #[arg(long)]
-        append_pub: bool,
         #[arg(long)]
         passphrase_env: Option<String>,
         #[arg(long)]
@@ -470,8 +444,8 @@ enum Commands {
         key: PathBuf,
         #[arg(long = "extra-key")]
         extra_keys: Vec<PathBuf>,
-        #[arg(long = "pub", env = "PACKSYNC_PUB_KEYS")]
-        pub_keys: Option<PathBuf>,
+        #[arg(long = "root-keys", env = "PACKSYNC_ROOT_KEYS")]
+        root_keys: Option<PathBuf>,
         #[arg(long)]
         client_jar: Option<PathBuf>,
         #[arg(long)]
@@ -504,8 +478,8 @@ enum Commands {
         key: PathBuf,
         #[arg(long = "extra-key")]
         extra_keys: Vec<PathBuf>,
-        #[arg(long = "pub", env = "PACKSYNC_PUB_KEYS")]
-        pub_keys: Option<PathBuf>,
+        #[arg(long = "root-keys", env = "PACKSYNC_ROOT_KEYS")]
+        root_keys: Option<PathBuf>,
         #[arg(long)]
         client_jar: Option<PathBuf>,
         #[arg(long)]
@@ -527,8 +501,8 @@ enum Commands {
         out: PathBuf,
         #[arg(long, env = "PACKSYNC_SIGNING_KEY")]
         key: PathBuf,
-        #[arg(long = "pub", env = "PACKSYNC_PUB_KEYS")]
-        pub_keys: Option<PathBuf>,
+        #[arg(long = "root-keys", env = "PACKSYNC_ROOT_KEYS")]
+        root_keys: Option<PathBuf>,
         #[arg(long)]
         insecure_dev: bool,
         #[arg(long)]
@@ -542,8 +516,6 @@ enum Commands {
         bundle: PathBuf,
         #[arg(long, env = "PACKSYNC_DATA_DIR", default_value = "data")]
         data: PathBuf,
-        #[arg(long = "pub", env = "PACKSYNC_PUB_KEYS")]
-        pub_keys: Option<PathBuf>,
         #[arg(long = "root-keys", env = "PACKSYNC_ROOT_KEYS")]
         root_keys: Option<PathBuf>,
         #[arg(long)]
@@ -568,8 +540,8 @@ enum Commands {
         key: PathBuf,
         #[arg(long = "extra-key")]
         extra_keys: Vec<PathBuf>,
-        #[arg(long = "pub", env = "PACKSYNC_PUB_KEYS")]
-        pub_keys: Option<PathBuf>,
+        #[arg(long = "root-keys", env = "PACKSYNC_ROOT_KEYS")]
+        root_keys: Option<PathBuf>,
         #[arg(long)]
         insecure_dev: bool,
         #[arg(long)]
@@ -591,8 +563,8 @@ enum Commands {
         token_env: Option<String>,
         #[arg(long, env = "PACKSYNC_SIGNING_KEY")]
         key: PathBuf,
-        #[arg(long = "pub", env = "PACKSYNC_PUB_KEYS")]
-        pub_keys: Option<PathBuf>,
+        #[arg(long = "root-keys", env = "PACKSYNC_ROOT_KEYS")]
+        root_keys: Option<PathBuf>,
         #[arg(long)]
         insecure_dev: bool,
         #[arg(long)]
@@ -618,8 +590,8 @@ enum Commands {
         key: PathBuf,
         #[arg(long = "extra-key")]
         extra_keys: Vec<PathBuf>,
-        #[arg(long = "pub", env = "PACKSYNC_PUB_KEYS")]
-        pub_keys: Option<PathBuf>,
+        #[arg(long = "root-keys", env = "PACKSYNC_ROOT_KEYS")]
+        root_keys: Option<PathBuf>,
         /// Optional packsync.jar to package & sign packsync-installer.jar + .mrpack / prism.zip into the .psbundle
         #[arg(long)]
         client_jar: Option<PathBuf>,
@@ -641,8 +613,8 @@ enum Commands {
         query: String,
         #[arg(long, env = "PACKSYNC_DATA_DIR", default_value = "data")]
         data: PathBuf,
-        #[arg(long = "pub", env = "PACKSYNC_PUB_KEYS")]
-        pub_keys: Option<PathBuf>,
+        #[arg(long = "root-keys", env = "PACKSYNC_ROOT_KEYS")]
+        root_keys: Option<PathBuf>,
         /// Query a remote server's /api/admin/packs/search endpoint instead of local data/
         #[arg(long)]
         server: Option<String>,
@@ -694,12 +666,6 @@ enum Commands {
         json: bool,
     },
 
-    /// Manage trusted maintainer public keys (list, add, remove)
-    Keys {
-        #[command(subcommand)]
-        sub: KeysCmd,
-    },
-
     /// Re-sign all locally published manifests and packs/index.json (for key rotation or expiry refresh)
     Resign {
         #[arg(long, env = "PACKSYNC_DATA_DIR", default_value = "data")]
@@ -708,10 +674,12 @@ enum Commands {
         key: PathBuf,
         #[arg(long = "extra-key")]
         extra_keys: Vec<PathBuf>,
-        #[arg(long = "pub", env = "PACKSYNC_PUB_KEYS")]
-        pub_keys: Option<PathBuf>,
+        #[arg(long = "root-keys", env = "PACKSYNC_ROOT_KEYS")]
+        root_keys: Option<PathBuf>,
         #[arg(long)]
         expires_days: Option<u64>,
+        #[arg(long)]
+        insecure_dev: bool,
         #[arg(long)]
         passphrase_env: Option<String>,
         #[arg(long)]
@@ -725,8 +693,10 @@ enum Commands {
         data: PathBuf,
         #[arg(long, env = "PACKSYNC_SIGNING_KEY")]
         key: PathBuf,
-        #[arg(long = "pub", env = "PACKSYNC_PUB_KEYS")]
-        pub_keys: Option<PathBuf>,
+        #[arg(long = "root-keys", env = "PACKSYNC_ROOT_KEYS")]
+        root_keys: Option<PathBuf>,
+        #[arg(long)]
+        insecure_dev: bool,
         #[arg(long)]
         passphrase_env: Option<String>,
         #[arg(long)]
@@ -795,8 +765,6 @@ enum Commands {
     Verify {
         #[arg(long, env = "PACKSYNC_DATA_DIR", default_value = "data")]
         data: PathBuf,
-        #[arg(long = "pub")]
-        pub_keys: Option<PathBuf>,
         #[arg(long = "root-keys", env = "PACKSYNC_ROOT_KEYS")]
         root_keys: Option<PathBuf>,
         #[arg(long)]
@@ -821,9 +789,7 @@ enum Commands {
         listen: String,
         #[arg(long, env = "PUBLIC_BASE_URL")]
         public_url: Option<String>,
-        #[arg(long = "pub", env = "PACKSYNC_PUB_KEYS")]
-        pub_keys: Option<PathBuf>,
-        /// Optional pinned initial packsync-root.json for verifying dynamic /client/root/* & /client/keys.json
+        /// Pinned initial packsync-root.json for verifying dynamic /client/root/* & /client/keys.json (required in production)
         #[arg(long = "root-keys", env = "PACKSYNC_ROOT_KEYS")]
         root_keys: Option<PathBuf>,
         #[arg(long, env = "OIDC_ISSUER_URL")]
@@ -846,9 +812,6 @@ enum Commands {
         session_secret_file: Option<PathBuf>,
         #[arg(long, env = "PACKSYNC_KEY_BINDINGS")]
         key_bindings: Option<String>,
-        /// Allow adding/removing trusted public keys at runtime via /api/admin/keys (disabled by default)
-        #[arg(long, env = "PACKSYNC_ALLOW_KEY_MANAGEMENT")]
-        allow_key_management: bool,
         /// Maximum total bytes allowed in private staging directory data/draft-blobs/ (default 2 GiB)
         #[arg(long, env = "PACKSYNC_MAX_DRAFT_BLOB_BYTES", default_value_t = http::DEFAULT_MAX_DRAFT_BLOB_BYTES)]
         max_draft_blob_bytes: u64,
@@ -1009,18 +972,15 @@ fn load_keys(
 }
 
 fn resolve_cli_trusted_policy(
-    pub_keys: Option<&PathBuf>,
+    root_keys: Option<&PathBuf>,
     server: Option<&str>,
     insecure_dev: bool,
 ) -> Result<Option<remote::OwnedTrustPolicy>, String> {
-    if let Some(p) = pub_keys {
-        return load_public_keys(p).map(remote::OwnedTrustPolicy::Static).map(Some);
-    }
     if let Some(srv) = server {
         let interactive = std::io::IsTerminal::is_terminal(&std::io::stdin());
         if let Some(ks) = client_trust::resolve_trusted_keys_for_server(
             srv,
-            None,
+            root_keys.map(PathBuf::as_path),
             None,
             false,
             interactive,
@@ -1032,6 +992,15 @@ fn resolve_cli_trusted_policy(
     Ok(None)
 }
 
+fn load_local_dynamic_keys(
+    data: &Path,
+    root_keys: Option<&Path>,
+    insecure_dev: bool,
+) -> Result<Option<Vec<HybridPublicKey>>, String> {
+    let ks = client_trust::load_verified_keyset_only(data, root_keys, None, true, insecure_dev)?;
+    Ok(ks.map(|k| k.keys.into_iter().map(|(_, pk)| pk).collect()))
+}
+
 fn run() -> Result<(), String> {
     let cli = Cli::parse();
     match cli.command {
@@ -1039,7 +1008,6 @@ fn run() -> Result<(), String> {
             out,
             pub_out,
             label,
-            append_pub,
             passphrase_env,
             passphrase_file,
         } => {
@@ -1052,24 +1020,16 @@ fn run() -> Result<(), String> {
             let kp = HybridKeyPair::generate(label)?;
             kp.save_encrypted(&out, &pass)?;
 
-            let mut bundle = if append_pub && pub_out.is_file() {
-                let raw = fs::read_to_string(&pub_out)
-                    .map_err(|e| format!("read {}: {e}", pub_out.display()))?;
-                serde_json::from_str::<PublicKeyBundle>(&raw)
-                    .map_err(|e| format!("parse {}: {e}", pub_out.display()))?
-            } else {
-                PublicKeyBundle {
-                    format: KEYSET_FORMAT.to_string(),
-                    keys: Vec::new(),
-                }
+            let bundle = PublicKeyBundle {
+                format: KEYSET_FORMAT.to_string(),
+                keys: vec![kp.public_entry()],
             };
-            bundle.keys.push(kp.public_entry());
             atomic_write_json(&pub_out, &bundle)?;
 
             println!("Generated hybrid Ed25519 + ML-DSA-87 keypair");
             println!("  Key ID:      {}", kp.key_id);
             println!("  Private key: {} (mode 0600 — keep OFFLINE, never upload to web server)", out.display());
-            println!("  Public keys: {} (bake into packsync.jar & mount on server)", pub_out.display());
+            println!("  Public key:  {} (pass to `root init --pub-key` or `keyset propose --add`)", pub_out.display());
             Ok(())
         }
         Commands::Publish {
@@ -1078,7 +1038,7 @@ fn run() -> Result<(), String> {
             base_url,
             key,
             extra_keys,
-            pub_keys,
+            root_keys,
             client_jar,
             insecure_dev,
             dry_run,
@@ -1088,10 +1048,7 @@ fn run() -> Result<(), String> {
         } => {
             let loaded = load_keys(&key, &extra_keys, passphrase_env.as_deref(), passphrase_file.as_deref())?;
             let refs: Vec<&HybridKeyPair> = loaded.iter().collect();
-            let trusted = match pub_keys {
-                Some(ref p) => Some(load_public_keys(p)?),
-                None => None,
-            };
+            let trusted = load_local_dynamic_keys(&data, root_keys.as_deref(), insecure_dev)?;
             run_publish(PublishOptions {
                 sources,
                 data_dir: data,
@@ -1113,7 +1070,7 @@ fn run() -> Result<(), String> {
             token_env,
             key,
             extra_keys,
-            pub_keys,
+            root_keys,
             client_jar,
             insecure_dev,
             index_expires_days,
@@ -1123,7 +1080,7 @@ fn run() -> Result<(), String> {
             let tok = resolve_token(token, token_env)?;
             let loaded = load_keys(&key, &extra_keys, passphrase_env.as_deref(), passphrase_file.as_deref())?;
             let refs: Vec<&HybridKeyPair> = loaded.iter().collect();
-            let trusted = resolve_cli_trusted_policy(pub_keys.as_ref(), server.as_deref(), insecure_dev)?;
+            let trusted = resolve_cli_trusted_policy(root_keys.as_ref(), server.as_deref(), insecure_dev)?;
             run_bundle(BundleOptions {
                 sources,
                 out,
@@ -1142,40 +1099,35 @@ fn run() -> Result<(), String> {
             server,
             out,
             key,
-            pub_keys,
+            root_keys,
             insecure_dev,
             passphrase_env,
             passphrase_file,
         } => {
             let loaded = load_keys(&key, &[], passphrase_env.as_deref(), passphrase_file.as_deref())?;
             let refs: Vec<&HybridKeyPair> = loaded.iter().collect();
-            let trusted = resolve_cli_trusted_policy(pub_keys.as_ref(), Some(&server), insecure_dev)?;
+            let trusted = resolve_cli_trusted_policy(root_keys.as_ref(), Some(&server), insecure_dev)?;
             run_bundle_unpublish(&pack, &server, &out, &refs, trusted.as_ref().map(remote::OwnedTrustPolicy::as_policy).as_ref(), insecure_dev)
         }
         Commands::Apply {
             bundle,
             data,
-            pub_keys,
             root_keys,
             dry_run,
             insecure_dev,
         } => {
-            let owned_policy = if let Some(ks) = client_trust::load_verified_keyset_only(
+            let ks = client_trust::load_verified_keyset_only(
                 &data,
                 root_keys.as_deref(),
                 None,
                 true,
                 insecure_dev,
-            )? {
-                remote::OwnedTrustPolicy::Dynamic(ks)
-            } else if let Some(ref p) = pub_keys {
-                remote::OwnedTrustPolicy::Static(load_public_keys(p)?)
-            } else {
-                return Err(
-                    "apply requires verified data/client/keys.json (with --root-keys) or legacy --pub <packsync-keys.json>"
-                        .into(),
-                );
-            };
+            )?
+            .ok_or_else(|| {
+                "apply requires verified data/client/keys.json (pass --root-keys <packsync-root.json>)"
+                    .to_string()
+            })?;
+            let owned_policy = remote::OwnedTrustPolicy::Dynamic(ks);
             let policy = owned_policy.as_policy();
             let prev = if dry_run {
                 remote::preview_psbundle_file_with_policy(&bundle, &data, &policy, None, insecure_dev)?
@@ -1213,7 +1165,7 @@ fn run() -> Result<(), String> {
             token_env,
             key,
             extra_keys,
-            pub_keys,
+            root_keys,
             insecure_dev,
             index_expires_days,
             passphrase_env,
@@ -1223,7 +1175,7 @@ fn run() -> Result<(), String> {
                 .ok_or_else(|| "push requires --token or --token-env (mint one in /admin)".to_string())?;
             let loaded = load_keys(&key, &extra_keys, passphrase_env.as_deref(), passphrase_file.as_deref())?;
             let refs: Vec<&HybridKeyPair> = loaded.iter().collect();
-            let trusted = resolve_cli_trusted_policy(pub_keys.as_ref(), Some(&server), insecure_dev)?;
+            let trusted = resolve_cli_trusted_policy(root_keys.as_ref(), Some(&server), insecure_dev)?;
             run_push(PushOptions {
                 sources,
                 server_url: server,
@@ -1241,7 +1193,7 @@ fn run() -> Result<(), String> {
             token,
             token_env,
             key,
-            pub_keys,
+            root_keys,
             insecure_dev,
             passphrase_env,
             passphrase_file,
@@ -1250,7 +1202,7 @@ fn run() -> Result<(), String> {
                 .ok_or_else(|| "push-unpublish requires --token or --token-env".to_string())?;
             let loaded = load_keys(&key, &[], passphrase_env.as_deref(), passphrase_file.as_deref())?;
             let refs: Vec<&HybridKeyPair> = loaded.iter().collect();
-            let trusted = resolve_cli_trusted_policy(pub_keys.as_ref(), Some(&server), insecure_dev)?;
+            let trusted = resolve_cli_trusted_policy(root_keys.as_ref(), Some(&server), insecure_dev)?;
             run_push_unpublish(&pack, &server, &tok, &refs, trusted.as_ref().map(remote::OwnedTrustPolicy::as_policy).as_ref(), insecure_dev)
         }
         Commands::Sign {
@@ -1262,7 +1214,7 @@ fn run() -> Result<(), String> {
             token_env,
             key,
             extra_keys,
-            pub_keys,
+            root_keys,
             client_jar,
             yes,
             allow_index_changes,
@@ -1273,7 +1225,7 @@ fn run() -> Result<(), String> {
             let tok = resolve_token(token, token_env)?;
             let loaded = load_keys(&key, &extra_keys, passphrase_env.as_deref(), passphrase_file.as_deref())?;
             let refs: Vec<&HybridKeyPair> = loaded.iter().collect();
-            let trusted = resolve_cli_trusted_policy(pub_keys.as_ref(), server.as_deref(), insecure_dev)?;
+            let trusted = resolve_cli_trusted_policy(root_keys.as_ref(), server.as_deref(), insecure_dev)?;
             run_sign_proposal(SignProposalOptions {
                 input,
                 out_bundle: out,
@@ -1291,7 +1243,7 @@ fn run() -> Result<(), String> {
         Commands::Search {
             query,
             data,
-            pub_keys,
+            root_keys,
             server,
             token,
             token_env,
@@ -1341,10 +1293,7 @@ fn run() -> Result<(), String> {
                 }
                 return Ok(());
             }
-            let keys = match pub_keys {
-                Some(p) => load_public_keys(&p)?,
-                None => Vec::new(),
-            };
+            let keys = load_local_dynamic_keys(&data, root_keys.as_deref(), insecure_dev)?.unwrap_or_default();
             let conn = open_local_db(&data)?;
             let hits = search_packs_fts(&conn, &data, &keys, &query)?;
             if hits.is_empty() {
@@ -1772,85 +1721,33 @@ fn run() -> Result<(), String> {
             }
             Ok(())
         }
-        Commands::Keys { sub } => match sub {
-            KeysCmd::List { pub_keys } => {
-                let keys = if pub_keys.is_file() { load_public_keys(&pub_keys)? } else { Vec::new() };
-                if keys.is_empty() {
-                    println!("No trusted keys.");
-                } else {
-                    for k in keys {
-                        println!(
-                            "{}  ed25519+ml-dsa-87  {}",
-                            k.key_id,
-                            k.label.as_deref().unwrap_or("(unlabeled)")
-                        );
-                    }
-                }
-                Ok(())
-            }
-            KeysCmd::Add { file, pub_keys, label } => {
-                let raw = fs::read_to_string(&file).map_err(|e| format!("read {}: {e}", file.display()))?;
-                let mut incoming = parse_public_keys_json(&raw)?;
-                if let Some(ref lbl) = label && incoming.len() == 1 {
-                    incoming[0].label = Some(lbl.clone());
-                }
-                let mut existing = if pub_keys.is_file() { load_public_keys(&pub_keys)? } else { Vec::new() };
-                for k in incoming {
-                    if existing.iter().any(|e| e.key_id == k.key_id) {
-                        return Err(format!("key '{}' is already present", k.key_id));
-                    }
-                    println!("Added key {} ({})", k.key_id, k.label.as_deref().unwrap_or("unlabeled"));
-                    existing.push(k);
-                }
-                save_public_keys(&pub_keys, &existing)?;
-                Ok(())
-            }
-            KeysCmd::Remove { key_id, pub_keys } => {
-                let mut existing = load_public_keys(&pub_keys)?;
-                let before = existing.len();
-                existing.retain(|k| k.key_id != key_id);
-                if existing.len() == before {
-                    return Err(format!("key '{key_id}' not found"));
-                }
-                if existing.is_empty() {
-                    return Err("cannot remove the last remaining key".into());
-                }
-                save_public_keys(&pub_keys, &existing)?;
-                println!("Removed key {key_id}");
-                Ok(())
-            }
-        },
         Commands::Resign {
             data,
             key,
             extra_keys,
-            pub_keys,
+            root_keys,
             expires_days,
+            insecure_dev,
             passphrase_env,
             passphrase_file,
         } => {
             let loaded = load_keys(&key, &extra_keys, passphrase_env.as_deref(), passphrase_file.as_deref())?;
             let refs: Vec<&HybridKeyPair> = loaded.iter().collect();
-            let trusted = match pub_keys {
-                Some(ref p) => Some(load_public_keys(p)?),
-                None => None,
-            };
+            let trusted = load_local_dynamic_keys(&data, root_keys.as_deref(), insecure_dev)?;
             run_resign(&data, &refs, trusted.as_deref(), expires_days)
         }
         Commands::Unpublish {
             pack,
             data,
             key,
-            pub_keys,
+            root_keys,
+            insecure_dev,
             passphrase_env,
             passphrase_file,
         } => {
             let loaded = load_keys(&key, &[], passphrase_env.as_deref(), passphrase_file.as_deref())?;
             let refs: Vec<&HybridKeyPair> = loaded.iter().collect();
-            let trusted = match pub_keys {
-                Some(ref p) => Some(load_public_keys(p)?),
-                None => None,
-            };
+            let trusted = load_local_dynamic_keys(&data, root_keys.as_deref(), insecure_dev)?;
             run_unpublish(&data, &pack, &refs, trusted.as_deref())
         }
         Commands::Root { sub } => match sub {
@@ -2076,22 +1973,14 @@ fn run() -> Result<(), String> {
         }
         Commands::Verify {
             data,
-            pub_keys,
             root_keys,
             insecure_dev,
-        } => {
-            let keys = match pub_keys {
-                Some(p) => Some(load_public_keys(&p)?),
-                None => None,
-            };
-            run_verify(&data, keys.as_deref(), root_keys.as_deref(), insecure_dev)
-        }
+        } => run_verify(&data, root_keys.as_deref(), insecure_dev),
         Commands::Gc { data, grace_secs, dry_run } => run_gc(&data, grace_secs, dry_run),
         Commands::Serve {
             data,
             listen,
             public_url,
-            pub_keys,
             root_keys,
             oidc_issuer,
             oidc_client_id,
@@ -2102,7 +1991,6 @@ fn run() -> Result<(), String> {
             session_secret,
             session_secret_file,
             key_bindings,
-            allow_key_management,
             max_draft_blob_bytes,
             max_tmp_bytes,
             trust_proxy,
@@ -2139,24 +2027,7 @@ fn run() -> Result<(), String> {
             )?;
             let session_secret =
                 resolve_secret_opt(session_secret, session_secret_file, "SESSION_SECRET")?;
-            let explicit_pub = pub_keys.is_some();
-            let effective_pub_path = pub_keys.or_else(|| {
-                if oidc_issuer.is_some() {
-                    Some(data.join("packsync-keys.json"))
-                } else {
-                    None
-                }
-            });
-            let trusted_keys = match effective_pub_path {
-                Some(ref p) if p.is_file() => load_public_keys(p)?,
-                Some(ref p) if explicit_pub => {
-                    return Err(format!(
-                        "configured PACKSYNC_PUB_KEYS / --pub file does not exist: {}",
-                        p.display()
-                    ));
-                }
-                _ => Vec::new(),
-            };
+
             let _ = storage::cleanup_stale_tmp(&data, storage::MIN_GC_GRACE_SECS);
             let auth = if let Some(issuer) = oidc_issuer {
                 let issuer_parsed = validate::validate_https_only_url(&issuer, insecure_dev)
@@ -2211,11 +2082,7 @@ fn run() -> Result<(), String> {
                         ks.payload.revision
                     );
                 }
-                let check_pool: &[HybridPublicKey] = if !dyn_keys.is_empty() {
-                    &dyn_keys
-                } else {
-                    &trusted_keys
-                };
+                let check_pool: &[HybridPublicKey] = &dyn_keys;
                 for (principal, kid) in &bindings {
                     if !principal.starts_with("sub:") && !principal.starts_with("user:") {
                         eprintln!(
@@ -2267,11 +2134,8 @@ fn run() -> Result<(), String> {
                 data_dir: data,
                 listen,
                 auth,
-                trusted_keys,
-                pub_keys_path: effective_pub_path,
                 pinned_root_path: root_keys,
                 public_origin,
-                allow_key_management,
                 max_draft_blob_bytes,
                 max_tmp_bytes,
                 trust_proxy,

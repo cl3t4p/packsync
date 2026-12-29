@@ -467,20 +467,6 @@ impl HybridPublicKey {
     }
 }
 
-pub fn load_public_keys(path: &Path) -> Result<Vec<HybridPublicKey>, String> {
-    let raw = fs::read_to_string(path)
-        .map_err(|e| format!("read public key bundle {}: {e}", path.display()))?;
-    let bundle: PublicKeyBundle = serde_json::from_str(&raw)
-        .map_err(|e| format!("parse public key bundle {}: {e}", path.display()))?;
-    if bundle.format != KEYSET_FORMAT {
-        return Err(format!("unsupported keyset format '{}'", bundle.format));
-    }
-    if bundle.keys.is_empty() {
-        return Err("public key bundle contains no keys".into());
-    }
-    bundle.keys.iter().map(HybridPublicKey::from_entry).collect()
-}
-
 pub fn sign_envelope(payload: &[u8], ctx: &str, signers: &[&HybridKeyPair]) -> Result<SignedEnvelope, String> {
     if signers.is_empty() {
         return Err("at least one signing key is required".into());
@@ -819,10 +805,3 @@ pub fn parse_public_keys_json(raw: &str) -> Result<Vec<HybridPublicKey>, String>
     Ok(vec![HybridPublicKey::from_entry(&entry)?])
 }
 
-pub fn save_public_keys(path: &Path, keys: &[HybridPublicKey]) -> Result<(), String> {
-    let bundle = PublicKeyBundle {
-        format: KEYSET_FORMAT.to_string(),
-        keys: keys.iter().map(HybridPublicKey::to_entry).collect(),
-    };
-    crate::storage::atomic_write_json(path, &bundle)
-}

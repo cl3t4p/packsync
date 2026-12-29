@@ -40,6 +40,13 @@ public final class Main {
             if ("sync".equals(args[0]) && !args[1].startsWith("-")) {
                 return args[1];
             }
+            if ("verify".equals(args[0])) {
+                for (int i = 1; i + 1 < args.length; i++) {
+                    if ("--server".equals(args[i])) {
+                        return args[i + 1];
+                    }
+                }
+            }
             if ("install".equals(args[0])) {
                 for (int i = 1; i < args.length; i++) {
                     String a = args[i];

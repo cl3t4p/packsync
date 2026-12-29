@@ -1,13 +1,13 @@
 # packsync test server
 
-A single-file Python server (3.9+, no dependencies) that implements [`../SERVER.md`](../SERVER.md).
+A single-file Python server (3.9+, no dependencies) that implements [`../docs/server.md`](../docs/server.md).
 
 > [!IMPORTANT]
 > **It speaks plain HTTP, so it needs HTTPS in front of it before anyone uses it over the internet.** packsync installs
 > whatever the manifest says, and mods run with full access to players' PCs. Over plain HTTP, anyone on the network
 > path could swap the manifest and push malware. Use `http://` only on `127.0.0.1` or your own LAN for testing.
 > For real use, run it behind Caddy (automatic Let's Encrypt certificates) and publish with an `https://` URL.
-> See [Security](../README.md#security).
+> See [Server & Security docs](../docs/server.md). Note: this Python server is unsigned dev-only; use `packsync-srv` for signed production packs.
 >
 > ```
 > packs.example.com {

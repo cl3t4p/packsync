@@ -2055,7 +2055,7 @@ pub fn run_sign_proposal(opts: SignProposalOptions<'_>) -> Result<(), String> {
                         Err(e) => {
                             sensitive_index_change = true;
                             index_diff_warnings.push(format!(
-                                "live packs/index.json signature NOT verified ({e}); pass --pub packsync-keys.json to verify"
+                                "live packs/index.json signature NOT verified ({e}); run `packsync-srv trust init --server <url> --root-keys packsync-root.json` (or pass --root-keys) to verify"
                             ));
                             None
                         }

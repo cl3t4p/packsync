@@ -176,7 +176,7 @@ pub fn write_prism_zip(
 }
 
 /// Embeds `packsync-server.txt` into a copy of `client_jar` (preserving all existing entries
-/// including META-INF/MANIFEST.MF and packsync-keys.json).
+/// including META-INF/MANIFEST.MF and packsync-root.json).
 pub fn write_installer_jar(dest: &Path, client_jar: &Path, public_url: &str) -> Result<(), String> {
     let f = File::open(client_jar)
         .map_err(|e| format!("open client jar {}: {e}", client_jar.display()))?;

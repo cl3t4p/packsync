@@ -5,11 +5,7 @@ import org.bouncycastle.crypto.params.MLDSAPublicKeyParameters;
 import org.bouncycastle.crypto.params.ParametersWithContext;
 import org.bouncycastle.crypto.signers.MLDSASigner;
 
-import java.io.IOException;
-import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
-import java.nio.file.Files;
-import java.nio.file.Path;
 import java.security.GeneralSecurityException;
 import java.security.KeyFactory;
 import java.security.MessageDigest;
@@ -32,8 +28,7 @@ import java.util.Set;
 
 /**
  * Verifies hybrid Ed25519 + ML-DSA-87 (FIPS 204) signed envelopes ({@code packsync-signed-v1})
- * against either a verified dynamic operational keyset ({@code /client/keys.json}) or legacy
- * pinned public keys ({@code /packsync-keys.json} / {@code -Dpacksync.keys=<file>}).
+ * against a verified dynamic operational keyset ({@code /client/keys.json}).
  *
  * Both Ed25519 and ML-DSA-87 must verify (logical AND) over the exact decoded payload bytes,
  * and duplicate {@code key_id} entries within the same envelope are strictly rejected.
@@ -41,9 +36,7 @@ import java.util.Set;
 public final class SignedPayload {
     public static final String CTX_MANIFEST = "packsync-manifest-v1";
     public static final String CTX_INDEX = "packsync-index-v1";
-    public static final String KEYS_RESOURCE = "/packsync-keys.json";
     private static final String ENVELOPE_FORMAT = "packsync-signed-v1";
-    private static final String KEYSET_FORMAT = "packsync-keys-v1";
     private static final String HYBRID_ALG = "ed25519+ml-dsa-87";
 
     private static final int ED25519_PK_LEN = 32;
@@ -137,60 +130,6 @@ public final class SignedPayload {
     }
 
     private SignedPayload() {}
-
-    public static Keyset loadDefaultKeyset() throws SecurityViolationException {
-        return new Keyset(loadTrustedKeys(), 1, 1, 1);
-    }
-
-    /** Loads trusted keys from {@code -Dpacksync.keys=<path>} if set, else embedded {@code /packsync-keys.json}. */
-    public static List<TrustedKey> loadTrustedKeys() throws SecurityViolationException {
-        String override = System.getProperty("packsync.keys");
-        String jsonText;
-        String source;
-        if (override != null && !override.isBlank()) {
-            Path p = Path.of(override.trim());
-            source = p.toString();
-            try {
-                jsonText = Files.readString(p, StandardCharsets.UTF_8);
-            } catch (IOException e) {
-                throw new SecurityViolationException("Cannot read signing keys from " + p + ": " + e.getMessage(), e);
-            }
-        } else {
-            source = KEYS_RESOURCE;
-            try (InputStream in = SignedPayload.class.getResourceAsStream(KEYS_RESOURCE)) {
-                if (in == null) {
-                    throw new SecurityViolationException(
-                            "No trusted signing keys found: neither verified /client/keys.json nor " + KEYS_RESOURCE
-                                    + " is available (or pass -Dpacksync.keys=<path>)");
-                }
-                jsonText = new String(in.readAllBytes(), StandardCharsets.UTF_8);
-            } catch (IOException e) {
-                throw new SecurityViolationException("Cannot read embedded signing keys: " + e.getMessage(), e);
-            }
-        }
-        return parseKeyBundle(jsonText, source);
-    }
-
-    public static List<TrustedKey> parseKeyBundle(String jsonText, String source) throws SecurityViolationException {
-        Map<String, Object> root;
-        try {
-            root = Json.parseObjectStrict(jsonText);
-        } catch (IllegalArgumentException e) {
-            throw new SecurityViolationException("Malformed key bundle (" + source + "): " + e.getMessage(), e);
-        }
-        if (!KEYSET_FORMAT.equals(root.get("format"))) {
-            throw new SecurityViolationException("Unsupported key bundle format in " + source);
-        }
-        Object rawKeys = root.get("keys");
-        if (!(rawKeys instanceof List<?> list) || list.isEmpty()) {
-            throw new SecurityViolationException("Key bundle (" + source + ") contains no keys");
-        }
-        List<TrustedKey> out = new ArrayList<>();
-        for (Object item : list) {
-            out.add(parseKeyEntry(item, source, ALL_ROLES, null));
-        }
-        return out;
-    }
 
     /** Parses the inner JSON payload of a verified dynamic {@code /client/keys.json} operational keyset. */
     public static Keyset parseDynamicKeyset(String jsonText, String source) throws SecurityViolationException {

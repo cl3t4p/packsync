@@ -133,7 +133,7 @@ public final class Bootstrapper {
 
     private static boolean isOnlineCliCommand(String[] args) {
         if (args == null || args.length == 0) return true; // double-click GUI
-        return "install".equals(args[0]) || "gui".equals(args[0]) || "sync".equals(args[0]);
+        return "install".equals(args[0]) || "gui".equals(args[0]) || "sync".equals(args[0]) || "verify".equals(args[0]);
     }
 
     private static boolean isLocalOnlyCliCommand(String[] args, String serverHint) {
@@ -438,7 +438,7 @@ public final class Bootstrapper {
         if (requireVerifiedKeys && currentKeys == null) {
             throw new BootSecurityException(
                     "No verified operational keyset (/client/keys.json) is available for " + effectiveOrigin
-                            + " (refusing to downgrade to unverified or legacy static keys)");
+                            + " (fail-closed: verified /client/keys.json is required)");
         }
 
         try {

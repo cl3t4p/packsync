@@ -1,20 +1,14 @@
 @echo off
 rem Builds packsync-core.jar (updatable runner) and packsync.jar (immutable bootstrapper) via Gradle wrapper (JDK 17+).
-rem Usage: build.bat [--allow-no-keys] [--allow-legacy-keys] [--root <packsync-root.json>] [folder]
+rem Usage: build.bat [--allow-no-keys] [--root <packsync-root.json>] [folder]
 setlocal
 set "ALLOW_NO_KEYS="
-set "ALLOW_LEGACY_KEYS="
 set "ROOT_ARG="
 set "FOLDER_ARG="
 :parse_args
 if "%~1"=="" goto args_done
 if "%~1"=="--allow-no-keys" (
     set "ALLOW_NO_KEYS=-PallowNoKeys=true"
-    shift
-    goto parse_args
-)
-if "%~1"=="--allow-legacy-keys" (
-    set "ALLOW_LEGACY_KEYS=-PallowLegacyKeys=true"
     shift
     goto parse_args
 )
@@ -33,7 +27,7 @@ if not defined FOLDER_ARG (
     shift
     goto parse_args
 )
-echo Usage: build.bat [--allow-no-keys] [--allow-legacy-keys] [--root ^<file^>] [folder] >&2
+echo Usage: build.bat [--allow-no-keys] [--root ^<file^>] [folder] >&2
 exit /b 2
 :args_done
 
@@ -45,14 +39,14 @@ if defined ROOT_ARG set "ROOT_OPT=-Proot=%ROOT_ARG%"
 
 if defined PACK_OPT (
     if defined ROOT_OPT (
-        call gradlew.bat -q -PjarName=packsync.jar "%PACK_OPT%" "%ROOT_OPT%" %ALLOW_NO_KEYS% %ALLOW_LEGACY_KEYS% clean shadowJar || exit /b 1
+        call gradlew.bat -q -PjarName=packsync.jar "%PACK_OPT%" "%ROOT_OPT%" %ALLOW_NO_KEYS% clean shadowJar || exit /b 1
     ) else (
-        call gradlew.bat -q -PjarName=packsync.jar "%PACK_OPT%" %ALLOW_NO_KEYS% %ALLOW_LEGACY_KEYS% clean shadowJar || exit /b 1
+        call gradlew.bat -q -PjarName=packsync.jar "%PACK_OPT%" %ALLOW_NO_KEYS% clean shadowJar || exit /b 1
     )
 ) else if defined ROOT_OPT (
-    call gradlew.bat -q -PjarName=packsync.jar "%ROOT_OPT%" %ALLOW_NO_KEYS% %ALLOW_LEGACY_KEYS% clean shadowJar || exit /b 1
+    call gradlew.bat -q -PjarName=packsync.jar "%ROOT_OPT%" %ALLOW_NO_KEYS% clean shadowJar || exit /b 1
 ) else (
-    call gradlew.bat -q -PjarName=packsync.jar %ALLOW_NO_KEYS% %ALLOW_LEGACY_KEYS% clean shadowJar || exit /b 1
+    call gradlew.bat -q -PjarName=packsync.jar %ALLOW_NO_KEYS% clean shadowJar || exit /b 1
 )
 copy /y build\libs\packsync-core.jar packsync-core.jar >nul || exit /b 1
 copy /y build\libs\packsync.jar packsync.jar >nul || exit /b 1

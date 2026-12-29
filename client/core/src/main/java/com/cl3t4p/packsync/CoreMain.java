@@ -30,7 +30,8 @@ public final class CoreMain implements CoreEntry {
     static SignedPayload.Keyset activeKeyset() throws SecurityViolationException {
         SignedPayload.Keyset ks = activeKeyset;
         if (ks != null) return ks;
-        return SignedPayload.loadDefaultKeyset();
+        throw new SecurityViolationException(
+                "No verified operational keyset available: packsync requires a pinned packsync-root.json and verified /client/keys.json");
     }
 
     private static void installContext(CoreContext ctx) throws CoreSecurityAbort {

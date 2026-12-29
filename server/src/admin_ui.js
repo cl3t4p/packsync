@@ -133,6 +133,84 @@ async function api(path, opts = {}) {
   return data;
 }
 
+function uploadWithProgress(url, body, opts = {}) {
+  const {
+    method = 'POST',
+    contentType = 'application/octet-stream',
+    onUploadProgress = null,
+    onProcessing = null,
+  } = opts;
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open(method, url, true);
+    if (contentType) xhr.setRequestHeader('Content-Type', contentType);
+    if (ME && ME.csrf_token && method !== 'GET' && method !== 'HEAD') {
+      xhr.setRequestHeader('X-CSRF-Token', ME.csrf_token);
+    }
+    const startedAt = Date.now();
+    xhr.upload.onprogress = (e) => {
+      if (onUploadProgress && e.lengthComputable && e.total > 0) {
+        const elapsedSec = Math.max(0.1, (Date.now() - startedAt) / 1000);
+        onUploadProgress({
+          loaded: e.loaded,
+          total: e.total,
+          pct: (e.loaded / e.total) * 100,
+          speedBytesPerSec: e.loaded / elapsedSec,
+        });
+      }
+    };
+    xhr.upload.onload = () => {
+      if (onProcessing) onProcessing();
+    };
+    xhr.onload = () => {
+      if (xhr.status === 401) {
+        location.href = '/auth/login';
+        reject(new Error('Authentication required'));
+        return;
+      }
+      let data = null;
+      try { data = JSON.parse(xhr.responseText); } catch {}
+      if (xhr.status < 200 || xhr.status >= 300) {
+        const msg = (data && data.error) || (xhr.responseText ? xhr.responseText.slice(0, 300) : `HTTP ${xhr.status}`);
+        reject(new Error(msg));
+        return;
+      }
+      resolve(data);
+    };
+    xhr.onerror = () => reject(new Error('Network error during upload'));
+    xhr.ontimeout = () => reject(new Error('Upload timed out'));
+    xhr.send(body);
+  });
+}
+
+function renderSimpleProgressUi(box, idPrefix, title, detail = 'Starting…', pct = 0, indeterminate = false) {
+  if (!box) return;
+  box.innerHTML = `
+    <div class="prog-card" style="margin-top:0">
+      <div class="prog-head">
+        <b id="${idPrefix}-label">${esc(title)}</b>
+        <span id="${idPrefix}-pct" class="muted">${indeterminate ? '…' : Math.round(pct) + '%'}</span>
+      </div>
+      <div class="prog-track"><div id="${idPrefix}-fill" class="prog-fill ${indeterminate ? 'indet' : ''}" style="${indeterminate ? '' : 'width:' + Math.max(0, Math.min(100, pct)) + '%'}"></div></div>
+      <div id="${idPrefix}-detail" class="prog-detail">${esc(detail)}</div>
+    </div>
+  `;
+}
+
+function updateSimpleProgressUi(idPrefix, title, pct, detail, indeterminate = false) {
+  const lbl = document.getElementById(idPrefix + '-label');
+  const pctEl = document.getElementById(idPrefix + '-pct');
+  const fill = document.getElementById(idPrefix + '-fill');
+  const det = document.getElementById(idPrefix + '-detail');
+  if (lbl && title != null) lbl.textContent = title;
+  if (pctEl) pctEl.textContent = indeterminate ? '…' : `${Math.round(pct)}%`;
+  if (fill) {
+    fill.classList.toggle('indet', indeterminate);
+    if (!indeterminate) fill.style.width = `${Math.max(0, Math.min(100, pct))}%`;
+  }
+  if (det && detail != null) det.textContent = detail;
+}
+
 const VALID_TABS = new Set(['packs', 'builder', 'publish', 'tokens', 'keys', 'storage']);
 let ACTIVE_TAB = null;
 let TAB_TRANSITION_SEQ = 0;
@@ -231,11 +309,30 @@ async function loadAll() {
     bp.dataset.copy = ME.bound_key_id;
     bp.dataset.copyLabel = 'Copied Bound Key ID ' + ME.bound_key_id.slice(0, 12) + '…';
   }
+  const dlBtn = document.getElementById('downloadCliBtn');
+  if (dlBtn && ME.server_binary) {
+    const sb = ME.server_binary;
+    dlBtn.title = `Download packsync-srv v${sb.version} (${sb.os}/${sb.arch}) directly from this server`;
+  }
   const base = ME.public_base_url || location.origin;
   document.getElementById('cmdBundle').textContent =
-    `packsync-srv bundle ./packs-src/my-pack \\\n  --base-url ${base} \\\n  --server ${base} \\\n  --key ~/packsync-signing.key \\\n  --pub ./packsync-keys.json \\\n  --out release.psbundle`;
+    `packsync-srv bundle ./packs-src/my-pack \\\n  --base-url ${base} \\\n  --server ${base} \\\n  --key ~/keys/op.key \\\n  --out release.psbundle`;
   document.getElementById('cmdPush').textContent =
-    `export PACKSYNC_PUSH_TOKEN="pst_..."\npacksync-srv push ./packs-src/my-pack \\\n  --server ${base} \\\n  --key ~/packsync-signing.key \\\n  --pub ./packsync-keys.json \\\n  --token-env PACKSYNC_PUSH_TOKEN`;
+    `export PACKSYNC_PUSH_TOKEN="pst_..."\npacksync-srv push ./packs-src/my-pack \\\n  --server ${base} \\\n  --key ~/keys/op.key \\\n  --token-env PACKSYNC_PUSH_TOKEN`;
+  const addMaintEl = document.getElementById('cmdAddMaintainer');
+  if (addMaintEl) {
+    addMaintEl.textContent =
+      `# 1. New maintainer generates their offline operational keypair (never share *.key!):\n` +
+      `packsync-srv keygen --out ~/keys/op.key --pub-out op.pub.json --label "friend-op"\n\n` +
+      `# 2. Propose adding their public key + Authentik sub: principal, then 2-of-3 co-sign with cold Root keys:\n` +
+      `packsync-srv keyset propose --server ${base} \\\n` +
+      `  --add op.pub.json --roles pack,index --principal sub:<authentik_sub> \\\n` +
+      `  --key ~/keys/m1-root.key -o keys-next.psproposal\n` +
+      `packsync-srv cosign keys-next.psproposal --key ~/keys/m2-root.key \\\n` +
+      `  --push --server ${base} --token-env PACKSYNC_PUSH_TOKEN\n\n` +
+      `# 3. Add them to your Authentik maintainers group and seed their workstation trust cache once:\n` +
+      `packsync-srv trust init --server ${base} --root-keys ./packsync-root.json`;
+  }
 
   await refreshStatus();
   activateTab(initialTab(), true);
@@ -259,8 +356,10 @@ async function refreshStatus() {
   } else {
     renderPacksList(STATUS.packs, null);
   }
-  renderTrustedKeys();
   refreshClientTrust().catch(() => {});
+  if (DRAFT && DRAFT.name) {
+    fetchLiveDraftSnapshot(DRAFT.name, true).catch(() => {});
+  }
 }
 
 let PACK_SEARCH_TIMER = null;
@@ -296,6 +395,10 @@ function clearPackSearch() {
 async function editLivePack(name) {
   try {
     DRAFT = await api('/api/admin/drafts/import/' + encodeURIComponent(name), { method: 'POST' });
+    SAVED_DRAFT_SNAPSHOT = cloneDraft(DRAFT);
+    LIVE_DRAFT_SNAPSHOT = cloneDraft(DRAFT);
+    LIVE_DRAFT_NAME = DRAFT.name;
+    DIFF_COMPARE_MODE = 'live';
     activateTab('builder', true);
     renderDraft();
     toast(`Loaded '${name}' into Pack Builder — export .psunsigned when ready to sign`, 'ok');
@@ -316,8 +419,7 @@ async function exportUnpublishPack(name) {
     document.body.appendChild(a); a.click(); document.body.removeChild(a);
     setTimeout(() => URL.revokeObjectURL(url), 5000);
     const base = (ME && ME.public_base_url) || location.origin;
-    const pubFlag = (STATUS && STATUS.dynamic_keys_active) ? '' : ' --pub ./packsync-keys.json';
-    const signCmd = `packsync-srv sign ${res.filename} --server ${base} --key ~/packsync-signing.key${pubFlag} -o unpublish.psbundle`;
+    const signCmd = `packsync-srv sign ${res.filename} --server ${base} --key ~/keys/op.key -o unpublish.psbundle`;
     box.innerHTML = `
       <div class="alert ok" style="margin-bottom:0">
         <b>Downloaded unsigned unpublish proposal <code>${esc(res.filename)}</code></b> for <b>${esc(name)}</b>.
@@ -389,43 +491,6 @@ function renderPacksList(packs, hitMap) {
   swapContent(container, html, Boolean(hitMap));
 }
 
-function renderTrustedKeys() {
-  const dynActive = Boolean(STATUS && STATUS.dynamic_keys_active);
-  const canManage = Boolean(ME && ME.key_management_enabled && !dynActive);
-  const addCard = document.getElementById('addKeyCard');
-  if (addCard) addCard.style.display = canManage ? '' : 'none';
-  const bindings = STATUS.key_bindings || {};
-  const signedPrinc = Boolean(STATUS && STATUS.signed_principals_active);
-  const roBanner = dynActive
-    ? `<div class="alert ok" style="margin-bottom:0.75rem"><b>Dynamic operational keyset (<code>/client/keys.json</code>) is active.</b> ${signedPrinc ? 'Maintainer principal bindings are enforced from signed <code>keys.json</code>.' : 'Legacy <code>packsync-keys.json</code> is deprecated and superseded.'}</div>`
-    : (canManage ? '' : '<div class="alert info" style="margin-bottom:0.75rem">Trusted keys are read-only in production. Initialize TUF-lite dynamic keys (<code>/client/keys.json</code>) above to manage keys without container restarts.</div>');
-  if (!STATUS.trusted_keys.length) {
-    document.getElementById('keysTable').innerHTML = roBanner + '<div class="alert info">No trusted keys configured yet.</div>';
-    return;
-  }
-  document.getElementById('keysTable').innerHTML = roBanner + `
-    <div class="table-wrap">
-      <table>
-        <thead><tr><th>Label</th><th>Key ID</th><th>Algorithm</th><th>Bound User(s)</th>${canManage ? '<th></th>' : ''}</tr></thead>
-        <tbody>
-          ${STATUS.trusted_keys.map(k => {
-            const users = Object.entries(bindings)
-              .filter(([, kid]) => Array.isArray(kid) ? kid.includes(k.key_id) : kid === k.key_id)
-              .map(([u]) => u);
-            return `<tr>
-              <td class="nowrap"><b>${esc(k.label || '(unlabeled)')}</b></td>
-              <td class="nowrap"><button type="button" class="key-chip" title="${esc(k.key_id)} (click to copy)" data-copy="${esc(k.key_id)}" data-copy-label="Copied Key ID">${esc(k.key_id)}</button></td>
-              <td class="nowrap"><span class="pill pq">ed25519+ml-dsa-87</span></td>
-              <td>${users.length ? users.map(u => `<span class="pill accent nowrap">${esc(u)}</span>`).join(' ') : '<span class="muted">Any group member</span>'}</td>
-              ${canManage ? `<td class="nowrap">${STATUS.trusted_keys.length > 1 ? `<button class="btn sm danger" data-action="remove-public-key" data-key-id="${esc(k.key_id)}">Remove</button>` : '<span class="muted">Last key</span>'}</td>` : ''}
-            </tr>`;
-          }).join('')}
-        </tbody>
-      </table>
-    </div>
-  `;
-}
-
 async function inspectVariant(pack, variant) {
   let data;
   try {
@@ -472,12 +537,35 @@ bi.addEventListener('change', () => { if (bi.files[0]) handleBundleFile(bi.files
 async function handleBundleFile(file) {
   PENDING_FILE = file;
   const box = document.getElementById('previewBox');
-  box.innerHTML = `<div class="alert info">Verifying Ed25519 + ML-DSA-87 signatures &amp; blob hashes for <b>${esc(file.name)}</b> (${fmtBytes(file.size)})...</div>`;
+  renderSimpleProgressUi(
+    box,
+    'bundlePrevProg',
+    `Uploading ${file.name} (${fmtBytes(file.size)})…`,
+    'Connecting…',
+    0,
+    false
+  );
   try {
-    const p = await api('/api/admin/bundle/preview', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/octet-stream' },
-      body: file,
+    const p = await uploadWithProgress('/api/admin/bundle/preview', file, {
+      contentType: 'application/octet-stream',
+      onUploadProgress: ({ loaded, total, pct, speedBytesPerSec }) => {
+        updateSimpleProgressUi(
+          'bundlePrevProg',
+          `Uploading ${file.name}…`,
+          pct,
+          `${fmtBytes(loaded)} / ${fmtBytes(total)} · ${fmtBytes(speedBytesPerSec)}/s`,
+          false
+        );
+      },
+      onProcessing: () => {
+        updateSimpleProgressUi(
+          'bundlePrevProg',
+          'Verifying Ed25519 + ML-DSA-87 signatures & blob hashes…',
+          100,
+          'Upload complete — verifying cryptographic envelopes and archive integrity on server…',
+          true
+        );
+      },
     });
     box.innerHTML = `
       <div class="alert ok">
@@ -499,6 +587,7 @@ async function handleBundleFile(file) {
       `).join('')}
       ${p.removed_variants.length ? `<div class="alert err">Will remove variants: ${p.removed_variants.map(x => esc(x[0]+'/'+x[1])).join(', ')}</div>` : ''}
       ${p.removed_packs.length ? `<div class="alert err">Will unpublish packs: ${p.removed_packs.map(esc).join(', ')}</div>` : ''}
+      <div id="bundleApplyProgress"></div>
       <div class="row-inline" style="margin-top:0.9rem">
         <button id="confirmPubBtn" class="btn success" data-action="apply-pending-bundle">Confirm &amp; Publish</button>
         <button class="btn" data-action="cancel-pending-bundle">Cancel</button>
@@ -514,12 +603,37 @@ async function applyPendingBundle() {
   if (!PENDING_FILE) return;
   const btn = document.getElementById('confirmPubBtn');
   btn.disabled = true;
-  btn.textContent = 'Publishing...';
+  btn.textContent = 'Publishing…';
+  const progBox = document.getElementById('bundleApplyProgress');
+  renderSimpleProgressUi(
+    progBox,
+    'bundleApplyProg',
+    `Uploading ${PENDING_FILE.name} for publish…`,
+    'Connecting…',
+    0,
+    false
+  );
   try {
-    const res = await api('/api/admin/bundle/apply', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/octet-stream' },
-      body: PENDING_FILE,
+    const res = await uploadWithProgress('/api/admin/bundle/apply', PENDING_FILE, {
+      contentType: 'application/octet-stream',
+      onUploadProgress: ({ loaded, total, pct, speedBytesPerSec }) => {
+        updateSimpleProgressUi(
+          'bundleApplyProg',
+          `Publishing ${PENDING_FILE.name}…`,
+          pct,
+          `${fmtBytes(loaded)} / ${fmtBytes(total)} · ${fmtBytes(speedBytesPerSec)}/s`,
+          false
+        );
+      },
+      onProcessing: () => {
+        updateSimpleProgressUi(
+          'bundleApplyProg',
+          'Committing blobs, manifests, and signed index atomically…',
+          100,
+          'Upload complete — finalizing release on server…',
+          true
+        );
+      },
     });
     PENDING_FILE = null;
     bi.value = '';
@@ -528,6 +642,7 @@ async function applyPendingBundle() {
     toast('Release published!');
     await refreshStatus();
   } catch (err) {
+    if (progBox) progBox.innerHTML = '';
     btn.disabled = false;
     btn.textContent = 'Confirm & Publish';
     document.getElementById('previewBox').insertAdjacentHTML('beforeend',
@@ -701,7 +816,7 @@ async function mintToken() {
   }
   toast('CLI push token minted', 'ok');
   const base = (ME && ME.public_base_url) || location.origin;
-  const cmd = `export PACKSYNC_PUSH_TOKEN="${res.token}"\npacksync-srv push ./packs-src/my-pack --server ${base} --key ~/packsync-signing.key --pub ./packsync-keys.json --token-env PACKSYNC_PUSH_TOKEN`;
+  const cmd = `export PACKSYNC_PUSH_TOKEN="${res.token}"\npacksync-srv push ./packs-src/my-pack --server ${base} --key ~/keys/op.key --token-env PACKSYNC_PUSH_TOKEN`;
   document.getElementById('newTokenBox').innerHTML = `
     <div class="alert ok">
       <b>Token minted (shown once — expires ${esc(res.info.expires_at)}):</b>
@@ -1256,44 +1371,6 @@ function toggleAuditModalRaw() {
 }
 
 
-async function loadKeyFileIntoTextarea(input) {
-  const f = input.files && input.files[0];
-  if (!f) return;
-  document.getElementById('newKeyJson').value = await f.text();
-  input.value = '';
-  toast('Loaded ' + f.name, 'ok');
-}
-
-async function addPublicKey() {
-  const key_json = document.getElementById('newKeyJson').value.trim();
-  const label = document.getElementById('newKeyLabel').value.trim() || null;
-  if (!key_json) { toast('Paste or load a public key JSON first', 'err'); return; }
-  try {
-    const res = await api('/api/admin/keys', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ key_json, label }),
-    });
-    document.getElementById('newKeyJson').value = '';
-    document.getElementById('newKeyLabel').value = '';
-    toast('Added public key: ' + (res.added || []).map(k => k.slice(0, 12) + '…').join(', '), 'ok');
-    await refreshStatus();
-  } catch (err) {
-    toast('Failed to add key: ' + err.message, 'err');
-  }
-}
-
-async function removePublicKey(keyId) {
-  if (!confirm('Remove public key ' + keyId + ' from this server? Releases signed only by this key will be rejected.')) return;
-  try {
-    await api('/api/admin/keys/' + encodeURIComponent(keyId), { method: 'DELETE' });
-    toast('Removed key ' + keyId.slice(0, 12) + '…', 'ok');
-    await refreshStatus();
-  } catch (err) {
-    toast('Failed to remove key: ' + err.message, 'err');
-  }
-}
-
 function auditEntryKey(e) {
   return `${e.timestamp || ''}|${e.user || ''}|${e.action || ''}`;
 }
@@ -1363,6 +1440,438 @@ async function loadAudit(silent = false) {
 // =============================================================================
 
 let DRAFT = null;
+let SAVED_DRAFT_SNAPSHOT = null;
+let LIVE_DRAFT_SNAPSHOT = null;
+let LIVE_DRAFT_NAME = null;
+let DIFF_COMPARE_MODE = 'auto'; // 'auto' | 'live' | 'saved'
+let DIFF_COLLAPSED = false;
+let LIVE_FETCH_SEQ = 0;
+
+function cloneDraft(d) {
+  return d ? JSON.parse(JSON.stringify(d)) : null;
+}
+
+function livePackExists(name) {
+  return Boolean(name && STATUS && Array.isArray(STATUS.packs) && STATUS.packs.some(p => p.name === name));
+}
+
+async function fetchLiveDraftSnapshot(name, force = false) {
+  const cleanName = (name || '').trim();
+  if (!cleanName || !livePackExists(cleanName)) {
+    if (LIVE_DRAFT_NAME !== null || LIVE_DRAFT_SNAPSHOT !== null) {
+      LIVE_DRAFT_NAME = null;
+      LIVE_DRAFT_SNAPSHOT = null;
+      renderDraftDiff();
+      renderDraftFilesTable();
+    }
+    return;
+  }
+  if (!force && LIVE_DRAFT_NAME === cleanName && LIVE_DRAFT_SNAPSHOT) {
+    renderDraftDiff();
+    return;
+  }
+  const seq = ++LIVE_FETCH_SEQ;
+  try {
+    const snap = await api('/api/admin/packs/' + encodeURIComponent(cleanName) + '/live-draft');
+    if (seq !== LIVE_FETCH_SEQ) return;
+    if (!DRAFT || (DRAFT.name || '').trim() !== cleanName) return;
+    LIVE_DRAFT_NAME = cleanName;
+    LIVE_DRAFT_SNAPSHOT = snap;
+    renderDraftDiff();
+    renderDraftFilesTable();
+  } catch {
+    if (seq !== LIVE_FETCH_SEQ) return;
+    LIVE_DRAFT_NAME = null;
+    LIVE_DRAFT_SNAPSHOT = null;
+    renderDraftDiff();
+    renderDraftFilesTable();
+  }
+}
+
+function globToRegExp(glob) {
+  const norm = String(glob || '').toLowerCase();
+  let re = '^';
+  for (let i = 0; i < norm.length; i++) {
+    const ch = norm[i];
+    if (ch === '*') {
+      if (norm[i + 1] === '*') {
+        re += '.*';
+        i++;
+        if (norm[i + 1] === '/') i++;
+      } else {
+        re += '[^/]*';
+      }
+    } else if (ch === '?') {
+      re += '[^/]';
+    } else if (/[.+^${}()|[\]\\]/.test(ch)) {
+      re += '\\' + ch;
+    } else {
+      re += ch;
+    }
+  }
+  return new RegExp(re + '$');
+}
+
+function globMatchesPath(pattern, relPath) {
+  const p = String(pattern || '').trim();
+  if (!p) return false;
+  const target = String(relPath || '').toLowerCase();
+  if (p.toLowerCase() === target) return true;
+  try { return globToRegExp(p).test(target); } catch { return false; }
+}
+
+function resolveDraftVariantFiles(draft, vn) {
+  if (!draft || !draft.variants || !draft.variants[vn]) return new Map();
+  const chain = [];
+  const seen = new Set();
+  let cur = vn;
+  while (cur && draft.variants[cur] && !seen.has(cur)) {
+    seen.add(cur);
+    chain.unshift(draft.variants[cur]);
+    cur = draft.variants[cur].extends || null;
+  }
+  const map = new Map();
+  for (const f of (draft.files || [])) {
+    map.set(f.path.toLowerCase(), f);
+  }
+  for (const v of chain) {
+    const excludes = v.exclude || [];
+    if (excludes.length) {
+      for (const [k, f] of Array.from(map.entries())) {
+        if (excludes.some(pat => globMatchesPath(pat, f.path))) {
+          map.delete(k);
+        }
+      }
+    }
+    for (const ov of (v.overlays || [])) {
+      map.set(ov.path.toLowerCase(), ov);
+    }
+  }
+  return map;
+}
+
+function computeFileListDiff(oldFiles, newFiles) {
+  const oldMap = new Map();
+  for (const f of (oldFiles || [])) oldMap.set(f.path.toLowerCase(), f);
+  const newMap = new Map();
+  for (const f of (newFiles || [])) newMap.set(f.path.toLowerCase(), f);
+
+  const rawAdded = [];
+  const rawRemoved = [];
+  const updated = [];
+
+  for (const [k, nf] of newMap.entries()) {
+    const of = oldMap.get(k);
+    if (!of) {
+      rawAdded.push(nf);
+    } else if ((of.sha256 || '') !== (nf.sha256 || '')) {
+      updated.push({ path: nf.path, oldSize: of.size || 0, newSize: nf.size || 0, file: nf });
+    }
+  }
+  for (const [k, of] of oldMap.entries()) {
+    if (!newMap.has(k)) rawRemoved.push(of);
+  }
+
+  // Match replacements by Modrinth project_id first when available
+  const matchedRem = new Set();
+  const matchedAdd = new Set();
+  const replaced = [];
+  for (let ri = 0; ri < rawRemoved.length; ri++) {
+    const rf = rawRemoved[ri];
+    if (!rf.modrinth_project_id) continue;
+    const ai = rawAdded.findIndex((af, idx) =>
+      !matchedAdd.has(idx) && af.modrinth_project_id && af.modrinth_project_id === rf.modrinth_project_id
+    );
+    if (ai >= 0) {
+      matchedRem.add(ri);
+      matchedAdd.add(ai);
+      replaced.push({
+        from: rf.path,
+        to: rawAdded[ai].path,
+        oldSize: rf.size || 0,
+        newSize: rawAdded[ai].size || 0,
+        file: rawAdded[ai],
+      });
+    }
+  }
+
+  // Pass 1: match remaining files by same directory, extension, and normalized filename stem
+  const remMeta = rawRemoved
+    .map((f, i) => ({ f, i, ...splitFilePath(f.path), matched: matchedRem.has(i) }));
+  const addMeta = rawAdded
+    .map((f, i) => ({ f, i, ...splitFilePath(f.path), matched: matchedAdd.has(i) }));
+
+  for (const r of remMeta) {
+    if (r.matched) continue;
+    let best = null;
+    let bestScore = -1;
+    for (const a of addMeta) {
+      if (a.matched) continue;
+      if (a.dir !== r.dir || a.ext !== r.ext || a.stem !== r.stem) continue;
+      if (r.f.modrinth_project_id && a.f.modrinth_project_id && r.f.modrinth_project_id !== a.f.modrinth_project_id) continue;
+      const score = commonPrefixLen(r.base.toLowerCase(), a.base.toLowerCase());
+      if (score > bestScore) { bestScore = score; best = a; }
+    }
+    if (best) {
+      r.matched = true;
+      best.matched = true;
+      replaced.push({
+        from: r.path,
+        to: best.path,
+        oldSize: r.f.size || 0,
+        newSize: best.f.size || 0,
+        file: best.f,
+      });
+    }
+  }
+
+  // Pass 2: pure 1-for-1 same-directory/extension swap only when total raw removed & added in that dir+ext are both 1
+  const totalRemByDir = new Map();
+  const totalAddByDir = new Map();
+  for (const r of remMeta) { const k = r.dir + '|' + r.ext; totalRemByDir.set(k, (totalRemByDir.get(k) || 0) + 1); }
+  for (const a of addMeta) { const k = a.dir + '|' + a.ext; totalAddByDir.set(k, (totalAddByDir.get(k) || 0) + 1); }
+  for (const r of remMeta) {
+    if (r.matched) continue;
+    const k = r.dir + '|' + r.ext;
+    if (totalRemByDir.get(k) === 1 && totalAddByDir.get(k) === 1) {
+      const a = addMeta.find(x => !x.matched && (x.dir + '|' + x.ext) === k);
+      if (a && !(r.f.modrinth_project_id && a.f.modrinth_project_id && r.f.modrinth_project_id !== a.f.modrinth_project_id)) {
+        r.matched = true;
+        a.matched = true;
+        replaced.push({
+          from: r.path,
+          to: a.path,
+          oldSize: r.f.size || 0,
+          newSize: a.f.size || 0,
+          file: a.f,
+        });
+      }
+    }
+  }
+
+  replaced.sort((a, b) => a.to.localeCompare(b.to));
+  const added = addMeta.filter(a => !a.matched).map(a => ({ path: a.path, size: a.f.size || 0, file: a.f }))
+    .sort((a, b) => a.path.localeCompare(b.path));
+  const removed = remMeta.filter(r => !r.matched).map(r => ({ path: r.path, size: r.f.size || 0, file: r.f }))
+    .sort((a, b) => a.path.localeCompare(b.path));
+  updated.sort((a, b) => a.path.localeCompare(b.path));
+
+  return { added, replaced, updated, removed };
+}
+
+function activeDiffBaseline() {
+  const hasLive = Boolean(LIVE_DRAFT_SNAPSHOT && DRAFT && (DRAFT.name || '').trim() === LIVE_DRAFT_NAME);
+  const hasSaved = Boolean(SAVED_DRAFT_SNAPSHOT);
+  let mode = DIFF_COMPARE_MODE;
+  if (mode === 'live' && !hasLive) mode = hasSaved ? 'saved' : 'new';
+  else if (mode === 'saved' && !hasSaved) mode = hasLive ? 'live' : 'new';
+  else if (mode === 'auto') mode = hasLive ? 'live' : (hasSaved ? 'saved' : 'new');
+
+  if (mode === 'live') return { mode: 'live', label: 'Live Published Pack', baseline: LIVE_DRAFT_SNAPSHOT, hasLive, hasSaved };
+  if (mode === 'saved') return { mode: 'saved', label: 'Last Saved Draft', baseline: SAVED_DRAFT_SNAPSHOT, hasLive, hasSaved };
+  return { mode: 'new', label: 'New Pack', baseline: null, hasLive, hasSaved };
+}
+
+function computeDraftDiff(baseline, current) {
+  const base = baseline || { name: '', minecraft: null, loader: null, description: null, clean: [], expires_days: null, files: [], variants: {} };
+  const metaChanges = [];
+  const checkMeta = (label, a, b) => {
+    const sa = a == null ? '' : String(a);
+    const sb = b == null ? '' : String(b);
+    if (sa !== sb) metaChanges.push({ label, from: sa || '(none)', to: sb || '(none)' });
+  };
+  if (baseline) {
+    checkMeta('Pack Name', base.name, current.name);
+    checkMeta('Minecraft', base.minecraft, current.minecraft);
+    checkMeta('Loader', base.loader || 'vanilla', current.loader || 'vanilla');
+    checkMeta('Description', base.description || '', current.description || '');
+    checkMeta('Clean Folders', (base.clean || []).join(', '), (current.clean || []).join(', '));
+    checkMeta('Expiry Days', base.expires_days != null ? base.expires_days : '', current.expires_days != null ? current.expires_days : '');
+  }
+
+  const baseFiles = computeFileListDiff(base.files || [], current.files || []);
+  const oldVars = Object.keys(base.variants || {});
+  const newVars = Object.keys(current.variants || {});
+  const allVars = Array.from(new Set([...oldVars, ...newVars])).sort();
+
+  const variantDiffs = [];
+  for (const vn of allVars) {
+    const hadVar = Boolean(base.variants && base.variants[vn]);
+    const hasVar = Boolean(current.variants && current.variants[vn]);
+    const oldMap = hadVar ? resolveDraftVariantFiles(base, vn) : new Map();
+    const newMap = hasVar ? resolveDraftVariantFiles(current, vn) : new Map();
+    const vdiff = computeFileListDiff(Array.from(oldMap.values()), Array.from(newMap.values()));
+    const oldExt = hadVar ? (base.variants[vn].extends || '') : '';
+    const newExt = hasVar ? (current.variants[vn].extends || '') : '';
+    const changed = !hadVar || !hasVar || oldExt !== newExt ||
+      vdiff.added.length || vdiff.replaced.length || vdiff.updated.length || vdiff.removed.length;
+    if (changed) {
+      variantDiffs.push({
+        name: vn,
+        status: !hadVar ? 'added' : (!hasVar ? 'removed' : 'modified'),
+        extendsChanged: hadVar && hasVar && oldExt !== newExt ? { from: oldExt || '(none)', to: newExt || '(none)' } : null,
+        diff: vdiff,
+      });
+    }
+  }
+
+  const totalChanges = metaChanges.length +
+    baseFiles.added.length + baseFiles.replaced.length + baseFiles.updated.length + baseFiles.removed.length +
+    variantDiffs.length;
+
+  return { metaChanges, baseFiles, variantDiffs, totalChanges };
+}
+
+function renderRichFileDiffList(diff, emptyMsg = 'No file changes') {
+  const items = [];
+  for (const r of diff.replaced) {
+    const f = splitFilePath(r.from);
+    const t = splitFilePath(r.to);
+    const sz = (r.oldSize || r.newSize) ? ` <span class="muted">(${fmtBytes(r.oldSize)} &rarr; ${fmtBytes(r.newSize)})</span>` : '';
+    if (f.dir && f.dir === t.dir) {
+      items.push(`<div class="diff-rep">&#8644; <span class="muted">${esc(f.dir)}</span><span class="diff-old">${esc(f.name)}</span><span class="diff-arrow">&rarr;</span><span class="diff-new">${esc(t.name)}</span>${sz}</div>`);
+    } else {
+      items.push(`<div class="diff-rep">&#8644; <span class="diff-old">${esc(r.from)}</span><span class="diff-arrow">&rarr;</span><span class="diff-new">${esc(r.to)}</span>${sz}</div>`);
+    }
+  }
+  for (const x of diff.added) {
+    items.push(`<div class="diff-add">+ ${esc(x.path)}${x.size ? ` <span class="muted">(${fmtBytes(x.size)})</span>` : ''}</div>`);
+  }
+  for (const x of diff.updated) {
+    items.push(`<div class="diff-upd">~ ${esc(x.path)} <span class="muted">(${fmtBytes(x.oldSize)} &rarr; ${fmtBytes(x.newSize)})</span></div>`);
+  }
+  for (const x of diff.removed) {
+    items.push(`<div class="diff-rem">- ${esc(x.path)}${x.size ? ` <span class="muted">(${fmtBytes(x.size)})</span>` : ''}</div>`);
+  }
+  if (!items.length) return `<div class="muted">${esc(emptyMsg)}</div>`;
+  return `<div class="diff-list diff-scroll">${items.join('')}</div>`;
+}
+
+function renderRichDiffSummaryBadges(diff) {
+  const bits = [];
+  if (diff.added.length) bits.push(`<span class="pill ok">+${diff.added.length} added</span>`);
+  if (diff.replaced.length) bits.push(`<span class="pill rep">&#8644; ${diff.replaced.length} replaced</span>`);
+  if (diff.updated.length) bits.push(`<span class="pill warn">~${diff.updated.length} updated</span>`);
+  if (diff.removed.length) bits.push(`<span class="pill err">-${diff.removed.length} removed</span>`);
+  return bits.length ? bits.join(' ') : '<span class="muted">No file changes</span>';
+}
+
+function getCurrentFileDiffStatusMap() {
+  const out = new Map();
+  if (!DRAFT) return out;
+  const { baseline } = activeDiffBaseline();
+  if (!baseline) return out;
+  const diff = computeFileListDiff(baseline.files || [], DRAFT.files || []);
+  for (const x of diff.added) out.set(x.path.toLowerCase(), { kind: 'added', label: 'ADDED', cls: 'ok' });
+  for (const x of diff.updated) out.set(x.path.toLowerCase(), { kind: 'updated', label: 'UPDATED', cls: 'warn', title: `${fmtBytes(x.oldSize)} → ${fmtBytes(x.newSize)}` });
+  for (const r of diff.replaced) out.set(r.to.toLowerCase(), { kind: 'replaced', label: 'REPLACED', cls: 'rep', title: `Replaces ${r.from}` });
+  return out;
+}
+
+function renderDraftDiff() {
+  const card = document.getElementById('builderDiffCard');
+  if (!card) return;
+  if (!DRAFT) {
+    card.style.display = 'none';
+    return;
+  }
+  const { mode, label, baseline, hasLive, hasSaved } = activeDiffBaseline();
+  if (!baseline) {
+    card.style.display = 'none';
+    return;
+  }
+  const d = computeDraftDiff(baseline, DRAFT);
+  card.style.display = '';
+  card.classList.toggle('has-changes', d.totalChanges > 0);
+
+  const toggleHtml = (hasLive && hasSaved) ? `
+    <div class="seg-group" role="group" aria-label="Diff baseline">
+      <button type="button" class="seg-btn ${mode === 'live' ? 'active' : ''}" data-action="set-diff-mode" data-mode="live">vs. Live Pack</button>
+      <button type="button" class="seg-btn ${mode === 'saved' ? 'active' : ''}" data-action="set-diff-mode" data-mode="saved">vs. Saved Draft</button>
+    </div>
+  ` : `<span class="pill accent">vs. ${esc(label)}</span>`;
+
+  const summaryHtml = d.totalChanges === 0
+    ? '<span class="pill ok">No pending changes</span>'
+    : `${d.metaChanges.length ? `<span class="pill accent">${d.metaChanges.length} metadata</span> ` : ''}${renderRichDiffSummaryBadges(d.baseFiles)}${d.variantDiffs.length ? ` <span class="pill">${d.variantDiffs.length} variant(s) affected</span>` : ''}`;
+
+  if (d.totalChanges === 0) {
+    card.innerHTML = `
+      <div class="card-head" style="margin-bottom:0">
+        <div class="row-inline">
+          <h3 style="margin:0">Changes Diff</h3>
+          ${toggleHtml}
+          ${summaryHtml}
+        </div>
+        <span class="muted">Matches ${esc(label.toLowerCase())}</span>
+      </div>
+    `;
+    return;
+  }
+
+  const bodyHtml = DIFF_COLLAPSED ? '' : `
+    <div class="diff-grid">
+      ${d.metaChanges.length ? `
+        <div class="diff-section">
+          <div class="diff-section-head"><span>Metadata Changes</span></div>
+          <div class="diff-list">
+            ${d.metaChanges.map(m => `
+              <div class="diff-meta-row">
+                <span class="muted">${esc(m.label)}:</span>
+                <span class="diff-old">${esc(m.from)}</span>
+                <span class="diff-arrow">&rarr;</span>
+                <span class="diff-new">${esc(m.to)}</span>
+              </div>
+            `).join('')}
+          </div>
+        </div>
+      ` : ''}
+      ${(d.baseFiles.added.length || d.baseFiles.replaced.length || d.baseFiles.updated.length || d.baseFiles.removed.length) ? `
+        <div class="diff-section">
+          <div class="diff-section-head">
+            <span>Base Pack Files</span>
+            <span>${renderRichDiffSummaryBadges(d.baseFiles)}</span>
+          </div>
+          ${renderRichFileDiffList(d.baseFiles)}
+        </div>
+      ` : ''}
+      ${d.variantDiffs.length ? `
+        <div class="diff-section">
+          <div class="diff-section-head">
+            <span>Per-Variant Effective Changes (with inheritance, excludes &amp; overlays)</span>
+          </div>
+          <div class="diff-grid" style="margin-top:0.35rem">
+            ${d.variantDiffs.map(vd => `
+              <div style="background:var(--surface);border:1px solid var(--border);border-radius:8px;padding:0.55rem 0.75rem">
+                <div class="diff-section-head" style="margin-bottom:0.3rem">
+                  <span>
+                    <b>${esc(vd.name)}</b>
+                    ${vd.status === 'added' ? ' <span class="pill ok">NEW VARIANT</span>' : (vd.status === 'removed' ? ' <span class="pill err">REMOVED VARIANT</span>' : '')}
+                    ${vd.extendsChanged ? ` <span class="muted">extends: <span class="diff-old">${esc(vd.extendsChanged.from)}</span> &rarr; <span class="diff-new">${esc(vd.extendsChanged.to)}</span></span>` : ''}
+                  </span>
+                  <span>${renderRichDiffSummaryBadges(vd.diff)}</span>
+                </div>
+                ${renderRichFileDiffList(vd.diff, 'Variant configuration changed (no effective file changes)')}
+              </div>
+            `).join('')}
+          </div>
+        </div>
+      ` : ''}
+    </div>
+  `;
+
+  card.innerHTML = `
+    <div class="card-head" style="margin-bottom:${DIFF_COLLAPSED ? '0' : '0.2rem'}">
+      <div class="row-inline">
+        <h3 style="margin:0">Changes Diff</h3>
+        ${toggleHtml}
+        ${summaryHtml}
+      </div>
+      <button type="button" class="btn sm" data-action="toggle-diff-collapse">${DIFF_COLLAPSED ? 'Show details' : 'Hide details'}</button>
+    </div>
+    ${bodyHtml}
+  `;
+}
 
 function emptyDraft(name = 'new-pack') {
   return {
@@ -1408,6 +1917,10 @@ async function initBuilder() {
 
 function newDraft() {
   DRAFT = emptyDraft('my-pack');
+  SAVED_DRAFT_SNAPSHOT = null;
+  LIVE_DRAFT_SNAPSHOT = null;
+  LIVE_DRAFT_NAME = null;
+  DIFF_COMPARE_MODE = 'auto';
   document.getElementById('draftSelect').value = '';
   document.getElementById('builderExportBox').innerHTML = '';
   const rn = document.getElementById('builderRemoteNotice'); if (rn) rn.innerHTML = '';
@@ -1421,10 +1934,13 @@ async function loadDraft(name) {
     if (!DRAFT.variants || !Object.keys(DRAFT.variants).length) {
       DRAFT.variants = { full: { extends: null, exclude: [], overlays: [], clean: null } };
     }
+    SAVED_DRAFT_SNAPSHOT = cloneDraft(DRAFT);
+    DIFF_COMPARE_MODE = 'auto';
     document.getElementById('draftSelect').value = DRAFT.name;
     document.getElementById('builderExportBox').innerHTML = '';
-  const rn = document.getElementById('builderRemoteNotice'); if (rn) rn.innerHTML = '';
+    const rn = document.getElementById('builderRemoteNotice'); if (rn) rn.innerHTML = '';
     renderDraft();
+    fetchLiveDraftSnapshot(DRAFT.name, false);
   } catch (err) {
     toast('Failed to load draft: ' + err.message, 'err');
   }
@@ -1435,6 +1951,10 @@ async function importLivePack() {
   if (!pack) { toast('Pick a live pack to import first', 'err'); return; }
   try {
     DRAFT = await api('/api/admin/drafts/import/' + encodeURIComponent(pack), { method: 'POST' });
+    SAVED_DRAFT_SNAPSHOT = cloneDraft(DRAFT);
+    LIVE_DRAFT_SNAPSHOT = cloneDraft(DRAFT);
+    LIVE_DRAFT_NAME = DRAFT.name;
+    DIFF_COMPARE_MODE = 'live';
     toast(`Imported live pack '${pack}' into draft`, 'ok');
     await initBuilder();
     renderDraft();
@@ -1604,12 +2124,16 @@ async function importMrpackFile(input) {
         updateImportProgress(ev.stage, label, pct, ev.item || '', false);
       }
     });
+    const prevSame = (DRAFT && res.draft && DRAFT.name === res.draft.name) ? cloneDraft(DRAFT) : null;
     DRAFT = res.draft;
     if (!DRAFT.variants || !Object.keys(DRAFT.variants).length) {
       DRAFT.variants = { full: { extends: null, exclude: [], overlays: [], clean: null } };
     }
+    SAVED_DRAFT_SNAPSHOT = prevSame || cloneDraft(DRAFT);
+    DIFF_COMPARE_MODE = 'auto';
     await initBuilder();
     renderDraft();
+    fetchLiveDraftSnapshot(DRAFT.name, true);
     const st = res.stats || {};
     const warns = res.warnings || [];
     box.innerHTML = `
@@ -1698,6 +2222,8 @@ async function onMcOrLoaderChanged() {
   const mc = document.getElementById('bMc').value;
   const kind = document.getElementById('bLoaderKind').value;
   await refreshLoaderVersions(kind, mc, '');
+  syncDraftFromInputs();
+  renderDraftDiff();
 }
 
 function syncDraftFromInputs() {
@@ -1726,8 +2252,11 @@ async function saveCurrentDraft(silent = false) {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(DRAFT),
     });
+    SAVED_DRAFT_SNAPSHOT = cloneDraft(DRAFT);
     if (!silent) toast(`Saved draft '${DRAFT.name}'`, 'ok');
     await initBuilder();
+    renderDraftDiff();
+    renderDraftFilesTable();
     return true;
   } catch (err) {
     toast('Save failed: ' + err.message, 'err');
@@ -1742,6 +2271,9 @@ async function deleteCurrentDraft() {
     await api('/api/admin/drafts/' + encodeURIComponent(DRAFT.name), { method: 'DELETE' });
     toast(`Deleted draft '${DRAFT.name}'`, 'ok');
     DRAFT = null;
+    SAVED_DRAFT_SNAPSHOT = null;
+    LIVE_DRAFT_SNAPSHOT = null;
+    LIVE_DRAFT_NAME = null;
     await initBuilder();
   } catch (err) {
     toast('Delete failed: ' + err.message, 'err');
@@ -1805,16 +2337,22 @@ function renderDraftFilesTable() {
       <table>
         <thead><tr><th>Path</th><th>Source</th><th>Side</th><th>Size</th><th>SHA-256</th><th></th></tr></thead>
         <tbody>
-          ${indexed.map(({ f, idx }) => `
+          ${(() => {
+            const diffMap = getCurrentFileDiffStatusMap();
+            return indexed.map(({ f, idx }) => {
+              const st = diffMap.get(f.path.toLowerCase());
+              const badge = st ? ` <span class="pill ${st.cls}"${st.title ? ` title="${esc(st.title)}"` : ''}>${st.label}</span>` : '';
+              return `
             <tr>
-              <td><code>${esc(f.path)}</code>${f.title ? ` <span class="muted">(${esc(f.title)})</span>` : ''}</td>
+              <td><code>${esc(f.path)}</code>${badge}${f.title ? ` <span class="muted">(${esc(f.title)})</span>` : ''}</td>
               <td class="nowrap"><span class="pill ${f.source === 'modrinth' ? 'pq' : 'accent'}">${esc(f.source === 'modrinth' ? 'Modrinth CDN' : 'Local Blob')}</span></td>
               <td class="nowrap">${f.environment ? `<span class="pill">${esc(f.environment)}</span>` : '<span class="muted">—</span>'}</td>
               <td class="nowrap muted">${fmtBytes(f.size)}</td>
               <td class="nowrap"><button type="button" class="key-chip" title="${esc(f.sha256)} (click to copy)" data-copy="${esc(f.sha256)}" data-copy-label="Copied SHA-256">${esc(f.sha256.slice(0,12))}…</button></td>
               <td><button class="btn sm danger" data-action="remove-draft-file" data-idx="${idx}">Remove</button></td>
-            </tr>
-          `).join('')}
+            </tr>`;
+            }).join('');
+          })()}
         </tbody>
       </table>
     </div>
@@ -1858,6 +2396,7 @@ function renderDraft() {
   document.getElementById('bClean').value = (DRAFT.clean || []).join(', ');
   document.getElementById('bExpDays').value = DRAFT.expires_days != null ? DRAFT.expires_days : '';
 
+  renderDraftDiff();
   renderDraftFilesTable();
   renderDraftVariants();
 }
@@ -1996,6 +2535,7 @@ function renderDraftVariants() {
             <input id="ovfile-${esc(vn)}" type="file" style="display:none" data-change="upload-variant-overlay" data-variant="${esc(vn)}">
             <button class="btn sm" data-action="trigger-click" data-target="ovfile-${esc(vn)}">Upload Overlay File</button>
           </div>
+          <div id="ovprog-${esc(vn)}" style="margin-top:0.5rem"></div>
           ${(v.overlays || []).length ? `<div class="chip-wrap" style="margin-top:0.45rem">${v.overlays.map((ov, oi) =>
             `<span class="pill accent">${esc(ov.path)} (${fmtBytes(ov.size)}) <button type="button" style="background:none;border:none;color:#fda4af;margin-left:4px;cursor:pointer;padding:0" data-action="remove-variant-overlay" data-variant="${esc(vn)}" data-idx="${oi}">&times;</button></span>`
           ).join('')}</div>` : ''}
@@ -2017,15 +2557,18 @@ function addDraftVariant() {
   DRAFT.variants[vn] = { extends: null, exclude: [], overlays: [], clean: null };
   inp.value = '';
   renderDraftVariants();
+  renderDraftDiff();
 }
 
 function removeDraftVariant(vn) {
   delete DRAFT.variants[vn];
   renderDraftVariants();
+  renderDraftDiff();
 }
 
 function setVariantExtends(vn, val) {
   DRAFT.variants[vn].extends = val || null;
+  renderDraftDiff();
 }
 
 function toggleVariantExclude(vn, path) {
@@ -2034,6 +2577,7 @@ function toggleVariantExclude(vn, path) {
   if (i >= 0) ex.splice(i, 1);
   else ex.push(path);
   renderVariantChips(vn);
+  renderDraftDiff();
 }
 
 function addVariantGlob(vn) {
@@ -2044,16 +2588,19 @@ function addVariantGlob(vn) {
   if (!ex.includes(g)) ex.push(g);
   inp.value = '';
   renderDraftVariants();
+  renderDraftDiff();
 }
 
 function removeVariantGlob(vn, g) {
   DRAFT.variants[vn].exclude = (DRAFT.variants[vn].exclude || []).filter(x => x !== g);
   renderDraftVariants();
+  renderDraftDiff();
 }
 
 function removeVariantOverlay(vn, idx) {
   DRAFT.variants[vn].overlays.splice(idx, 1);
   renderDraftVariants();
+  renderDraftDiff();
 }
 
 async function uploadVariantOverlay(vn, input) {
@@ -2063,11 +2610,37 @@ async function uploadVariantOverlay(vn, input) {
   if (!relPath) {
     relPath = file.name.toLowerCase().endsWith('.jar') ? ('mods/' + file.name) : ('config/' + file.name);
   }
+  const progBox = document.getElementById('ovprog-' + vn);
+  const progId = 'ovp-' + vn;
+  renderSimpleProgressUi(
+    progBox,
+    progId,
+    `Uploading overlay ${relPath} (${fmtBytes(file.size)})…`,
+    'Connecting…',
+    0,
+    false
+  );
   try {
-    const df = await api('/api/admin/drafts/upload?path=' + encodeURIComponent(relPath), {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/octet-stream' },
-      body: file,
+    const df = await uploadWithProgress('/api/admin/drafts/upload?path=' + encodeURIComponent(relPath), file, {
+      contentType: 'application/octet-stream',
+      onUploadProgress: ({ loaded, total, pct, speedBytesPerSec }) => {
+        updateSimpleProgressUi(
+          progId,
+          `Uploading overlay ${relPath}…`,
+          pct,
+          `${fmtBytes(loaded)} / ${fmtBytes(total)} · ${fmtBytes(speedBytesPerSec)}/s`,
+          false
+        );
+      },
+      onProcessing: () => {
+        updateSimpleProgressUi(
+          progId,
+          `Hashing & staging ${relPath}…`,
+          100,
+          'Upload complete — verifying on server…',
+          true
+        );
+      },
     });
     const ovs = DRAFT.variants[vn].overlays || (DRAFT.variants[vn].overlays = []);
     const i = ovs.findIndex(x => x.path.toLowerCase() === df.path.toLowerCase());
@@ -2075,8 +2648,10 @@ async function uploadVariantOverlay(vn, input) {
     input.value = '';
     document.getElementById('ovpath-' + vn).value = '';
     renderDraftVariants();
+    renderDraftDiff();
     toast(`Uploaded overlay ${df.path} for ${vn}`, 'ok');
   } catch (err) {
+    if (progBox) progBox.innerHTML = `<div class="alert err" style="margin:0">Overlay upload failed: ${esc(err.message)}</div>`;
     toast('Overlay upload failed: ' + err.message, 'err');
   }
 }
@@ -2098,31 +2673,84 @@ cfi.addEventListener('change', () => {
 
 async function uploadCustomFiles(fileList) {
   if (!DRAFT) DRAFT = emptyDraft();
+  const files = Array.from(fileList || []);
+  if (!files.length) return;
   const prefixRaw = document.getElementById('uploadPrefix').value.trim().replace(/^\/+|\/+$/g, '');
   const statusEl = document.getElementById('customUploadStatus');
+  const totalBytes = files.reduce((acc, f) => acc + (f.size || 0), 0);
+  let completedBytes = 0;
   let added = 0;
-  for (const file of fileList) {
+  const failed = [];
+
+  renderSimpleProgressUi(
+    statusEl,
+    'customUpProg',
+    `Uploading ${files.length} file(s) (${fmtBytes(totalBytes)})…`,
+    'Starting upload…',
+    0,
+    false
+  );
+
+  for (let fi = 0; fi < files.length; fi++) {
+    const file = files[fi];
     let relPath;
     if (prefixRaw) {
-      relPath = (prefixRaw.includes('.') && fileList.length === 1) ? prefixRaw : (prefixRaw + '/' + file.name);
+      relPath = (prefixRaw.includes('.') && files.length === 1) ? prefixRaw : (prefixRaw + '/' + file.name);
     } else {
       relPath = file.name.toLowerCase().endsWith('.jar') ? ('mods/' + file.name) : ('config/' + file.name);
     }
-    statusEl.textContent = `Uploading ${relPath} (${fmtBytes(file.size)})…`;
+    const baseBytes = completedBytes;
+    const label = files.length > 1
+      ? `Uploading (${fi + 1}/${files.length}) ${relPath}…`
+      : `Uploading ${relPath}…`;
+    updateSimpleProgressUi(
+      'customUpProg',
+      label,
+      totalBytes > 0 ? (baseBytes / totalBytes) * 100 : (fi / files.length) * 100,
+      `${fmtBytes(baseBytes)} / ${fmtBytes(totalBytes)}`,
+      false
+    );
     try {
-      const df = await api('/api/admin/drafts/upload?path=' + encodeURIComponent(relPath), {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/octet-stream' },
-        body: file,
+      const df = await uploadWithProgress('/api/admin/drafts/upload?path=' + encodeURIComponent(relPath), file, {
+        contentType: 'application/octet-stream',
+        onUploadProgress: ({ loaded, total, speedBytesPerSec }) => {
+          const overallLoaded = baseBytes + loaded;
+          const pct = totalBytes > 0
+            ? (overallLoaded / totalBytes) * 100
+            : ((fi + (total > 0 ? loaded / total : 0)) / files.length) * 100;
+          updateSimpleProgressUi(
+            'customUpProg',
+            label,
+            pct,
+            `${fmtBytes(overallLoaded)} / ${fmtBytes(totalBytes)} · ${fmtBytes(speedBytesPerSec)}/s`,
+            false
+          );
+        },
+        onProcessing: () => {
+          updateSimpleProgressUi(
+            'customUpProg',
+            `Inspecting & hashing ${relPath}…`,
+            totalBytes > 0 ? ((baseBytes + (file.size || 0)) / totalBytes) * 100 : ((fi + 1) / files.length) * 100,
+            'Upload complete — staging blob and reading mod metadata…',
+            true
+          );
+        },
       });
       const i = DRAFT.files.findIndex(x => x.path.toLowerCase() === df.path.toLowerCase());
       if (i >= 0) DRAFT.files[i] = df; else DRAFT.files.push(df);
       added++;
     } catch (err) {
+      failed.push(`${relPath}: ${err.message}`);
       toast(`Upload failed (${relPath}): ${err.message}`, 'err');
     }
+    completedBytes += (file.size || 0);
   }
-  statusEl.textContent = '';
+
+  if (failed.length) {
+    statusEl.innerHTML = `<div class="alert err" style="margin:0"><b>${failed.length} upload(s) failed:</b> ${esc(failed.join('; '))}</div>`;
+  } else {
+    statusEl.innerHTML = '';
+  }
   if (added) {
     renderDraft();
     toast(`Uploaded ${added} custom file(s) to blob store`, 'ok');
@@ -2648,9 +3276,8 @@ async function exportUnsigned() {
     setTimeout(() => URL.revokeObjectURL(url), 5000);
 
     const base = (ME && ME.public_base_url) || location.origin;
-    const pubFlag = (STATUS && STATUS.dynamic_keys_active) ? '' : ' --pub ./packsync-keys.json';
-    const signCmd = `packsync-srv sign ${res.filename} --server ${base} --key ~/packsync-signing.key${pubFlag} -o release.psbundle`;
-    const signPushCmd = `packsync-srv sign ${res.filename} --server ${base} --key ~/packsync-signing.key${pubFlag} --push --token-env PACKSYNC_PUSH_TOKEN`;
+    const signCmd = `packsync-srv sign ${res.filename} --server ${base} --key ~/keys/op.key -o release.psbundle`;
+    const signPushCmd = `packsync-srv sign ${res.filename} --server ${base} --key ~/keys/op.key --push --token-env PACKSYNC_PUSH_TOKEN`;
     box.innerHTML = `
       <div class="alert ok">
         <b>Downloaded <code>${esc(res.filename)}</code></b> (index rev ${res.proposal.index_payload.revision}).
@@ -2941,15 +3568,39 @@ async function refreshClientTrust() {
 async function handleProposalFile(file) {
   const box = document.getElementById('proposalPreviewBox');
   if (!file || !box) return;
-  box.innerHTML = '<span class="muted">Validating signatures &amp; computing diff…</span>';
+  renderSimpleProgressUi(
+    box,
+    'propPrevProg',
+    `Uploading ${file.name} (${fmtBytes(file.size)})…`,
+    'Parsing proposal JSON…',
+    0,
+    false
+  );
   PENDING_PROPOSAL = null;
   try {
     const text = await file.text();
     const parsed = JSON.parse(text);
-    const prev = await api('/api/admin/client/proposal/preview', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(parsed),
+    const payloadStr = JSON.stringify(parsed);
+    const prev = await uploadWithProgress('/api/admin/client/proposal/preview', payloadStr, {
+      contentType: 'application/json',
+      onUploadProgress: ({ loaded, total, pct, speedBytesPerSec }) => {
+        updateSimpleProgressUi(
+          'propPrevProg',
+          `Uploading ${file.name}…`,
+          pct,
+          `${fmtBytes(loaded)} / ${fmtBytes(total)} · ${fmtBytes(speedBytesPerSec)}/s`,
+          false
+        );
+      },
+      onProcessing: () => {
+        updateSimpleProgressUi(
+          'propPrevProg',
+          'Verifying threshold Ed25519 + ML-DSA-87 signatures…',
+          100,
+          'Upload complete — validating proposal & computing diff on server…',
+          true
+        );
+      },
     });
     PENDING_PROPOSAL = parsed;
     box.innerHTML = `
@@ -3031,7 +3682,6 @@ document.addEventListener('click', (e) => {
     case 'search-modrinth': searchModrinth(); break;
     case 'add-draft-variant': addDraftVariant(); break;
     case 'mint-token': mintToken(); break;
-    case 'add-public-key': addPublicKey(); break;
     case 'refresh-client-trust': refreshClientTrust(); break;
     case 'commit-client-proposal': commitClientProposal(el); break;
     case 'run-verify': runVerify(); break;
@@ -3056,7 +3706,6 @@ document.addEventListener('click', (e) => {
     case 'edit-live-pack': editLivePack(el.dataset.pack); break;
     case 'export-unpublish-pack': exportUnpublishPack(el.dataset.pack); break;
     case 'inspect-variant': inspectVariant(el.dataset.pack, el.dataset.variant); break;
-    case 'remove-public-key': removePublicKey(el.dataset.keyId); break;
     case 'apply-pending-bundle': applyPendingBundle(); break;
     case 'cancel-pending-bundle':
       PENDING_FILE = null;
@@ -3080,6 +3729,15 @@ document.addEventListener('click', (e) => {
     case 'remove-variant-overlay': removeVariantOverlay(el.dataset.variant, parseInt(el.dataset.idx, 10)); break;
     case 'open-modrinth-modal': openModrinthModal(el.dataset.projectId, el.dataset.title || '', el.dataset.author || ''); break;
     case 'add-modrinth-from-modal': addModrinthFromModal(); break;
+    case 'set-diff-mode':
+      DIFF_COMPARE_MODE = el.dataset.mode || 'auto';
+      renderDraftDiff();
+      renderDraftFilesTable();
+      break;
+    case 'toggle-diff-collapse':
+      DIFF_COLLAPSED = !DIFF_COLLAPSED;
+      renderDraftDiff();
+      break;
   }
 });
 
@@ -3090,7 +3748,7 @@ document.addEventListener('change', (e) => {
   if (el.id === 'expiredTokensUser') { loadExpiredTokens({ user: el.value, page: 1 }); return; }
   if (el.id === 'expiredTokensPerPage') { loadExpiredTokens({ perPage: parseInt(el.value, 10) || 10, page: 1 }); return; }
   if (el.id === 'bMc' || el.id === 'bLoaderKind') { onMcOrLoaderChanged(); return; }
-  if (el.id === 'newKeyFile') { loadKeyFileIntoTextarea(el); return; }
+  if (el.id === 'bLoaderVer') { syncDraftFromInputs(); renderDraftDiff(); return; }
   if (el.id === 'mrpackImportInput') { importMrpackFile(el); return; }
   const act = el.dataset && el.dataset.change;
   if (act === 'set-variant-extends') setVariantExtends(el.dataset.variant, el.value);
@@ -3101,10 +3759,23 @@ document.addEventListener('change', (e) => {
 
 document.getElementById('packSearchInput').addEventListener('input', onPackSearchInput);
 document.getElementById('draftFilesSearchInput').addEventListener('input', onDraftFilesSearchInput);
+let LIVE_NAME_CHECK_TIMER = null;
 document.addEventListener('input', (e) => {
   const el = e.target;
-  if (el && el.dataset && el.dataset.variantSearch) {
+  if (!el) return;
+  if (el.dataset && el.dataset.variantSearch) {
     onVariantSearchInput(el.dataset.variantSearch, el.value);
+    return;
+  }
+  if (['bName', 'bClean', 'bExpDays', 'bDesc'].includes(el.id) && DRAFT) {
+    syncDraftFromInputs();
+    renderDraftDiff();
+    if (el.id === 'bName') {
+      clearTimeout(LIVE_NAME_CHECK_TIMER);
+      LIVE_NAME_CHECK_TIMER = setTimeout(() => {
+        if (DRAFT) fetchLiveDraftSnapshot(DRAFT.name, false);
+      }, 250);
+    }
   }
 });
 document.getElementById('mrQuery').addEventListener('keydown', (e) => {

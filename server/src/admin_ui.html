@@ -47,8 +47,21 @@
   .pill.pq { color: var(--green); border-color: rgba(16,185,129,0.35); background: var(--green-dim); white-space: nowrap; }
   .pill.accent { color: var(--accent); border-color: rgba(56,189,248,0.35); background: var(--accent-dim); }
   .pill.warn { color: var(--amber); border-color: rgba(245,158,11,0.35); background: var(--amber-dim); }
+  .pill.ok { color: var(--green); border-color: rgba(16,185,129,0.4); background: var(--green-dim); }
+  .pill.rep { color: #d8b4fe; border-color: rgba(192,132,252,0.4); background: rgba(192,132,252,0.14); }
   .pill.err { color: #fda4af; border-color: rgba(244,63,94,0.4); background: var(--red-dim); }
   .pill.nowrap { white-space: nowrap; }
+  .diff-card { border-color: rgba(56,189,248,0.35); }
+  .diff-card.has-changes { border-color: rgba(245,158,11,0.45); }
+  .diff-grid { display: flex; flex-direction: column; gap: 0.75rem; margin-top: 0.65rem; }
+  .diff-section { background: #0a0e16; border: 1px solid var(--border); border-radius: 9px; padding: 0.7rem 0.85rem; }
+  .diff-section-head { display: flex; align-items: center; justify-content: space-between; gap: 0.5rem; flex-wrap: wrap; margin-bottom: 0.4rem; font-size: 0.84rem; font-weight: 600; }
+  .diff-meta-row { font-family: var(--mono); font-size: 0.8rem; display: flex; align-items: baseline; gap: 0.4rem; flex-wrap: wrap; }
+  .diff-scroll { max-height: 280px; overflow-y: auto; }
+  .seg-group { display: inline-flex; border: 1px solid var(--border); border-radius: 8px; overflow: hidden; }
+  .seg-btn { background: #0a0e16; color: var(--muted); border: none; padding: 0.25rem 0.6rem; font: inherit; font-size: 0.76rem; font-weight: 600; cursor: pointer; }
+  .seg-btn + .seg-btn { border-left: 1px solid var(--border); }
+  .seg-btn.active { background: var(--accent-dim); color: var(--accent); }
   .live-dot {
     display: inline-block; width: 7px; height: 7px; border-radius: 50%;
     background: var(--muted); margin-right: 0.35rem; vertical-align: middle; transition: background 0.2s, box-shadow 0.2s;
@@ -307,6 +320,7 @@
     </div>
     <div class="user-box">
       <a href="/" target="_blank" rel="noopener noreferrer" class="muted">Public catalog &#8599;</a>
+      <a id="downloadCliBtn" class="btn sm" href="/api/admin/download/packsync-srv" download="packsync-srv" title="Download the running packsync-srv CLI binary from this server">Download packsync-srv</a>
       <span id="livePill" class="pill nowrap" title="Live server-sent updates"><span id="liveDot" class="live-dot"></span><span id="liveText">Connecting…</span></span>
       <span id="userPill" class="pill accent">Loading...</span>
       <button type="button" id="keyBindPill" class="key-chip" style="display:none"></button>
@@ -364,6 +378,8 @@
       <div id="builderExportBox"></div>
     </div>
 
+    <div id="builderDiffCard" class="card diff-card" style="display:none"></div>
+
     <div class="card">
       <h3>Pack Metadata</h3>
       <div class="form-grid">
@@ -419,7 +435,7 @@
           <div style="font-weight:600">Drop custom <code>.jar</code>, config, or zip files here</div>
           <p>Multiple files supported · uploaded immediately to blob store</p>
         </div>
-        <div id="customUploadStatus" class="muted" style="margin-top:0.5rem"></div>
+        <div id="customUploadStatus" style="margin-top:0.65rem"></div>
       </div>
     </div>
 
@@ -465,7 +481,11 @@
     </div>
 
     <div class="card">
-      <h3>Local Signing Commands</h3>
+      <div class="card-head" style="margin-bottom:0.5rem">
+        <h3 style="margin:0">Local Signing Commands</h3>
+        <a class="btn sm" href="/api/admin/download/packsync-srv" download="packsync-srv">Download packsync-srv</a>
+      </div>
+      <p class="muted">Seed your local verified trust cache once (<code>packsync-srv trust init --server &lt;url&gt; --root-keys packsync-root.json</code>), then sign locally:</p>
       <p class="muted">Option 1 — Build a signed <code>.psbundle</code> locally and upload above:</p>
       <pre id="cmdBundle"></pre>
       <p class="muted" style="margin-top:0.9rem">Option 2 — Push directly from CLI (mint a short-lived token in the <b>CLI Push Tokens</b> tab):</p>
@@ -551,39 +571,25 @@
     </div>
 
     <div class="card">
-      <div class="card-head">
-        <h2 style="margin:0">Trusted Maintainer Keys (<code>packsync-keys.json</code>)</h2>
-        <a class="btn sm primary" href="/api/admin/keys/download">Download packsync-keys.json</a>
+      <div class="card-head" style="margin-bottom:0.5rem">
+        <h3 style="margin:0">Adding or Rotating a Maintainer (TUF-lite)</h3>
+        <a class="btn sm" href="/api/admin/download/packsync-srv" download="packsync-srv">Download packsync-srv</a>
       </div>
       <p class="muted">
-        Only releases signed by one of these pinned hybrid Ed25519 + ML-DSA-87 keys are accepted by the server and by <code>packsync.jar</code>.
-        After adding or removing a key, download the updated <code>packsync-keys.json</code> and rebuild <code>packsync.jar</code> (<code>./build.sh</code>) so players trust the new keyset.
+        Operational signing keys, roles, pack scopes, and OIDC principal bindings are managed dynamically via Root-signed <code>/client/keys.json</code> proposals — no server restarts or client rebuilds required.
       </p>
-      <div id="keysTable"></div>
-    </div>
+      <pre id="cmdAddMaintainer"># 1. New maintainer generates their offline operational keypair (never share *.key!):
+packsync-srv keygen --out ~/keys/op.key --pub-out op.pub.json --label "friend-op"
 
-    <div id="addKeyCard" class="card">
-      <h3>Add Maintainer Public Key</h3>
-      <p class="muted">Drop a maintainer's public key file (<code>friend-pub.json</code>) or paste its JSON below. Only public keys are accepted; private keys never leave the maintainer's machine.</p>
-      <div class="row-inline" style="margin-bottom:0.65rem">
-        <input id="newKeyLabel" type="text" placeholder="Optional label override (e.g. friend-name)" style="width:280px">
-        <input id="newKeyFile" type="file" accept=".json" style="display:none">
-        <button class="btn" data-action="trigger-click" data-target="newKeyFile">Load from .json file</button>
-      </div>
-      <textarea id="newKeyJson" rows="5" placeholder='Paste packsync-keys-v1 bundle or single key JSON here…' style="width:100%;background:#0a0e16;border:1px solid var(--border);color:var(--text);border-radius:8px;padding:0.6rem;font-family:var(--mono);font-size:0.8rem"></textarea>
-      <div class="row-inline" style="margin-top:0.65rem">
-        <button class="btn primary" data-action="add-public-key">Add Public Key</button>
-      </div>
-    </div>
+# 2. Propose adding their public key + Authentik sub: principal, then 2-of-3 co-sign with cold Root keys:
+packsync-srv keyset propose --server https://packs.example.com \
+  --add op.pub.json --roles pack,index --principal sub:&lt;authentik_sub&gt; \
+  --key ~/keys/m1-root.key -o keys-next.psproposal
+packsync-srv cosign keys-next.psproposal --key ~/keys/m2-root.key \
+  --push --server https://packs.example.com --token-env PACKSYNC_PUSH_TOKEN
 
-    <div class="card">
-      <h3>Adding a Friend as a Maintainer</h3>
-      <pre># 1. Friend generates their own offline keypair on their machine (never share signing.key!):
-packsync-srv keygen --out ~/packsync-signing.key --pub-out friend-pub.json --label "friend-name"
-
-# 2. Merge their public key entry into your shared packsync-keys.json, update the server's
-#    packsync-keys.json, add them to your Authentik maintainers group, and rebuild packsync.jar:
-./build.sh</pre>
+# 3. Add them to your Authentik maintainers group and seed their workstation trust cache once:
+packsync-srv trust init --server https://packs.example.com --root-keys ./packsync-root.json</pre>
     </div>
   </section>
 

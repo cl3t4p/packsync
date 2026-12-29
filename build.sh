@@ -2,18 +2,16 @@
 # Builds packsync-core.jar (updatable runner) and packsync.jar (immutable bootstrapper) via Gradle wrapper (JDK 17+).
 # Both JARs contain their own independently shaded & relocated Bouncy Castle ML-DSA-87 verifier.
 # Usage: ./build.sh [--allow-no-keys] [--root <packsync-root.json>] [folder]
-# If folder/installer.properties, icon, packsync-root.json, or packsync-keys.json exists (default folder: this one),
-# they are baked into packsync.jar. Fails by default if no root or signing public keys are found unless
+# If folder/installer.properties, icon, or packsync-root.json exists (default folder: this one),
+# they are baked into packsync.jar. Fails by default if no packsync-root.json is found unless
 # --allow-no-keys is passed explicitly.
 set -e
 allow_no_keys=0
-allow_legacy_keys=0
 root_arg=""
 folder_arg=""
 while [ $# -gt 0 ]; do
     case "$1" in
         --allow-no-keys) allow_no_keys=1; shift ;;
-        --allow-legacy-keys) allow_legacy_keys=1; shift ;;
         --root)
             [ $# -ge 2 ] || { echo "missing value for --root" >&2; exit 2; }
             root_arg="$2"; shift 2 ;;
@@ -47,9 +45,6 @@ if [ -n "$root_abs" ]; then
 fi
 if [ "$allow_no_keys" -eq 1 ]; then
     set -- "$@" -PallowNoKeys=true
-fi
-if [ "$allow_legacy_keys" -eq 1 ]; then
-    set -- "$@" -PallowLegacyKeys=true
 fi
 
 ./gradlew "$@" clean shadowJar

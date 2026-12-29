@@ -149,7 +149,7 @@ fn read_verified_existing_manifest(
     let (env, _) = decode_envelope_payload(path)?;
     let (verified_bytes, _) = verify_envelope(&env, CTX_MANIFEST, verify_keys).map_err(|e| {
         format!(
-            "refusing to trust unverified existing manifest {pack}/{variant} ({e}); pass --pub packsync-keys.json if signed by another trusted key"
+            "refusing to trust unverified existing manifest {pack}/{variant} ({e}); pass --root-keys packsync-root.json (with verified data/client/keys.json) if signed by another trusted key"
         )
     })?;
     let mf: ManifestPayload = serde_json::from_slice(&verified_bytes)
@@ -173,7 +173,7 @@ fn read_verified_existing_index(
     let (env, _) = decode_envelope_payload(path)?;
     let (verified_bytes, _) = verify_envelope(&env, CTX_INDEX, verify_keys).map_err(|e| {
         format!(
-            "refusing to merge/re-sign unverified existing packs/index.json ({e}); pass --pub packsync-keys.json if signed by another trusted key"
+            "refusing to merge/re-sign unverified existing packs/index.json ({e}); pass --root-keys packsync-root.json (with verified data/client/keys.json) if signed by another trusted key"
         )
     })?;
     let idx: IndexPayload = serde_json::from_slice(&verified_bytes)
@@ -668,7 +668,7 @@ pub fn run_resign(
         let (verified_bytes, _) = verify_envelope(&existing_env, CTX_MANIFEST, &verify_keys)
             .map_err(|e| {
                 format!(
-                    "refusing to resign unverified manifest {pack}/{variant} ({e}); pass --pub packsync-keys.json if signed by another trusted key"
+                    "refusing to resign unverified manifest {pack}/{variant} ({e}); pass --root-keys packsync-root.json (with verified data/client/keys.json) if signed by another trusted key"
                 )
             })?;
         let mut payload: ManifestPayload = serde_json::from_slice(&verified_bytes)
@@ -702,7 +702,7 @@ pub fn run_resign(
         let (verified_idx_bytes, _) = verify_envelope(&existing_idx_env, CTX_INDEX, &verify_keys)
             .map_err(|e| {
                 format!(
-                    "refusing to resign unverified packs/index.json ({e}); pass --pub packsync-keys.json if signed by another trusted key"
+                    "refusing to resign unverified packs/index.json ({e}); pass --root-keys packsync-root.json (with verified data/client/keys.json) if signed by another trusted key"
                 )
             })?;
         let mut idx: IndexPayload = serde_json::from_slice(&verified_idx_bytes)

@@ -1,4 +1,4 @@
-use crate::crypto::{CTX_INDEX, CTX_MANIFEST, HybridPublicKey, SignedEnvelope, verify_envelope};
+use crate::crypto::SignedEnvelope;
 use crate::validate::{SHA256_RE, is_valid_pack_name, is_valid_variant_name};
 use rusqlite::{Connection, OpenFlags};
 
@@ -500,11 +500,10 @@ pub fn run_gc(data_dir: &Path, grace_secs: u64, dry_run: bool) -> Result<(), Str
 /// Verifies every blob hash on disk (public and staged draft blobs), every manifest's referenced local blobs, and all signatures.
 pub fn run_verify(
     data_dir: &Path,
-    trusted_keys: Option<&[HybridPublicKey]>,
     pinned_root: Option<&Path>,
     insecure_dev: bool,
 ) -> Result<(), String> {
-    let rep = verify_data_report_with_root(data_dir, trusted_keys, pinned_root, None, insecure_dev)?;
+    let rep = verify_data_report_with_root(data_dir, pinned_root, None, insecure_dev)?;
     if rep.ok {
         println!(
             "VERIFY OK: {} blob(s), {} manifest(s){}",
@@ -513,7 +512,7 @@ pub fn run_verify(
             if rep.signatures_checked {
                 ", all Ed25519 + ML-DSA-87 signatures valid"
             } else {
-                " (signature verification skipped; pass --pub to verify signatures)"
+                " (signature verification skipped; initialize /client/keys.json and pass --root-keys to verify signatures)"
             }
         );
         Ok(())
@@ -525,17 +524,8 @@ pub fn run_verify(
     }
 }
 
-#[allow(dead_code)]
-pub fn verify_data_report(
-    data_dir: &Path,
-    trusted_keys: Option<&[HybridPublicKey]>,
-) -> Result<VerifyReport, String> {
-    verify_data_report_with_root(data_dir, trusted_keys, None, None, true)
-}
-
 pub fn verify_data_report_with_root(
     data_dir: &Path,
-    trusted_keys: Option<&[HybridPublicKey]>,
     pinned_root: Option<&Path>,
     expected_origin: Option<&str>,
     insecure_dev: bool,
@@ -614,14 +604,10 @@ pub fn verify_data_report_with_root(
     if index_path.is_file() {
         match decode_envelope_payload(&index_path) {
             Ok((env, val)) => {
-                if let Some(ref ks) = dynamic_keyset {
-                    if let Err(e) = ks.verify_index_envelope(&env, None) {
-                        errors.push(format!("index.json signature INVALID (dynamic keys.json): {e}"));
-                    }
-                } else if let Some(keys) = trusted_keys
-                    && let Err(e) = verify_envelope(&env, CTX_INDEX, keys)
+                if let Some(ref ks) = dynamic_keyset
+                    && let Err(e) = ks.verify_index_envelope(&env, None)
                 {
-                    errors.push(format!("index.json signature INVALID: {e}"));
+                    errors.push(format!("index.json signature INVALID (dynamic keys.json): {e}"));
                 }
                 match serde_json::from_value::<crate::publish::IndexPayload>(val) {
                     Ok(idx) => {
@@ -667,14 +653,10 @@ pub fn verify_data_report_with_root(
     for (pack, variant, mf) in &manifests {
         match decode_envelope_payload(mf) {
             Ok((env, val)) => {
-                if let Some(ref ks) = dynamic_keyset {
-                    if let Err(e) = ks.verify_pack_manifest_envelope(&env, pack, None) {
-                        errors.push(format!("{pack}/{variant} signature INVALID (dynamic keys.json): {e}"));
-                    }
-                } else if let Some(keys) = trusted_keys
-                    && let Err(e) = verify_envelope(&env, CTX_MANIFEST, keys)
+                if let Some(ref ks) = dynamic_keyset
+                    && let Err(e) = ks.verify_pack_manifest_envelope(&env, pack, None)
                 {
-                    errors.push(format!("{pack}/{variant} signature INVALID: {e}"));
+                    errors.push(format!("{pack}/{variant} signature INVALID (dynamic keys.json): {e}"));
                 }
                 if val.get("pack").and_then(Value::as_str) != Some(pack.as_str())
                     || val.get("variant").and_then(Value::as_str) != Some(variant.as_str())
@@ -796,7 +778,7 @@ pub fn verify_data_report_with_root(
         ok: errors.is_empty(),
         blobs_verified: blob_count,
         manifests_verified: manifests.len(),
-        signatures_checked: dynamic_keyset.is_some() || trusted_keys.is_some(),
+        signatures_checked: dynamic_keyset.is_some(),
         errors,
     })
 }
@@ -1165,7 +1147,7 @@ mod tests {
     fn verify_detects_tampered_installer_jar() {
         let dir = tempfile::tempdir().unwrap();
         let kp = crate::crypto::HybridKeyPair::generate(Some("vtest".into())).unwrap();
-        let pk = kp.to_public().unwrap();
+        let _pk = kp.to_public().unwrap();
 
         let good_jar = b"good-installer-jar-bytes";
         let good_sha = hex::encode(Sha256::digest(good_jar));
@@ -1182,18 +1164,18 @@ mod tests {
         };
         let env = crate::crypto::sign_envelope(
             &serde_json::to_vec_pretty(&idx).unwrap(),
-            CTX_INDEX,
+            crate::crypto::CTX_INDEX,
             &[&kp],
         )
         .unwrap();
         atomic_write_json(&dir.path().join("packs/index.json"), &env).unwrap();
 
-        let ok_rep = verify_data_report(dir.path(), Some(&[pk.clone()])).unwrap();
+        let ok_rep = verify_data_report_with_root(dir.path(), None, None, true).unwrap();
         assert!(ok_rep.ok, "expected ok, got: {:?}", ok_rep.errors);
 
         // Tamper with packsync-installer.jar on disk
         fs::write(dir.path().join("packsync-installer.jar"), b"trojanized-jar").unwrap();
-        let bad_rep = verify_data_report(dir.path(), Some(&[pk])).unwrap();
+        let bad_rep = verify_data_report_with_root(dir.path(), None, None, true).unwrap();
         assert!(!bad_rep.ok, "expected verify to fail on tampered installer jar");
         assert!(
             bad_rep.errors.iter().any(|e| e.contains("CORRUPT packsync-installer.jar")),

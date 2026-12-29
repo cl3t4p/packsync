@@ -24,8 +24,6 @@ services:
       PUBLIC_BASE_URL: https://packs.nocturn9x.space
       # Mandatory pinned TUF-lite Root v1 trust anchor (container refuses startup if missing/invalid)
       PACKSYNC_ROOT_KEYS: /config/packsync-root.json
-      # Legacy static operational key fallback (deprecated once /client/keys.json is committed):
-      # PACKSYNC_PUB_KEYS: /config/packsync-keys.json
       OIDC_ISSUER_URL: https://auth.nocturn9x.space/application/o/packsync/
       OIDC_CLIENT_ID: ${OIDC_CLIENT_ID}
       OIDC_CLIENT_SECRET: ${OIDC_CLIENT_SECRET}
@@ -46,8 +44,6 @@ services:
     volumes:
       - ../../data:/data:Z
       - ../../packsync-root.json:/config/packsync-root.json:ro,Z
-      # Legacy fallback mount (optional/deprecated once /client/keys.json is active):
-      # - ../../packsync-keys.json:/config/packsync-keys.json:ro,Z
     read_only: true
     tmpfs:
       - /tmp:noexec,nosuid,size=64m

@@ -303,7 +303,7 @@ def main():
             run([
                 str(SRV), "publish", str(pack_src),
                 "--data", str(data), "--base-url", origin,
-                "--key", str(op1_sk), "--pub", str(op1_pk),
+                "--key", str(op1_sk), "--root-keys", str(pinned_root),
                 "--passphrase-env", "PACKSYNC_TEST_PASS", "--insecure-dev",
             ])
             manifest_url = f"{origin}/packs/demo/full/manifest.json"
@@ -311,7 +311,7 @@ def main():
             # Verify server-side `packsync-srv verify` passes with --root-keys
             run([
                 str(SRV), "verify", "--data", str(data),
-                "--pub", str(op1_pk), "--root-keys", str(pinned_root), "--insecure-dev",
+                "--root-keys", str(pinned_root), "--insecure-dev",
             ])
             print("[PASS] Setup + packsync-srv verify (root chain + keys + release + blobs + manifests)")
 
@@ -398,7 +398,7 @@ def main():
             run([
                 str(SRV), "publish", str(pack_src),
                 "--data", str(data), "--base-url", origin,
-                "--key", str(op1_sk), "--pub", str(op1_pk),
+                "--key", str(op1_sk), "--root-keys", str(pinned_root),
                 "--passphrase-env", "PACKSYNC_TEST_PASS", "--insecure-dev",
             ])
             r = run_agent(BOOT_JAR, dummy_jar, game1, manifest_url, root_path=pinned_root, check=False)
@@ -412,7 +412,7 @@ def main():
             run([
                 str(SRV), "publish", str(pack_src),
                 "--data", str(data), "--base-url", origin,
-                "--key", str(op1_sk), "--pub", str(op1_pk),
+                "--key", str(op1_sk), "--root-keys", str(pinned_root),
                 "--passphrase-env", "PACKSYNC_TEST_PASS", "--insecure-dev",
             ])
             r_ok = run_agent(BOOT_JAR, dummy_jar, game1, manifest_url, root_path=pinned_root)
@@ -757,7 +757,7 @@ def main():
             run([
                 str(SRV), "publish", str(pack_src),
                 "--data", str(data), "--base-url", origin,
-                "--key", str(op1_sk), "--pub", str(op1_pk),
+                "--key", str(op1_sk), "--root-keys", str(pinned_root),
                 "--passphrase-env", "PACKSYNC_TEST_PASS", "--insecure-dev",
             ])
             r = run_agent(BOOT_JAR, dummy_jar, game_chain, manifest_url, root_path=pinned_root)
@@ -774,7 +774,7 @@ def main():
             run([
                 str(SRV), "publish", str(pack_src),
                 "--data", str(data), "--base-url", origin,
-                "--key", str(op1_sk), "--pub", str(op1_pk),
+                "--key", str(op1_sk), "--root-keys", str(pinned_root),
                 "--passphrase-env", "PACKSYNC_TEST_PASS", "--insecure-dev",
             ])
             r = run_agent(BOOT_JAR, dummy_jar, game_chain, manifest_url, root_path=pinned_root)

@@ -78,6 +78,9 @@ packs.nocturn9x.space {
     @mrpack_import {
         path /api/admin/drafts/import-mrpack
     }
+    @admin_binary_download {
+        path /api/admin/download/packsync-srv
+    }
     @admin_events {
         path /api/admin/events
     }
@@ -205,6 +208,17 @@ packs.nocturn9x.space {
                 read_timeout 300s
                 write_timeout 300s
             }
+            header_down -X-Content-Type-Options
+            header_down -X-Frame-Options
+            header_down -Referrer-Policy
+        }
+    }
+
+    # 6b2. Authenticated Admin download of running packsync-srv binary (unbuffered, no re-compression)
+    handle @admin_binary_download {
+        reverse_proxy 127.0.0.1:8080 {
+            flush_interval -1
+            header_up X-Real-IP {remote_host}
             header_down -X-Content-Type-Options
             header_down -X-Frame-Options
             header_down -Referrer-Policy
