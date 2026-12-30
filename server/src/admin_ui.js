@@ -1636,21 +1636,24 @@ function resolveDraftVariantFiles(draft, vn) {
   for (const f of (draft.files || [])) {
     map.set(f.path.toLowerCase(), { ...f, disabled: false });
   }
+  const allExcludes = [];
   for (const v of chain) {
-    const excludes = v.exclude || [];
-    if (excludes.length) {
-      for (const [k, f] of Array.from(map.entries())) {
-        if (excludes.some(pat => globMatchesPath(pat, f.path))) {
-          if (disableExcludedMods && isModJarPath(f.path)) {
-            map.set(k, { ...f, disabled: true });
-          } else {
-            map.delete(k);
-          }
+    for (const pat of (v.exclude || [])) allExcludes.push(pat);
+  }
+  if (allExcludes.length) {
+    for (const [k, f] of Array.from(map.entries())) {
+      if (allExcludes.some(pat => globMatchesPath(pat, f.path))) {
+        if (disableExcludedMods && isModJarPath(f.path)) {
+          map.set(k, { ...f, disabled: true });
+        } else {
+          map.delete(k);
         }
       }
     }
+  }
+  for (const v of chain) {
     for (const ov of (v.overlays || [])) {
-      map.set(ov.path.toLowerCase(), { ...ov, disabled: false });
+      map.set(ov.path.toLowerCase(), { ...ov, disabled: Boolean(ov.disabled) });
     }
   }
   return map;
@@ -1703,6 +1706,8 @@ function computeFileListDiff(oldFiles, newFiles) {
         to: rawAdded[ai].path,
         oldSize: rf.size || 0,
         newSize: rawAdded[ai].size || 0,
+        oldDisabled: Boolean(rf.disabled),
+        newDisabled: Boolean(rawAdded[ai].disabled),
         file: rawAdded[ai],
       });
     }
@@ -1733,6 +1738,8 @@ function computeFileListDiff(oldFiles, newFiles) {
         to: best.path,
         oldSize: r.f.size || 0,
         newSize: best.f.size || 0,
+        oldDisabled: Boolean(r.f.disabled),
+        newDisabled: Boolean(best.f.disabled),
         file: best.f,
       });
     }
@@ -1756,6 +1763,8 @@ function computeFileListDiff(oldFiles, newFiles) {
           to: a.path,
           oldSize: r.f.size || 0,
           newSize: a.f.size || 0,
+          oldDisabled: Boolean(r.f.disabled),
+          newDisabled: Boolean(a.f.disabled),
           file: a.f,
         });
       }
@@ -1763,7 +1772,7 @@ function computeFileListDiff(oldFiles, newFiles) {
   }
 
   replaced.sort((a, b) => a.to.localeCompare(b.to));
-  const added = addMeta.filter(a => !a.matched).map(a => ({ path: a.path, size: a.f.size || 0, file: a.f }))
+  const added = addMeta.filter(a => !a.matched).map(a => ({ path: a.path, size: a.f.size || 0, disabled: Boolean(a.f.disabled), file: a.f }))
     .sort((a, b) => a.path.localeCompare(b.path));
   const removed = remMeta.filter(r => !r.matched).map(r => ({ path: r.path, size: r.f.size || 0, file: r.f }))
     .sort((a, b) => a.path.localeCompare(b.path));
@@ -1844,14 +1853,17 @@ function renderRichFileDiffList(diff, emptyMsg = 'No file changes') {
     const f = splitFilePath(r.from);
     const t = splitFilePath(r.to);
     const sz = (r.oldSize || r.newSize) ? ` <span class="muted">(${fmtBytes(r.oldSize)} &rarr; ${fmtBytes(r.newSize)})</span>` : '';
+    const stateBadge = Boolean(r.oldDisabled) !== Boolean(r.newDisabled)
+      ? ` <span class="pill warn">${r.newDisabled ? 'enabled &rarr; disabled by default' : 'disabled &rarr; enabled by default'}</span>`
+      : (r.newDisabled ? ' <span class="pill warn">disabled by default</span>' : '');
     if (f.dir && f.dir === t.dir) {
-      items.push(`<div class="diff-rep">&#8644; <span class="muted">${esc(f.dir)}</span><span class="diff-old">${esc(f.name)}</span><span class="diff-arrow">&rarr;</span><span class="diff-new">${esc(t.name)}</span>${sz}</div>`);
+      items.push(`<div class="diff-rep">&#8644; <span class="muted">${esc(f.dir)}</span><span class="diff-old">${esc(f.name)}</span><span class="diff-arrow">&rarr;</span><span class="diff-new">${esc(t.name)}</span>${sz}${stateBadge}</div>`);
     } else {
-      items.push(`<div class="diff-rep">&#8644; <span class="diff-old">${esc(r.from)}</span><span class="diff-arrow">&rarr;</span><span class="diff-new">${esc(r.to)}</span>${sz}</div>`);
+      items.push(`<div class="diff-rep">&#8644; <span class="diff-old">${esc(r.from)}</span><span class="diff-arrow">&rarr;</span><span class="diff-new">${esc(r.to)}</span>${sz}${stateBadge}</div>`);
     }
   }
   for (const x of diff.added) {
-    const disBadge = x.disabled ? ' <span class="pill warn">disabled by default</span>' : '';
+    const disBadge = (x.disabled || (x.file && x.file.disabled)) ? ' <span class="pill warn">disabled by default</span>' : '';
     items.push(`<div class="diff-add">+ ${esc(x.path)}${x.size ? ` <span class="muted">(${fmtBytes(x.size)})</span>` : ''}${disBadge}</div>`);
   }
   for (const x of diff.updated) {
@@ -2560,22 +2572,32 @@ function renderVariantChips(vn) {
     return;
   }
 
+  const effectiveMap = resolveDraftVariantFiles(DRAFT, vn);
+  const effStatus = (pl) => {
+    const eff = effectiveMap.get(pl);
+    if (!eff) return 'omitted';
+    return eff.disabled ? 'disabled' : 'enabled';
+  };
+
   const filtered = baseFiles.filter(f => {
     const pl = f.path.toLowerCase();
     if (st.matchedPaths && !st.matchedPaths.has(pl)) return false;
-    if (st.excludedOnly && !exSet.has(pl)) return false;
+    if (st.excludedOnly && !exSet.has(pl) && effStatus(pl) === 'enabled') return false;
     if (st.clientOnly && String(f.environment || '').toLowerCase() !== 'client') return false;
     return true;
   });
 
-  const disEx = Boolean(v.disable_excluded_mods);
   if (meta) {
-    const exFiles = baseFiles.filter(f => exSet.has(f.path.toLowerCase()));
-    const exCount = exFiles.length;
-    const disModCount = disEx ? exFiles.filter(f => isModJarPath(f.path)).length : 0;
-    const suffix = disEx && disModCount
-      ? `${disModCount} disabled by default` + (exCount > disModCount ? `, ${exCount - disModCount} excluded` : '')
-      : `${exCount} excluded`;
+    let disCount = 0;
+    let omCount = 0;
+    for (const f of baseFiles) {
+      const s = effStatus(f.path.toLowerCase());
+      if (s === 'disabled') disCount++;
+      else if (s === 'omitted') omCount++;
+    }
+    const suffix = disCount
+      ? `${disCount} disabled by default` + (omCount ? `, ${omCount} excluded` : '')
+      : `${omCount} excluded`;
     meta.textContent = (st.q || st.excludedOnly || st.clientOnly)
       ? `Showing ${filtered.length} of ${baseFiles.length} (${suffix})`
       : `${baseFiles.length} files (${suffix})`;
@@ -2587,12 +2609,19 @@ function renderVariantChips(vn) {
   }
 
   box.innerHTML = filtered.map(f => {
-    const isEx = exSet.has(f.path.toLowerCase());
-    const asDisabled = isEx && disEx && isModJarPath(f.path);
-    const cls = asDisabled ? 'disabled-default' : (isEx ? 'excluded' : '');
+    const pl = f.path.toLowerCase();
+    const isDirectEx = exSet.has(pl);
+    const status = effStatus(pl);
+    const asDisabled = status === 'disabled';
+    const isOmitted = status === 'omitted';
+    const cls = asDisabled ? 'disabled-default' : (isOmitted ? 'excluded' : '');
     const title = asDisabled
-      ? 'Excluded mod — downloaded as .disabled so players can enable it'
-      : (isEx ? 'Excluded from this variant' : 'Included and enabled in this variant');
+      ? (isDirectEx
+        ? 'Excluded mod — downloaded as .disabled so players can enable it'
+        : 'Disabled by default via exclude glob, parent variant, or disabled overlay')
+      : (isOmitted
+        ? (isDirectEx ? 'Excluded from this variant' : 'Excluded via glob or parent variant')
+        : (isDirectEx ? 'Excluded, but re-enabled by a variant overlay' : 'Included and enabled in this variant'));
     return `<button type="button" class="mod-toggle ${cls}" title="${esc(title)}" data-action="toggle-variant-exclude" data-variant="${esc(vn)}" data-path="${esc(f.path)}">${esc(f.path)}${asDisabled ? '.disabled' : ''}</button>`;
   }).join('');
 }
@@ -2684,7 +2713,7 @@ function renderDraftVariants() {
           </div>
           <div id="ovprog-${esc(vn)}" style="margin-top:0.5rem"></div>
           ${(v.overlays || []).length ? `<div class="chip-wrap" style="margin-top:0.45rem">${v.overlays.map((ov, oi) =>
-            `<span class="pill accent">${esc(ov.path)} (${fmtBytes(ov.size)}) <button type="button" class="pill-x" data-action="remove-variant-overlay" data-variant="${esc(vn)}" data-idx="${oi}">&times;</button></span>`
+            `<span class="pill ${ov.disabled ? 'warn' : 'accent'}">${esc(ov.path)}${ov.disabled ? '.disabled (disabled by default)' : ''} (${fmtBytes(ov.size)}) <button type="button" class="pill-x" data-action="remove-variant-overlay" data-variant="${esc(vn)}" data-idx="${oi}">&times;</button></span>`
           ).join('')}</div>` : ''}
         </div>
       </div>
@@ -2715,6 +2744,7 @@ function removeDraftVariant(vn) {
 
 function setVariantExtends(vn, val) {
   DRAFT.variants[vn].extends = val || null;
+  renderDraftVariants();
   renderDraftDiff();
 }
 
@@ -2729,7 +2759,7 @@ function toggleVariantExclude(vn, path) {
   const i = ex.findIndex(x => x.toLowerCase() === path.toLowerCase());
   if (i >= 0) ex.splice(i, 1);
   else ex.push(path);
-  renderVariantChips(vn);
+  for (const k of Object.keys(DRAFT.variants || {})) renderVariantChips(k);
   renderDraftDiff();
 }
 

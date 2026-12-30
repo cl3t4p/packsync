@@ -453,6 +453,7 @@ mod tests {
                 modrinth_project_id: None,
                 modrinth_version_id: None,
                 environment: Some("client".into()),
+                disabled: false,
             },
             crate::builder::DraftFile {
                 path: "mods/create-1.20.1-0.5.1.jar".into(),
@@ -464,6 +465,7 @@ mod tests {
                 modrinth_project_id: None,
                 modrinth_version_id: None,
                 environment: Some("*".into()),
+                disabled: false,
             },
         ];
         sync_draft_files_fts(&conn, "foggia", &files).unwrap();

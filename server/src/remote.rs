@@ -2094,6 +2094,11 @@ fn prepare_offline_release(
             let next_rev = old_remote.as_ref().map(|m| m.revision + 1).unwrap_or(1);
             let (added, updated, removed) = diff_files(old_remote.as_ref(), &entries);
 
+            if entries.iter().any(|e| e.disabled) && pack.min_client_revision.is_none() {
+                eprintln!(
+                    "  WARNING: [{name}/{vn}] manifest contains disabled-by-default mods (requires packsync-core v2.3.0+); older clients will install them enabled unless min_client_revision is set or clients self-update first"
+                );
+            }
             let payload = ManifestPayload {
                 schema: 2,
                 pack: name.clone(),
