@@ -3818,12 +3818,15 @@ document.addEventListener('click', (e) => {
       DIFF_COLLAPSED = !DIFF_COLLAPSED;
       renderDraftDiff();
       break;
-    case 'open-pack-history':
+    case 'open-pack-history': {
       HIST_STATE.pack = el.dataset.pack;
       HIST_STATE.ref = 'main';
       HIST_STATE.offset = 0;
+      const expBox = document.getElementById('historyExportBox');
+      if (expBox) expBox.innerHTML = '';
       activateTab('history', true);
       break;
+    }
     case 'refresh-history': loadHistoryTab(); break;
     case 'open-create-branch-modal': openCreateBranchModal(el.dataset.from || ''); break;
     case 'submit-create-branch': submitCreateBranch(); break;
@@ -3874,6 +3877,8 @@ document.addEventListener('change', (e) => {
     HIST_STATE.pack = el.value;
     HIST_STATE.ref = 'main';
     HIST_STATE.offset = 0;
+    const expBox = document.getElementById('historyExportBox');
+    if (expBox) expBox.innerHTML = '';
     loadHistoryPackData();
     return;
   }
@@ -4292,7 +4297,7 @@ function renderHistoryLog(log) {
             const matchingHintBranch = isBranchRestore
               ? ((HIST_STATE.refs && HIST_STATE.refs.branches) || []).find(b => !b.is_main && b.name === c.branch_hint)
               : null;
-            const undoRestoreBtn = (c.kind === 'restore' && c.parent_id)
+            const undoRestoreBtn = (c.kind === 'restore' && c.parent_id && !c.parent_unpublished)
               ? (canDirectRestoreBranch
                   ? `<button class="btn sm" data-action="restore-commit-branch" data-branch="${esc(viewingBranch.name)}" data-commit="${esc(c.parent_id)}" title="Undo this restore by restoring parent ${esc(c.parent_id.slice(0, 10))}">Undo Restore</button>`
                   : (isBranchRestore
@@ -4332,7 +4337,7 @@ function renderHistoryLog(log) {
                   <div class="row-inline" style="gap:0.3rem">
                     <button class="btn sm" data-action="inspect-commit" data-commit="${esc(c.commit_id)}">Diff</button>
                     ${!c.unpublished && canDirectRestoreBranch ? `<button class="btn sm primary" data-action="restore-commit-branch" data-branch="${esc(viewingBranch.name)}" data-commit="${esc(c.commit_id)}">Restore on Branch</button>` : ''}
-                    ${!c.unpublished && !canDirectRestoreBranch ? `<button class="btn sm primary" data-action="restore-commit-live" data-commit="${esc(c.commit_id)}" data-label="${esc(restoreTargetLabel)}" ${bs.missing_local > 0 ? 'disabled title="Local blobs pruned; click Edit to partially recover in Pack Builder"' : ''}>Restore Live</button>` : ''}
+                    ${!c.unpublished && !canDirectRestoreBranch ? `<button class="btn sm primary" data-action="restore-commit-live" data-commit="${esc(c.commit_id)}" data-label="${esc(restoreTargetLabel)}" ${bs.missing_local > 0 ? 'disabled title="Local blobs pruned; click Builder to partially recover in Pack Builder"' : ''}>Restore Live</button>` : ''}
                     ${undoRestoreBtn}
                     ${!c.unpublished ? `<button class="btn sm" data-action="checkout-commit-draft" data-commit="${esc(c.commit_id)}" title="Load snapshot into Pack Builder">Builder</button>` : ''}
                     <button class="btn sm" data-action="open-create-branch-modal" data-from="${esc(c.commit_id)}" title="Create a new branch starting at this commit">Branch</button>
@@ -4511,9 +4516,17 @@ async function checkoutCommitToBuilder(commitId) {
       body: JSON.stringify({ target: commitId, save_draft: true }),
     });
     closeHistoryModal();
-    await initBuilder();
-    await loadDraft(res.draft.name);
+    DRAFT = res.draft;
+    if (!DRAFT.variants || !Object.keys(DRAFT.variants).length) {
+      DRAFT.variants = { full: { extends: null, exclude: [], overlays: [], clean: null } };
+    }
+    SAVED_DRAFT_SNAPSHOT = cloneDraft(DRAFT);
+    DIFF_COMPARE_MODE = 'auto';
+    document.getElementById('builderExportBox').innerHTML = '';
+    const rn = document.getElementById('builderRemoteNotice'); if (rn) rn.innerHTML = '';
     activateTab('builder', true);
+    renderDraft();
+    fetchLiveDraftSnapshot(DRAFT.name, false);
     if (res.missing_blobs && res.missing_blobs.length) {
       toast(`Loaded ${res.commit.short_id} (${res.missing_blobs.length} pruned local blob(s) need re-upload or removal)`, 'err');
     } else {
@@ -4593,7 +4606,9 @@ async function runDiffInModal() {
 
 function openPublishVariantModal(branch) {
   if (!HIST_STATE.pack || !branch) return;
-  const suggested = branch.toLowerCase().replace(/[^a-z0-9_-]+/g, '-').replace(/-+/g, '-').replace(/^[^a-z0-9]+|[^a-z0-9]+$/g, '') || 'beta';
+  const WIN_RESERVED = new Set(['con', 'prn', 'aux', 'nul', 'com1', 'com2', 'com3', 'com4', 'com5', 'com6', 'com7', 'com8', 'com9', 'lpt1', 'lpt2', 'lpt3', 'lpt4', 'lpt5', 'lpt6', 'lpt7', 'lpt8', 'lpt9']);
+  let suggested = branch.toLowerCase().replace(/[^a-z0-9_-]+/g, '-').replace(/-+/g, '-').replace(/^[^a-z0-9]+|[^a-z0-9]+$/g, '').slice(0, 48).replace(/[^a-z0-9]+$/, '');
+  if (!suggested || WIN_RESERVED.has(suggested)) suggested = 'branch';
   showHistoryModal(`Publish Branch '${branch}' as Live Variant`, `
     <p class="muted" style="margin-top:0">
       Generates an offline-signable <code>.psunsigned</code> proposal adding or updating a single live variant on <code>${esc(HIST_STATE.pack)}</code>
@@ -4686,6 +4701,10 @@ async function submitMerge(strategy) {
       headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': (ME && ME.csrf_token) || '' },
       body: JSON.stringify(payload),
     });
+    if (resp.status === 401) {
+      location.href = '/auth/login';
+      throw new Error('Authentication required');
+    }
     const data = await resp.json().catch(() => ({}));
     if (resp.status === 409 && Array.isArray(data.conflicts)) {
       confBox.innerHTML = `

@@ -1,5 +1,5 @@
 use crate::crypto::{
-    CTX_INDEX, CTX_MANIFEST, HybridKeyPair, HybridPublicKey, SignedEnvelope, sign_envelope,
+    CTX_INDEX, CTX_MANIFEST, CTX_VERSION_META, HybridKeyPair, HybridPublicKey, SignedEnvelope, sign_envelope,
     verify_envelope, verify_envelope_for_key,
 };
 use crate::external::resolve_external_urls;
@@ -47,7 +47,7 @@ pub struct BundleMeta {
     #[serde(default)]
     pub removed_packs: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub version_meta: Option<crate::versioning::VersionCommitMeta>,
+    pub version_meta_envelope: Option<SignedEnvelope>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -68,7 +68,7 @@ pub struct PublishCommitRequest {
     #[serde(default)]
     pub removed_packs: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub version_meta: Option<crate::versioning::VersionCommitMeta>,
+    pub version_meta_envelope: Option<SignedEnvelope>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -112,6 +112,7 @@ const MAX_TOTAL_UNCOMPRESSED_BYTES: u64 = 2 * 1024 * 1024 * 1024; // 2 GiB total
 
 struct VerifiedBundle {
     meta: BundleMeta,
+    verified_version_meta: Option<crate::versioning::VersionCommitMeta>,
     index_envelope: SignedEnvelope,
     index_payload: IndexPayload,
     index_key_id: String,
@@ -543,6 +544,35 @@ impl<'a> TrustPolicy<'a> {
         }
     }
 
+    fn verify_version_meta_with_signers(
+        &self,
+        env: &SignedEnvelope,
+        required_key_ids: Option<&[String]>,
+    ) -> Result<(Vec<u8>, String, Vec<String>), String> {
+        match self {
+            TrustPolicy::Dynamic(ks) => {
+                ks.verify_version_meta_envelope_with_signers(env, required_key_ids)
+            }
+            TrustPolicy::Static(keys) => match required_key_ids {
+                None => {
+                    let (bytes, kid) = verify_envelope_for_key(env, CTX_VERSION_META, keys, None)?;
+                    Ok((bytes, kid.clone(), vec![kid]))
+                }
+                Some([single]) => {
+                    let (bytes, kid) =
+                        verify_envelope_for_key(env, CTX_VERSION_META, keys, Some(single.as_str()))?;
+                    Ok((bytes, kid.clone(), vec![kid]))
+                }
+                Some(many) => {
+                    let (bytes, signers) =
+                        crate::crypto::verify_envelope_threshold(env, CTX_VERSION_META, keys, 1)?;
+                    let kid = crate::client_trust::enforce_required_signer(&signers, Some(many))?;
+                    Ok((bytes, kid, signers))
+                }
+            },
+        }
+    }
+
     fn verify_index_pack_scope(
         &self,
         verified_signers: &[String],
@@ -666,6 +696,20 @@ fn verify_bundle_reader<R: Read + Seek>(
         ));
     }
     policy.verify_index_pack_scope(&index_signers, old_index.as_ref(), &index_payload)?;
+
+    let verified_version_meta = if let Some(ref vm_env) = meta.version_meta_envelope {
+        let (vm_bytes, _vm_kid, vm_signers) = policy
+            .verify_version_meta_with_signers(vm_env, required_key_ids)
+            .map_err(|e| format!("bundle version_meta_envelope signature INVALID: {e}"))?;
+        policy.verify_index_pack_scope(&vm_signers, old_index.as_ref(), &index_payload)?;
+        Some(crate::versioning::parse_verified_version_meta(
+            &vm_bytes,
+            &idx_bytes,
+            index_payload.revision,
+        )?)
+    } else {
+        None
+    };
 
     // 2. Scan all entries in the zip strictly (bounded decompression; stream-hash blobs without buffering in RAM)
     let mut total_uncompressed: u64 = (meta_bytes.len() + idx_raw.len()) as u64;
@@ -1052,6 +1096,7 @@ fn verify_bundle_reader<R: Read + Seek>(
 
     Ok(VerifiedBundle {
         meta,
+        verified_version_meta,
         index_envelope,
         index_payload,
         index_key_id,
@@ -1238,6 +1283,15 @@ fn apply_bundle_reader<R: Read + Seek>(
     for sha in &verified.draft_blobs_to_promote {
         promote_draft_blob(data_dir, sha)?;
     }
+    {
+        let mut present_now: Vec<String> = verified
+            .blob_entries
+            .iter()
+            .map(|(sha, _)| sha.clone())
+            .collect();
+        present_now.extend(verified.draft_blobs_to_promote.iter().cloned());
+        crate::versioning::clear_pruned_flag_for_blobs(data_dir, &present_now);
+    }
 
     // 2. Stream cryptographically verified auxiliary files (launcher bundles & installer jar) without buffering in RAM
     for (rel, zip_name, expected_sha) in &verified.aux_entries {
@@ -1284,6 +1338,9 @@ fn apply_bundle_reader<R: Read + Seek>(
             .map_err(|e| format!("atomic rename aux to {}: {}", dest.display(), e.error))?;
         fsync_dir(parent)?;
     }
+
+    // Ensure any pre-existing live packs are seeded into version history BEFORE overwriting manifests/index
+    let _ = crate::versioning::ensure_live_packs_seeded(data_dir);
 
     // 3. Write signed manifests atomically
     let mut key_ids: BTreeSet<String> = BTreeSet::new();
@@ -1401,14 +1458,13 @@ fn apply_bundle_reader<R: Read + Seek>(
             .filter(|p| !removed_packs_all.contains(p.as_str()))
             .collect();
         let single_pack_meta = if published_packs.len() == 1 && removed_packs_all.is_empty() {
-            verified.meta.version_meta.as_ref()
+            verified.verified_version_meta.as_ref()
         } else {
             None
         };
         let single_unpub_msg = if removed_packs_all.len() == 1 && published_packs.is_empty() {
             verified
-                .meta
-                .version_meta
+                .verified_version_meta
                 .as_ref()
                 .and_then(|m| m.message.as_deref())
         } else {
@@ -1624,6 +1680,20 @@ pub fn apply_commit_request_with_policy(
     }
     policy.verify_index_pack_scope(&index_signers, old_index.as_ref(), &index_payload)?;
 
+    let verified_version_meta = if let Some(ref vm_env) = req.version_meta_envelope {
+        let (vm_bytes, _vm_kid, vm_signers) = policy
+            .verify_version_meta_with_signers(vm_env, required_key_ids)
+            .map_err(|e| format!("version_meta_envelope signature INVALID: {e}"))?;
+        policy.verify_index_pack_scope(&vm_signers, old_index.as_ref(), &index_payload)?;
+        Some(crate::versioning::parse_verified_version_meta(
+            &vm_bytes,
+            &idx_bytes,
+            index_payload.revision,
+        )?)
+    } else {
+        None
+    };
+
     // 2. Verify all manifests + confirm all referenced local blobs ALREADY exist on disk
     let mut verified_manifests = Vec::with_capacity(req.manifests.len());
     let mut variant_previews = Vec::with_capacity(req.manifests.len());
@@ -1777,9 +1847,16 @@ pub fn apply_commit_request_with_policy(
         }
     }
 
+    // Ensure any pre-existing live packs are seeded into version history BEFORE overwriting manifests/index
+    let _ = crate::versioning::ensure_live_packs_seeded(data_dir);
+
     // 4. Promote staged/draft blobs, commit manifests & index.json atomically BEFORE pruning removals/stale aux
     for sha in &draft_blobs_to_promote {
         promote_draft_blob(data_dir, sha)?;
+    }
+    if !draft_blobs_to_promote.is_empty() {
+        let promoted_list: Vec<String> = draft_blobs_to_promote.iter().cloned().collect();
+        crate::versioning::clear_pruned_flag_for_blobs(data_dir, &promoted_list);
     }
     for (pack, variant, env) in &verified_manifests {
         atomic_write_json(&packs_dir.join(pack).join(variant).join("manifest.json"), env)?;
@@ -1877,12 +1954,12 @@ pub fn apply_commit_request_with_policy(
             .filter(|p| !removed_packs_all.contains(p.as_str()))
             .collect();
         let single_pack_meta = if published_packs.len() == 1 && removed_packs_all.is_empty() {
-            req.version_meta.as_ref()
+            verified_version_meta.as_ref()
         } else {
             None
         };
         let single_unpub_msg = if removed_packs_all.len() == 1 && published_packs.is_empty() {
-            req.version_meta
+            verified_version_meta
                 .as_ref()
                 .and_then(|m| m.message.as_deref())
         } else {
@@ -2453,7 +2530,7 @@ pub fn run_bundle(opts: BundleOptions<'_>) -> Result<(), String> {
         created_at: Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true),
         removed_variants: prep.removed_variants,
         removed_packs: Vec::new(),
-        version_meta: None,
+        version_meta_envelope: None,
     };
 
     let mut zw = ZipWriter::new(
@@ -2554,7 +2631,7 @@ pub fn run_bundle_unpublish(
         created_at: Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true),
         removed_variants: Vec::new(),
         removed_packs: vec![pack_name.to_string()],
-        version_meta: None,
+        version_meta_envelope: None,
     };
 
     let mut zw = ZipWriter::new(
@@ -2668,7 +2745,7 @@ pub fn run_push(opts: PushOptions<'_>) -> Result<(), String> {
             .collect(),
         removed_variants: prep.removed_variants,
         removed_packs: Vec::new(),
-        version_meta: None,
+        version_meta_envelope: None,
     };
 
     let commit_url = format!("{}/api/admin/publish", server_url.trim_end_matches('/'));
@@ -2718,7 +2795,7 @@ pub fn run_push_unpublish(
         manifests: Vec::new(),
         removed_variants: Vec::new(),
         removed_packs: vec![pack_name.to_string()],
-        version_meta: None,
+        version_meta_envelope: None,
     };
     let commit_url = format!("{srv}/api/admin/publish");
     let mut resp = agent
@@ -2822,7 +2899,7 @@ mod tests {
             created_at: now,
             removed_variants: vec![],
             removed_packs,
-            version_meta: None,
+            version_meta_envelope: None,
         };
 
         let mut cur = Cursor::new(Vec::new());
@@ -2950,7 +3027,7 @@ mod tests {
             created_at: now,
             removed_variants: vec![],
             removed_packs: vec![],
-            version_meta: None,
+            version_meta_envelope: None,
         };
         let mut cur = Cursor::new(Vec::new());
         {
@@ -2993,7 +3070,7 @@ mod tests {
             manifests: vec![],
             removed_variants: vec![],
             removed_packs: vec![],
-            version_meta: None,
+            version_meta_envelope: None,
         };
         apply_commit_request(req, dir.path(), &[pk], None, "alice", "test", false).unwrap();
         assert!(
@@ -3081,7 +3158,7 @@ mod tests {
             }],
             removed_variants: vec![],
             removed_packs: vec![],
-            version_meta: None,
+            version_meta_envelope: None,
         };
         apply_commit_request(req, dir.path(), &[pk], None, "alice", "test", false).unwrap();
         assert!(!mr.exists(), "stale pack.mrpack should be pruned");

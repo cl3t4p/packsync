@@ -379,11 +379,19 @@ pub fn run_publish(opts: PublishOptions<'_>) -> Result<(), String> {
         .collect();
 
     let mut file_hashes: HashMap<PathBuf, (String, u64)> = HashMap::new();
+    let mut ingested_shas: Vec<String> = Vec::new();
     for (p, hs) in local_results? {
+        if !opts.dry_run {
+            ingested_shas.push(hs.0.clone());
+        }
         file_hashes.insert(p, hs);
     }
     for (p, hs) in ext_results? {
         file_hashes.insert(p, hs);
+    }
+    if !opts.dry_run {
+        crate::versioning::clear_pruned_flag_for_blobs(&opts.data_dir, &ingested_shas);
+        let _ = crate::versioning::ensure_live_packs_seeded(&opts.data_dir);
     }
 
     // 3. Build, sign, and atomically write manifests (all blobs are already safely on disk!)
@@ -404,6 +412,8 @@ pub fn run_publish(opts: PublishOptions<'_>) -> Result<(), String> {
             eprintln!("  WARNING: {w}");
         }
 
+        let hist_revs =
+            crate::versioning::max_historical_variant_revisions_from_dir(&opts.data_dir, name)?;
         let mut var_infos = BTreeMap::new();
         let mut audit_variants = serde_json::Map::new();
 
@@ -427,7 +437,10 @@ pub fn run_publish(opts: PublishOptions<'_>) -> Result<(), String> {
 
             let mf_path = pdir.join(vn).join("manifest.json");
             let old = read_verified_existing_manifest(&mf_path, name, vn, &verify_keys)?;
-            let next_rev = old.as_ref().map(|m| m.revision + 1).unwrap_or(1);
+            let next_rev = match old.as_ref() {
+                Some(m) => m.revision + 1,
+                None => hist_revs.get(vn).copied().unwrap_or(0) + 1,
+            };
             let (added, updated, removed) = diff_files(old.as_ref(), &entries);
 
             let payload = ManifestPayload {
@@ -677,6 +690,7 @@ pub fn run_resign(
         _ => signers.iter().filter_map(|s| s.to_public().ok()).collect(),
     };
     let _lock = PublishLock::acquire(data_dir)?;
+    let _ = crate::versioning::ensure_live_packs_seeded(data_dir);
     let key_ids: Vec<String> = signers.iter().map(|s| s.key_id.clone()).collect();
     let (generated, new_expires) = iso_now_plus_days(expires_days)?;
 
@@ -747,11 +761,13 @@ pub fn run_resign(
         println!("  re-signed packs/index.json -> rev {}", idx.revision);
     }
 
+    let actor = current_user();
+    let first_kid = key_ids.first().cloned();
     append_audit_log(
         data_dir,
         &AuditLogEntry {
             timestamp: Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true),
-            user: current_user(),
+            user: actor.clone(),
             action: "resign".to_string(),
             key_ids,
             details: json!({
@@ -760,6 +776,23 @@ pub fn run_resign(
             }),
         },
     )?;
+    let resigned_packs: std::collections::BTreeSet<String> =
+        resigned_meta.keys().map(|(p, _)| p.clone()).collect();
+    for pack_name in resigned_packs {
+        let meta = crate::versioning::VersionCommitMeta {
+            message: Some("Re-sign live manifests".to_string()),
+            ..Default::default()
+        };
+        if let Err(e) = crate::versioning::record_live_publish_commit(
+            data_dir,
+            &pack_name,
+            &actor,
+            first_kid.as_deref(),
+            Some(&meta),
+        ) {
+            eprintln!("WARNING: failed to record resign history for pack '{pack_name}': {e}");
+        }
+    }
     Ok(())
 }
 
@@ -782,6 +815,8 @@ pub fn run_unpublish(
     let index_path = packs_dir.join("index.json");
     let verify_keys = build_verify_keys(signers, trusted_keys);
     let existing_idx = read_verified_existing_index(&index_path, &verify_keys)?;
+    // Seed pre-unpublish live state into version history BEFORE removing packs/<pack>
+    let _ = crate::versioning::ensure_live_packs_seeded(data_dir);
 
     fs::remove_dir_all(&target)
         .map_err(|e| format!("remove {}: {e}", target.display()))?;

@@ -11,7 +11,7 @@ use crate::remote::{
     PublishCommitRequest, TrustPolicy, apply_commit_request_with_policy,
     apply_psbundle_file_with_policy, preview_psbundle_file_with_policy,
 };
-use crate::storage::{AuditLogEntry, DRAFT_BLOBS_DIR, append_audit_log, decode_envelope_payload, dir_total_bytes, fsync_dir, gc_data_report_with_retention};
+use crate::storage::{AuditLogEntry, DRAFT_BLOBS_DIR, PublishLock, append_audit_log, decode_envelope_payload, dir_total_bytes, fsync_dir, gc_data_report_with_retention};
 use crate::versioning::{self, HistoryRetentionPolicy, MergeStrategy};
 use crate::validate::{SHA256_RE, is_valid_pack_name, is_valid_variant_name};
 use axum::{
@@ -1759,6 +1759,8 @@ async fn api_blob_put(
 
     let tmp_path = streamed.file.0.clone();
     let q_lock = Arc::clone(&st.draft_quota_lock);
+    let data_dir_clear = st.data_dir.clone();
+    let sha_clear = sha.clone();
     let res = tokio::task::spawn_blocking(move || -> Result<(), (StatusCode, String)> {
         let _keep = streamed;
         let _ql = q_lock
@@ -1785,6 +1787,7 @@ async fn api_blob_put(
                 }
             }
         }
+        versioning::clear_pruned_flag_for_blobs(&data_dir_clear, &[sha_clear]);
         Ok(())
     })
     .await;
@@ -2842,10 +2845,12 @@ async fn api_draft_put(
     if draft.name != name {
         draft.name = name;
     }
+    let data_dir = st.data_dir.clone();
     let user = ident.user.clone();
     let actor = ident.user;
     let insecure_dev = st.insecure_dev;
     let res = tokio::task::spawn_blocking(move || {
+        let _lock = PublishLock::acquire(&data_dir)?;
         auth.with_db(|c| builder::save_draft_with_mode(c, &draft, &user, insecure_dev))?;
         Ok::<DraftPack, String>(draft)
     })
@@ -2899,6 +2904,8 @@ async fn api_draft_import(
     let actor = ident.user;
     let insecure_dev = st.insecure_dev;
     let res = tokio::task::spawn_blocking(move || -> Result<DraftPack, (StatusCode, String)> {
+        let _lock = PublishLock::acquire(&data_dir)
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
         let draft = builder::import_live_pack_to_draft(&data_dir, &pack)
             .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
         auth.with_db(|c| builder::save_draft_with_mode(c, &draft, &user, insecure_dev))
@@ -2985,8 +2992,10 @@ async fn api_draft_upload_file(
                 format!("Staging storage quota exceeded ({max_draft_bytes} bytes); run GC to free space"),
             ));
         }
-        builder::ingest_custom_draft_file_from_path(&data_dir, &q.path, &streamed.file.0, sha256, size)
-            .map_err(|e| (StatusCode::BAD_REQUEST, e))
+        let df = builder::ingest_custom_draft_file_from_path(&data_dir, &q.path, &streamed.file.0, sha256, size)
+            .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+        versioning::clear_pruned_flag_for_blobs(&data_dir, &[df.sha256.clone()]);
+        Ok(df)
     })
     .await;
     match res {
@@ -3084,6 +3093,21 @@ async fn api_draft_import_mrpack(
             if cancel_worker.load(std::sync::atomic::Ordering::Acquire) || tx.is_closed() {
                 return;
             }
+            let _lock = match PublishLock::acquire(&data_dir) {
+                Ok(l) => l,
+                Err(e) => {
+                    send_json(json!({ "type": "error", "error": e }));
+                    return;
+                }
+            };
+            let local_shas: Vec<String> = imported
+                .draft
+                .files
+                .iter()
+                .filter(|f| f.url.as_deref().map(str::is_empty).unwrap_or(true))
+                .map(|f| f.sha256.clone())
+                .collect();
+            versioning::clear_pruned_flag_for_blobs(&data_dir, &local_shas);
             if let Err(e) = auth.with_db(|c| {
                 builder::save_draft_with_mode(c, &imported.draft, &user, insecure_dev)
             }) {
@@ -3157,6 +3181,16 @@ async fn api_draft_import_mrpack(
             };
             (status, e)
         })?;
+        let _lock = PublishLock::acquire(&data_dir)
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+        let local_shas: Vec<String> = imported
+            .draft
+            .files
+            .iter()
+            .filter(|f| f.url.as_deref().map(str::is_empty).unwrap_or(true))
+            .map(|f| f.sha256.clone())
+            .collect();
+        versioning::clear_pruned_flag_for_blobs(&data_dir, &local_shas);
         auth.with_db(|c| builder::save_draft_with_mode(c, &imported.draft, &user, insecure_dev))
             .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
         Ok(imported)
@@ -3584,6 +3618,7 @@ async fn api_history_branch_create(
     let user = ident.user.clone();
     let pack_ev = pack.clone();
     let res = tokio::task::spawn_blocking(move || {
+        let _lock = PublishLock::acquire(&data_dir)?;
         auth.with_db(|c| {
             versioning::create_branch(c, &data_dir, &pack, &req.name, req.from.as_deref(), &user)
         })
@@ -3620,9 +3655,11 @@ async fn api_history_branch_delete(
     AxumPath((pack, branch)): AxumPath<(String, String)>,
 ) -> Response {
     let client_ip = st.client_ip(&headers, Some(peer.ip())).to_string();
+    let data_dir = st.data_dir.clone();
     let pack_ev = pack.clone();
     let br_ev = branch.clone();
     let res = tokio::task::spawn_blocking(move || {
+        let _lock = PublishLock::acquire(&data_dir)?;
         auth.with_db(|c| versioning::delete_branch(c, &pack, &branch))
     })
     .await;
@@ -3669,6 +3706,7 @@ async fn api_history_tag_create(
     let user = ident.user.clone();
     let pack_ev = pack.clone();
     let res = tokio::task::spawn_blocking(move || {
+        let _lock = PublishLock::acquire(&data_dir)?;
         auth.with_db(|c| versioning::create_tag(c, &data_dir, &pack, &req.name, &req.target, &user))
     })
     .await;
@@ -3703,9 +3741,11 @@ async fn api_history_tag_delete(
     AxumPath((pack, tag)): AxumPath<(String, String)>,
 ) -> Response {
     let client_ip = st.client_ip(&headers, Some(peer.ip())).to_string();
+    let data_dir = st.data_dir.clone();
     let pack_ev = pack.clone();
     let tag_ev = tag.clone();
     let res = tokio::task::spawn_blocking(move || {
+        let _lock = PublishLock::acquire(&data_dir)?;
         auth.with_db(|c| versioning::delete_tag(c, &pack, &tag))
     })
     .await;
@@ -3743,13 +3783,18 @@ async fn api_history_commit_pin(
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
     Extension((auth, ident)): Extension<(Arc<AuthManager>, AuthIdentity)>,
-    AxumPath((pack, rev)): AxumPath<(String, String)>,
+    AxumPath((pack, rev_tail)): AxumPath<(String, String)>,
     Json(req): Json<PinCommitReq>,
 ) -> Response {
+    let Some(rev) = rev_tail.strip_suffix("/pin") else {
+        return json_error(StatusCode::NOT_FOUND, "Not Found");
+    };
+    let rev = rev.to_string();
     let client_ip = st.client_ip(&headers, Some(peer.ip())).to_string();
     let data_dir = st.data_dir.clone();
     let pack_ev = pack.clone();
     let res = tokio::task::spawn_blocking(move || {
+        let _lock = PublishLock::acquire(&data_dir)?;
         auth.with_db(|c| versioning::set_commit_pinned(c, &data_dir, &pack, &rev, req.pinned))
     })
     .await;
@@ -3805,6 +3850,7 @@ async fn api_history_commit(
     let br_ev = req.branch.clone();
     let insecure_dev = st.insecure_dev;
     let res = tokio::task::spawn_blocking(move || {
+        let _lock = PublishLock::acquire(&data_dir)?;
         auth.with_db(|c| {
             let draft = match req.draft {
                 Some(d) => d,
@@ -3877,7 +3923,9 @@ async fn api_history_restore_branch(
     let user = ident.user.clone();
     let pack_ev = pack.clone();
     let br_ev = req.branch.clone();
+    let insecure_dev = st.insecure_dev;
     let res = tokio::task::spawn_blocking(move || {
+        let _lock = PublishLock::acquire(&data_dir)?;
         auth.with_db(|c| {
             versioning::restore_branch(
                 c,
@@ -3888,6 +3936,7 @@ async fn api_history_restore_branch(
                 &user,
                 req.message.as_deref(),
                 req.allow_partial,
+                insecure_dev,
             )
         })
     })
@@ -3951,6 +4000,7 @@ async fn api_history_merge_branch(
     let dst_ev = req.target_branch.clone();
     let insecure_dev = st.insecure_dev;
     let res = tokio::task::spawn_blocking(move || {
+        let _lock = PublishLock::acquire(&data_dir)?;
         auth.with_db(|c| {
             versioning::merge_into_branch(
                 c,
@@ -4021,23 +4071,39 @@ async fn api_history_checkout_draft(
     let insecure_dev = st.insecure_dev;
     let pack_ev = pack.clone();
     let res = tokio::task::spawn_blocking(move || {
-        auth.with_db(|c| {
-            let det = versioning::get_commit_detail(
-                c,
-                &data_dir,
-                &pack,
-                &req.target,
-                HistoryRetentionPolicy::from_env(),
-            )?;
-            if det.snapshot.unpublished {
-                return Err("Cannot load an unpublish tombstone commit into Pack Builder".into());
-            }
-            let draft = det.snapshot.draft;
-            if req.save_draft {
+        ensure_seeded_if_needed(&auth, &data_dir);
+        if req.save_draft {
+            let _lock = PublishLock::acquire(&data_dir)?;
+            auth.with_db(|c| {
+                let det = versioning::get_commit_detail(
+                    c,
+                    &data_dir,
+                    &pack,
+                    &req.target,
+                    HistoryRetentionPolicy::from_env(),
+                )?;
+                if det.snapshot.unpublished {
+                    return Err("Cannot load an unpublish tombstone commit into Pack Builder".into());
+                }
+                let draft = det.snapshot.draft;
                 builder::save_draft_with_mode(c, &draft, &user, insecure_dev)?;
-            }
-            Ok((draft, det.commit, det.missing_blobs))
-        })
+                Ok((draft, det.commit, det.missing_blobs))
+            })
+        } else {
+            auth.with_read_db(|c| {
+                let det = versioning::get_commit_detail(
+                    c,
+                    &data_dir,
+                    &pack,
+                    &req.target,
+                    HistoryRetentionPolicy::from_env(),
+                )?;
+                if det.snapshot.unpublished {
+                    return Err("Cannot load an unpublish tombstone commit into Pack Builder".into());
+                }
+                Ok((det.snapshot.draft, det.commit, det.missing_blobs))
+            })
+        }
     })
     .await;
     match res {
@@ -4081,7 +4147,8 @@ async fn api_history_export_restore(
     let user = ident.user;
     let insecure_dev = st.insecure_dev;
     let res = tokio::task::spawn_blocking(move || {
-        auth.with_db(|c| {
+        ensure_seeded_if_needed(&auth, &data_dir);
+        auth.with_read_db(|c| {
             versioning::export_unsigned_restore(
                 c,
                 &data_dir,
@@ -4128,7 +4195,8 @@ async fn api_history_export_merge(
     let user = ident.user;
     let insecure_dev = st.insecure_dev;
     let res = tokio::task::spawn_blocking(move || {
-        auth.with_db(|c| {
+        ensure_seeded_if_needed(&auth, &data_dir);
+        auth.with_read_db(|c| {
             versioning::export_unsigned_publish_branch_to_main(
                 c,
                 &data_dir,
@@ -4180,7 +4248,8 @@ async fn api_history_export_variant(
     let user = ident.user;
     let insecure_dev = st.insecure_dev;
     let res = tokio::task::spawn_blocking(move || {
-        auth.with_db(|c| {
+        ensure_seeded_if_needed(&auth, &data_dir);
+        auth.with_read_db(|c| {
             versioning::export_unsigned_branch_as_variant(
                 c,
                 &data_dir,
@@ -4357,8 +4426,7 @@ pub fn run_serve(cfg: ServeConfig) -> Result<(), String> {
             .route("/api/admin/history", get(api_history_packs))
             .route("/api/admin/history/{pack}/refs", get(api_history_refs))
             .route("/api/admin/history/{pack}/log", get(api_history_log))
-            .route("/api/admin/history/{pack}/commits/{rev}", get(api_history_commit_detail))
-            .route("/api/admin/history/{pack}/commits/{rev}/pin", post(api_history_commit_pin))
+            .route("/api/admin/history/{pack}/commits/{*rev}", get(api_history_commit_detail).post(api_history_commit_pin))
             .route("/api/admin/history/{pack}/diff", get(api_history_diff))
             .route("/api/admin/history/{pack}/branches", post(api_history_branch_create))
             .route("/api/admin/history/{pack}/branches/{*branch}", delete(api_history_branch_delete))

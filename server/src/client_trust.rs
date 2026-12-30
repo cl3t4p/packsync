@@ -1,6 +1,6 @@
 use crate::builder::sanitize_terminal_str;
 use crate::crypto::{
-    CTX_CLIENT, CTX_INDEX, CTX_KEYS, CTX_MANIFEST, CTX_ROOT, ENVELOPE_FORMAT, HybridKeyPair,
+    CTX_CLIENT, CTX_INDEX, CTX_KEYS, CTX_MANIFEST, CTX_ROOT, CTX_VERSION_META, ENVELOPE_FORMAT, HybridKeyPair,
     HybridPublicKey, MAX_SIGNATURES_PER_ENVELOPE, PublicKeyEntry, SignedEnvelope,
     append_signature, parse_public_keys_json, sign_envelope, verify_envelope_threshold,
 };
@@ -298,6 +298,23 @@ impl VerifiedKeyset {
         let (bytes, signers) = verify_envelope_threshold(
             env,
             CTX_INDEX,
+            &allowed,
+            self.payload.thresholds.index,
+        )?;
+        let primary = enforce_required_signer(&signers, required_key_ids)?;
+        Ok((bytes, primary, signers))
+    }
+
+    pub fn verify_version_meta_envelope_with_signers(
+        &self,
+        env: &SignedEnvelope,
+        required_key_ids: Option<&[String]>,
+    ) -> Result<(Vec<u8>, String, Vec<String>), String> {
+        self.check_not_expired()?;
+        let allowed = self.keys_for_role("index");
+        let (bytes, signers) = verify_envelope_threshold(
+            env,
+            CTX_VERSION_META,
             &allowed,
             self.payload.thresholds.index,
         )?;

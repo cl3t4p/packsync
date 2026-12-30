@@ -295,7 +295,7 @@ def main():
             csrf=csrf, expected=200,
         )
         assert exp_var2["proposal"]["manifests"][0]["payload"]["revision"] == 2, exp_var2
-        sign_and_push_proposal(exp_var2["proposal"], "beta-variant-rev2.psunsigned", allow_index_changes=True)
+        sign_and_push_proposal(exp_var2["proposal"], "beta-variant-rev2.psunsigned")
         # Unmodified Java client that already synced rev 1 MUST sync re-published rev 2 with zero anti-rollback error!
         sync_java(f"{base}/packs/foggia/beta/manifest.json", game_beta, pinned_root)
 
@@ -335,6 +335,19 @@ def main():
         )
         sign_and_push_proposal(exp_rem_feat["proposal"], "remove-feat.psunsigned")
         api_json(op, "DELETE", f"{base}/api/admin/history/foggia/branches/feat", csrf=csrf, expected=200)
+
+        # Slash-containing branch names work on GET /commits/{*rev}, POST /commits/{*rev}/pin, and DELETE /branches/{*branch}
+        api_json(op, "POST", f"{base}/api/admin/history/foggia/branches",
+                 {"name": "feature/create-6.0", "from": "main"}, csrf=csrf, expected=200)
+        _, slash_det = api_json(op, "GET", f"{base}/api/admin/history/foggia/commits/feature/create-6.0", expected=200)
+        assert slash_det["commit"]["pack"] == "foggia"
+        _, slash_pin = api_json(op, "POST", f"{base}/api/admin/history/foggia/commits/feature/create-6.0/pin",
+                                {"pinned": True}, csrf=csrf, expected=200)
+        assert slash_pin["pinned"] is True
+        api_json(op, "POST", f"{base}/api/admin/history/foggia/commits/feature/create-6.0/pin",
+                 {"pinned": False}, csrf=csrf, expected=200)
+        api_json(op, "DELETE", f"{base}/api/admin/history/foggia/branches/feature/create-6.0",
+                 csrf=csrf, expected=200)
 
         # Reserved ref names & branch/tag collisions rejected cleanly
         api_json(op, "POST", f"{base}/api/admin/history/foggia/branches",

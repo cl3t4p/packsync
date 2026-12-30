@@ -1,6 +1,6 @@
 use crate::crypto::SignedEnvelope;
 use crate::validate::{SHA256_RE, is_valid_pack_name, is_valid_variant_name};
-use rusqlite::{Connection, OpenFlags};
+use rusqlite::{Connection, OpenFlags, OptionalExtension};
 
 /// Private staging directory for unpublished draft and pre-commit push blobs (never served at `/files/*`).
 pub const DRAFT_BLOBS_DIR: &str = "draft-blobs";
@@ -386,26 +386,41 @@ pub fn cleanup_stale_tmp(data_dir: &Path, max_age_secs: u64) -> usize {
 }
 
 /// Collects all SHA-256 hashes referenced by saved Pack Builder drafts in `data/.packsync.db`.
-pub fn collect_draft_referenced_blobs(data_dir: &Path) -> HashSet<String> {
+/// Fails closed if `.packsync.db` exists but cannot be opened or queried, so GC never deletes
+/// draft-referenced blobs due to a transient or corrupt DB error.
+pub fn collect_draft_referenced_blobs(data_dir: &Path) -> Result<HashSet<String>, String> {
     let mut refs = HashSet::new();
     let db_path = data_dir.join(".packsync.db");
     if !db_path.is_file() {
-        return refs;
+        return Ok(refs);
     }
-    let Ok(conn) = Connection::open_with_flags(
+    let conn = Connection::open_with_flags(
         &db_path,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    ) else {
-        return refs;
-    };
-    let _ = conn.execute_batch("PRAGMA busy_timeout = 5000;");
-    let Ok(mut stmt) = conn.prepare("SELECT config_json FROM pack_drafts") else {
-        return refs;
-    };
-    let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(0)) else {
-        return refs;
-    };
-    for raw in rows.flatten() {
+    )
+    .map_err(|e| format!("open {} read-only for draft GC refs: {e}", db_path.display()))?;
+    conn.execute_batch("PRAGMA busy_timeout = 5000;")
+        .map_err(|e| format!("configure read-only DB for draft GC refs: {e}"))?;
+    let has_table: bool = conn
+        .query_row(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'pack_drafts'",
+            [],
+            |_| Ok(true),
+        )
+        .optional()
+        .map_err(|e| format!("check pack_drafts schema for GC: {e}"))?
+        .unwrap_or(false);
+    if !has_table {
+        return Ok(refs);
+    }
+    let mut stmt = conn
+        .prepare("SELECT config_json FROM pack_drafts")
+        .map_err(|e| format!("prepare pack_drafts query for GC: {e}"))?;
+    let rows = stmt
+        .query_map([], |r| r.get::<_, String>(0))
+        .map_err(|e| format!("query pack_drafts for GC: {e}"))?;
+    for row in rows {
+        let raw = row.map_err(|e| format!("read pack_drafts row for GC: {e}"))?;
         let Ok(val) = serde_json::from_str::<Value>(&raw) else {
             continue;
         };
@@ -432,7 +447,7 @@ pub fn collect_draft_referenced_blobs(data_dir: &Path) -> HashSet<String> {
             }
         }
     }
-    refs
+    Ok(refs)
 }
 
 
@@ -963,7 +978,7 @@ pub fn gc_data_report_with_retention(
             }
         }
     }
-    let draft_refs = collect_draft_referenced_blobs(data_dir);
+    let draft_refs = collect_draft_referenced_blobs(data_dir)?;
     let client_refs = crate::client_trust::collect_client_release_blobs(data_dir);
     manifest_refs.extend(client_refs);
     let history_refs = &history_gc.protected_local_blobs;

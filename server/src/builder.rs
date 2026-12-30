@@ -1597,7 +1597,7 @@ pub(crate) fn export_unsigned_from_draft_with_history(
         Some(m) => m,
         None => {
             owned_hist_revs =
-                crate::versioning::max_historical_variant_revisions_from_dir(data_dir, &draft.name);
+                crate::versioning::max_historical_variant_revisions_from_dir(data_dir, &draft.name)?;
             &owned_hist_revs
         }
     };
@@ -1770,6 +1770,31 @@ pub(crate) fn export_unsigned_from_draft_with_history(
         };
         let total_bytes: u64 = entries.iter().map(|e| e.size).sum();
 
+        let (fallback_min_keys, fallback_min_client) = if old_mf.is_some() {
+            (None, None)
+        } else {
+            let mut mk: Option<u64> = None;
+            let mut mc: Option<u64> = None;
+            if let Some(op) = old_index
+                .as_ref()
+                .and_then(|oi| oi.packs.iter().find(|p| p.name == draft.name))
+            {
+                for live_vn in op.variants.keys() {
+                    if let Some(m) = read_existing_manifest(
+                        &packs_dir.join(&draft.name).join(live_vn).join("manifest.json"),
+                    ) {
+                        if let Some(v) = m.min_keys_revision.filter(|&v| v >= 1) {
+                            mk = Some(mk.map_or(v, |cur| cur.max(v)));
+                        }
+                        if let Some(v) = m.min_client_revision.filter(|&v| v >= 1) {
+                            mc = Some(mc.map_or(v, |cur| cur.max(v)));
+                        }
+                    }
+                }
+            }
+            (mk, mc)
+        };
+
         let payload = ManifestPayload {
             schema: 2,
             pack: draft.name.clone(),
@@ -1779,8 +1804,16 @@ pub(crate) fn export_unsigned_from_draft_with_history(
             expires: expires.clone(),
             files: entries,
             clean: rv.clean.clone(),
-            min_keys_revision: old_mf.as_ref().and_then(|m| m.min_keys_revision).filter(|&v| v >= 1),
-            min_client_revision: old_mf.as_ref().and_then(|m| m.min_client_revision).filter(|&v| v >= 1),
+            min_keys_revision: old_mf
+                .as_ref()
+                .and_then(|m| m.min_keys_revision)
+                .filter(|&v| v >= 1)
+                .or(fallback_min_keys),
+            min_client_revision: old_mf
+                .as_ref()
+                .and_then(|m| m.min_client_revision)
+                .filter(|&v| v >= 1)
+                .or(fallback_min_client),
         };
 
         let payload_bytes = serde_json::to_vec_pretty(&payload)
@@ -2450,16 +2483,19 @@ pub fn run_sign_proposal(opts: SignProposalOptions<'_>) -> Result<(), String> {
     if let Some(ref vm) = prop.version_meta {
         let vm = vm.sanitized();
         if let Some(ref msg) = vm.message {
-            println!("  Message (unsigned):     {}", sanitize_terminal_str(msg));
+            println!("  Message (signed):       {}", sanitize_terminal_str(msg));
         }
         if let Some(ref rf) = vm.restored_from {
-            println!("  Restore of (unsigned):  {}", sanitize_terminal_str(rf));
+            println!("  Restore of (signed):    {}", sanitize_terminal_str(rf));
         }
         if let Some(ref sb) = vm.source_branch {
-            println!("  From branch (unsigned): {}", sanitize_terminal_str(sb));
+            println!("  From branch (signed):   {}", sanitize_terminal_str(sb));
+        }
+        if let Some(ref sc) = vm.source_commit {
+            println!("  Source commit (signed): {}", sanitize_terminal_str(sc));
         }
         if let Some(ref pv) = vm.published_variant {
-            println!("  As variant (unsigned):  {}", sanitize_terminal_str(pv));
+            println!("  As variant (signed):    {}", sanitize_terminal_str(pv));
         }
     }
     println!(
@@ -2661,6 +2697,22 @@ pub fn run_sign_proposal(opts: SignProposalOptions<'_>) -> Result<(), String> {
                             "LIVE MANIFEST MISSING (HTTP 404): {}/{} is listed in live index.json but returned 404 — showing ALL files",
                             sanitize_terminal_str(&m.pack), sanitize_terminal_str(&m.variant)
                         ));
+                    } else if live_index.is_some() {
+                        // Verified signed live index.json confirms this pack/variant is not currently live
+                        // (e.g. retired variant or unpublished pack being restored). Enforce strict
+                        // monotonicity against workstation history while allowing monotonic rev > prev.
+                        if m.payload.revision <= prev_known_mf {
+                            sensitive_index_change = true;
+                            mf_warnings.push(format!(
+                                "MANIFEST ROLLBACK: {}/{} proposes rev {}, but this workstation previously verified rev {prev_known_mf}",
+                                sanitize_terminal_str(&m.pack), sanitize_terminal_str(&m.variant), m.payload.revision
+                            ));
+                        } else if prev_known_mf > 0 || m.payload.revision > 1 {
+                            mf_warnings.push(format!(
+                                "NOTE: {}/{} is not currently live in verified index.json; re-publishing/restoring at monotonic rev {} (previously seen rev {prev_known_mf}) — showing ALL files",
+                                sanitize_terminal_str(&m.pack), sanitize_terminal_str(&m.variant), m.payload.revision
+                            ));
+                        }
                     } else if prev_known_mf > 0 {
                         sensitive_index_change = true;
                         mf_warnings.push(format!(
@@ -2670,7 +2722,7 @@ pub fn run_sign_proposal(opts: SignProposalOptions<'_>) -> Result<(), String> {
                     } else if m.payload.revision > 1 {
                         sensitive_index_change = true;
                         mf_warnings.push(format!(
-                            "MANIFEST REVISION MISMATCH: new variant {}/{} returned 404 but proposal claims rev {} (expected 1)",
+                            "MANIFEST REVISION MISMATCH: new variant {}/{} returned 404 without verified live index and claims rev {} (expected 1)",
                             sanitize_terminal_str(&m.pack), sanitize_terminal_str(&m.variant), m.payload.revision
                         ));
                     }
@@ -2907,10 +2959,19 @@ pub fn run_sign_proposal(opts: SignProposalOptions<'_>) -> Result<(), String> {
         }
     }
 
-    // Sign index & every manifest offline!
+    // Sign index, optional version_meta (bound to index digest/revision), & every manifest offline!
     let idx_bytes = serde_json::to_vec_pretty(&index_payload_final)
         .map_err(|e| format!("serialize index: {e}"))?;
     let idx_env = sign_envelope(&idx_bytes, CTX_INDEX, &opts.signers)?;
+    let version_meta_envelope = match prop.version_meta.as_ref() {
+        Some(vm) => Some(crate::versioning::sign_version_meta_envelope(
+            &idx_bytes,
+            index_payload_final.revision,
+            vm,
+            &opts.signers,
+        )?),
+        None => None,
+    };
 
     let mut signed_manifests = Vec::with_capacity(prop.manifests.len());
     for m in &prop.manifests {
@@ -2938,7 +2999,7 @@ pub fn run_sign_proposal(opts: SignProposalOptions<'_>) -> Result<(), String> {
                 .collect(),
             removed_variants: prop.removed_variants,
             removed_packs: prop.removed_packs,
-            version_meta: prop.version_meta.clone(),
+            version_meta_envelope: version_meta_envelope.clone(),
         };
         let target_server = validated_server_override
             .as_deref()
@@ -2973,7 +3034,7 @@ pub fn run_sign_proposal(opts: SignProposalOptions<'_>) -> Result<(), String> {
         created_at: Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true),
         removed_variants: prop.removed_variants,
         removed_packs: prop.removed_packs,
-        version_meta: prop.version_meta,
+        version_meta_envelope,
     };
     let mut zw = ZipWriter::new(
         File::create(&out_path).map_err(|e| format!("create {}: {e}", out_path.display()))?,

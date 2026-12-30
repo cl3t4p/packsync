@@ -32,7 +32,7 @@ use search::search_packs_fts;
 use serde_json::Value;
 use std::fs;
 use std::path::{Path, PathBuf};
-use storage::{atomic_write_json, current_user, run_gc_with_retention, run_verify};
+use storage::{PublishLock, atomic_write_json, current_user, run_gc_with_retention, run_verify};
 use zeroize::Zeroizing;
 
 #[derive(Parser)]
@@ -268,6 +268,8 @@ enum HistoryCmd {
         allow_partial: bool,
         #[arg(long, env = "PACKSYNC_DATA_DIR", default_value = "data")]
         data: PathBuf,
+        #[arg(long)]
+        insecure_dev: bool,
     },
     /// 3-way merge a source branch/commit into a non-main target branch
     Merge {
@@ -2431,6 +2433,7 @@ fn main() {
 fn run_history_cmd(cmd: HistoryCmd) -> Result<(), String> {
     match cmd {
         HistoryCmd::Seed { data } => {
+            let _lock = PublishLock::acquire(&data)?;
             let n = versioning::ensure_live_packs_seeded(&data)?;
             println!("Seeded {n} live pack(s) into version history");
             Ok(())
@@ -2644,12 +2647,14 @@ fn run_history_cmd(cmd: HistoryCmd) -> Result<(), String> {
             from,
             data,
         } => {
+            let _lock = PublishLock::acquire(&data)?;
             let conn = versioning::open_versioning_db(&data)?;
             let b = versioning::create_branch(&conn, &data, &pack, &branch, Some(&from), &current_user())?;
             println!("Created branch '{}' at {}", b.name, b.short_id);
             Ok(())
         }
         HistoryCmd::BranchDelete { pack, branch, data } => {
+            let _lock = PublishLock::acquire(&data)?;
             let conn = versioning::open_versioning_db(&data)?;
             if versioning::delete_branch(&conn, &pack, &branch)? {
                 println!("Deleted branch '{branch}' on '{pack}'");
@@ -2664,12 +2669,14 @@ fn run_history_cmd(cmd: HistoryCmd) -> Result<(), String> {
             target,
             data,
         } => {
+            let _lock = PublishLock::acquire(&data)?;
             let conn = versioning::open_versioning_db(&data)?;
             let t = versioning::create_tag(&conn, &data, &pack, &tag, &target, &current_user())?;
             println!("Tagged '{}' -> {}", t.name, t.short_id);
             Ok(())
         }
         HistoryCmd::TagDelete { pack, tag, data } => {
+            let _lock = PublishLock::acquire(&data)?;
             let conn = versioning::open_versioning_db(&data)?;
             if versioning::delete_tag(&conn, &pack, &tag)? {
                 println!("Deleted tag '{tag}' on '{pack}'");
@@ -2684,6 +2691,7 @@ fn run_history_cmd(cmd: HistoryCmd) -> Result<(), String> {
             unpin,
             data,
         } => {
+            let _lock = PublishLock::acquire(&data)?;
             let conn = versioning::open_versioning_db(&data)?;
             let c = versioning::set_commit_pinned(&conn, &data, &pack, &rev, !unpin)?;
             println!(
@@ -2701,6 +2709,7 @@ fn run_history_cmd(cmd: HistoryCmd) -> Result<(), String> {
             data,
             insecure_dev,
         } => {
+            let _lock = PublishLock::acquire(&data)?;
             let conn = versioning::open_versioning_db(&data)?;
             init_drafts_table(&conn)?;
             let draft = get_draft(&conn, &pack)?
@@ -2726,7 +2735,9 @@ fn run_history_cmd(cmd: HistoryCmd) -> Result<(), String> {
             message,
             allow_partial,
             data,
+            insecure_dev,
         } => {
+            let _lock = PublishLock::acquire(&data)?;
             let conn = versioning::open_versioning_db(&data)?;
             let (c, warns) = versioning::restore_branch(
                 &conn,
@@ -2737,6 +2748,7 @@ fn run_history_cmd(cmd: HistoryCmd) -> Result<(), String> {
                 &current_user(),
                 message.as_deref(),
                 allow_partial,
+                insecure_dev,
             )?;
             for w in warns {
                 eprintln!("warning: {w}");
@@ -2753,6 +2765,7 @@ fn run_history_cmd(cmd: HistoryCmd) -> Result<(), String> {
             data,
             insecure_dev,
         } => {
+            let _lock = PublishLock::acquire(&data)?;
             let conn = versioning::open_versioning_db(&data)?;
             let strat = versioning::MergeStrategy::parse(Some(&strategy))?;
             let res = versioning::merge_into_branch(

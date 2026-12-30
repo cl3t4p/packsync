@@ -22,6 +22,7 @@ pub const CTX_INDEX: &str = "packsync-index-v1";
 pub const CTX_ROOT: &str = "packsync-root-v1";
 pub const CTX_KEYS: &str = "packsync-keys-v1";
 pub const CTX_CLIENT: &str = "packsync-client-v1";
+pub const CTX_VERSION_META: &str = "packsync-version-meta-v1";
 pub const ENVELOPE_FORMAT: &str = "packsync-signed-v1";
 pub const KEYSET_FORMAT: &str = "packsync-keys-v1";
 pub const PRIVKEY_FORMAT: &str = "packsync-privkey-v1";
