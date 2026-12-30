@@ -1573,7 +1573,34 @@ pub fn export_unsigned_from_draft_with_mode(
     actor_user: &str,
     insecure_dev: bool,
 ) -> Result<ExportUnsignedResponse, String> {
+    export_unsigned_from_draft_with_history(
+        draft,
+        data_dir,
+        public_base_url,
+        actor_user,
+        insecure_dev,
+        None,
+    )
+}
+
+pub(crate) fn export_unsigned_from_draft_with_history(
+    draft: &DraftPack,
+    data_dir: &Path,
+    public_base_url: &str,
+    actor_user: &str,
+    insecure_dev: bool,
+    hist_revs_override: Option<&HashMap<String, u64>>,
+) -> Result<ExportUnsignedResponse, String> {
     validate_draft_basic(draft, insecure_dev)?;
+    let owned_hist_revs;
+    let hist_revs = match hist_revs_override {
+        Some(m) => m,
+        None => {
+            owned_hist_revs =
+                crate::versioning::max_historical_variant_revisions_from_dir(data_dir, &draft.name);
+            &owned_hist_revs
+        }
+    };
     let base_url = public_base_url.trim_end_matches('/').to_string();
     let blobs_dir = data_dir.join("blobs");
     let draft_blobs_dir = data_dir.join(DRAFT_BLOBS_DIR);
@@ -1737,7 +1764,10 @@ pub fn export_unsigned_from_draft_with_mode(
         let old_mf = read_existing_manifest(
             &packs_dir.join(&draft.name).join(vn).join("manifest.json"),
         );
-        let next_rev = old_mf.as_ref().map(|m| m.revision + 1).unwrap_or(1);
+        let next_rev = match old_mf.as_ref() {
+            Some(m) => m.revision + 1,
+            None => hist_revs.get(vn).copied().unwrap_or(0) + 1,
+        };
         let total_bytes: u64 = entries.iter().map(|e| e.size).sum();
 
         let payload = ManifestPayload {
@@ -2420,16 +2450,16 @@ pub fn run_sign_proposal(opts: SignProposalOptions<'_>) -> Result<(), String> {
     if let Some(ref vm) = prop.version_meta {
         let vm = vm.sanitized();
         if let Some(ref msg) = vm.message {
-            println!("  Message:     {}", sanitize_terminal_str(msg));
+            println!("  Message (unsigned):     {}", sanitize_terminal_str(msg));
         }
         if let Some(ref rf) = vm.restored_from {
-            println!("  Restore of:  {}", sanitize_terminal_str(rf));
+            println!("  Restore of (unsigned):  {}", sanitize_terminal_str(rf));
         }
         if let Some(ref sb) = vm.source_branch {
-            println!("  From branch: {}", sanitize_terminal_str(sb));
+            println!("  From branch (unsigned): {}", sanitize_terminal_str(sb));
         }
         if let Some(ref pv) = vm.published_variant {
-            println!("  As variant:  {}", sanitize_terminal_str(pv));
+            println!("  As variant (unsigned):  {}", sanitize_terminal_str(pv));
         }
     }
     println!(

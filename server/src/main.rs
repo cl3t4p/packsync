@@ -282,6 +282,8 @@ enum HistoryCmd {
         strategy: String,
         #[arg(long, env = "PACKSYNC_DATA_DIR", default_value = "data")]
         data: PathBuf,
+        #[arg(long)]
+        insecure_dev: bool,
     },
     /// Export an offline-signable .psunsigned proposal restoring any commit onto live `main`
     ExportRestore {
@@ -332,6 +334,20 @@ enum HistoryCmd {
         strategy: String,
         #[arg(long)]
         no_three_way: bool,
+        #[arg(short, long)]
+        out: Option<PathBuf>,
+        #[arg(long)]
+        insecure_dev: bool,
+    },
+    /// Export an offline-signable .psunsigned proposal removing a single live variant from a pack
+    ExportRemoveVariant {
+        pack: String,
+        #[arg(long)]
+        variant: String,
+        #[arg(long, env = "PACKSYNC_DATA_DIR", default_value = "data")]
+        data: PathBuf,
+        #[arg(long, env = "PUBLIC_BASE_URL")]
+        base_url: String,
         #[arg(short, long)]
         out: Option<PathBuf>,
         #[arg(long)]
@@ -2421,6 +2437,7 @@ fn run_history_cmd(cmd: HistoryCmd) -> Result<(), String> {
         }
         HistoryCmd::Packs { data, json } => {
             let conn = versioning::open_versioning_db(&data)?;
+            let _ = versioning::ensure_live_packs_seeded_with_conn(&conn, &data);
             let packs = versioning::list_versioned_packs(&conn, &data)?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&packs).unwrap());
@@ -2451,6 +2468,7 @@ fn run_history_cmd(cmd: HistoryCmd) -> Result<(), String> {
         }
         HistoryCmd::Refs { pack, data, json } => {
             let conn = versioning::open_versioning_db(&data)?;
+            let _ = versioning::ensure_live_packs_seeded_with_conn(&conn, &data);
             let refs = versioning::list_pack_refs(&conn, &data, &pack)?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&refs).unwrap());
@@ -2487,6 +2505,7 @@ fn run_history_cmd(cmd: HistoryCmd) -> Result<(), String> {
             json,
         } => {
             let conn = versioning::open_versioning_db(&data)?;
+            let _ = versioning::ensure_live_packs_seeded_with_conn(&conn, &data);
             let log = versioning::get_commit_log(
                 &conn,
                 &data,
@@ -2543,6 +2562,7 @@ fn run_history_cmd(cmd: HistoryCmd) -> Result<(), String> {
             json,
         } => {
             let conn = versioning::open_versioning_db(&data)?;
+            let _ = versioning::ensure_live_packs_seeded_with_conn(&conn, &data);
             let detail = versioning::get_commit_detail(
                 &conn,
                 &data,
@@ -2593,6 +2613,7 @@ fn run_history_cmd(cmd: HistoryCmd) -> Result<(), String> {
             json,
         } => {
             let conn = versioning::open_versioning_db(&data)?;
+            let _ = versioning::ensure_live_packs_seeded_with_conn(&conn, &data);
             let diff = versioning::diff_commits(&conn, &data, &pack, &from, &to)?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&diff).unwrap());
@@ -2730,6 +2751,7 @@ fn run_history_cmd(cmd: HistoryCmd) -> Result<(), String> {
             message,
             strategy,
             data,
+            insecure_dev,
         } => {
             let conn = versioning::open_versioning_db(&data)?;
             let strat = versioning::MergeStrategy::parse(Some(&strategy))?;
@@ -2742,6 +2764,7 @@ fn run_history_cmd(cmd: HistoryCmd) -> Result<(), String> {
                 &current_user(),
                 message.as_deref(),
                 strat,
+                insecure_dev,
             )?;
             if !res.merged {
                 for c in &res.conflicts {
@@ -2854,6 +2877,30 @@ fn run_history_cmd(cmd: HistoryCmd) -> Result<(), String> {
             let dest = out.unwrap_or_else(|| PathBuf::from(&exp.filename));
             atomic_write_json(&dest, &exp.proposal)?;
             println!("Wrote unsigned branch merge proposal to {}", dest.display());
+            Ok(())
+        }
+        HistoryCmd::ExportRemoveVariant {
+            pack,
+            variant,
+            data,
+            base_url,
+            out,
+            insecure_dev,
+        } => {
+            let exp = versioning::export_unsigned_remove_variant(
+                &data,
+                &pack,
+                &variant,
+                &base_url,
+                &current_user(),
+                insecure_dev,
+            )?;
+            let dest = out.unwrap_or_else(|| PathBuf::from(&exp.filename));
+            atomic_write_json(&dest, &exp.proposal)?;
+            println!(
+                "Wrote unsigned variant removal proposal ({pack}/{variant}) to {}",
+                dest.display()
+            );
             Ok(())
         }
     }

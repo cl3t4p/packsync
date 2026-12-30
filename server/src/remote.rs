@@ -1294,6 +1294,8 @@ fn apply_bundle_reader<R: Read + Seek>(
         atomic_write_json(&dest, env)?;
     }
 
+    let old_index_before_write = read_existing_index(&packs_dir.join("index.json"));
+
     // 4. Write signed packs/index.json atomically BEFORE pruning removed/stale artifacts
     atomic_write_json(&packs_dir.join("index.json"), &verified.index_envelope)?;
 
@@ -1357,7 +1359,7 @@ fn apply_bundle_reader<R: Read + Seek>(
         },
     )?;
 
-    // Record version history commits on `main` for every affected pack
+    // Record version history commits on `main` for every affected pack (derived from signed index diff too)
     {
         let mut touched_packs: BTreeSet<String> = verified
             .preview
@@ -1368,43 +1370,87 @@ fn apply_bundle_reader<R: Read + Seek>(
         for (p, _) in &verified.meta.removed_variants {
             touched_packs.insert(p.clone());
         }
-        let removed_set: HashSet<&str> = verified
-            .meta
-            .removed_packs
-            .iter()
-            .map(String::as_str)
-            .collect();
-        let primary_kid = key_id_vec.first().map(String::as_str);
-        for p in &touched_packs {
-            if !removed_set.contains(p.as_str()) {
-                let pack_kid = verified
-                    .preview
-                    .variants
-                    .iter()
-                    .find(|v| &v.pack == p)
-                    .map(|v| v.signer_key_id.as_str())
-                    .or(primary_kid);
-                let _ = crate::versioning::record_live_publish_commit(
-                    data_dir,
-                    p,
-                    actor_user,
-                    pack_kid,
-                    verified.meta.version_meta.as_ref(),
-                );
+        let mut removed_packs_all: BTreeSet<String> =
+            verified.meta.removed_packs.iter().cloned().collect();
+        if let Some(ref oi) = old_index_before_write {
+            let new_pack_map: HashMap<&str, &IndexPackInfo> = verified
+                .index_payload
+                .packs
+                .iter()
+                .map(|p| (p.name.as_str(), p))
+                .collect();
+            for old_p in &oi.packs {
+                match new_pack_map.get(old_p.name.as_str()) {
+                    None => {
+                        removed_packs_all.insert(old_p.name.clone());
+                    }
+                    Some(new_p) => {
+                        if old_p.variants.keys().any(|vn| !new_p.variants.contains_key(vn))
+                            || old_p.minecraft != new_p.minecraft
+                            || old_p.loader != new_p.loader
+                            || old_p.description != new_p.description
+                        {
+                            touched_packs.insert(old_p.name.clone());
+                        }
+                    }
+                }
             }
         }
-        for p in &verified.meta.removed_packs {
-            let _ = crate::versioning::record_live_unpublish_commit(
+        let published_packs: Vec<&String> = touched_packs
+            .iter()
+            .filter(|p| !removed_packs_all.contains(p.as_str()))
+            .collect();
+        let single_pack_meta = if published_packs.len() == 1 && removed_packs_all.is_empty() {
+            verified.meta.version_meta.as_ref()
+        } else {
+            None
+        };
+        let single_unpub_msg = if removed_packs_all.len() == 1 && published_packs.is_empty() {
+            verified
+                .meta
+                .version_meta
+                .as_ref()
+                .and_then(|m| m.message.as_deref())
+        } else {
+            None
+        };
+        let primary_kid = key_id_vec.first().map(String::as_str);
+        for p in &published_packs {
+            let pack_kid = verified
+                .preview
+                .variants
+                .iter()
+                .find(|v| &v.pack == *p)
+                .map(|v| v.signer_key_id.as_str())
+                .or(primary_kid);
+            let updated_vars: Vec<String> = verified
+                .preview
+                .variants
+                .iter()
+                .filter(|v| &v.pack == *p)
+                .map(|v| v.variant.clone())
+                .collect();
+            if let Err(e) = crate::versioning::record_live_publish_commit_with_variants(
+                data_dir,
+                p,
+                actor_user,
+                pack_kid,
+                single_pack_meta,
+                Some(&updated_vars),
+            ) {
+                eprintln!("WARNING: failed to record version history for pack '{p}': {e}");
+            }
+        }
+        for p in &removed_packs_all {
+            if let Err(e) = crate::versioning::record_live_unpublish_commit(
                 data_dir,
                 p,
                 actor_user,
                 primary_kid,
-                verified
-                    .meta
-                    .version_meta
-                    .as_ref()
-                    .and_then(|m| m.message.as_deref()),
-            );
+                single_unpub_msg,
+            ) {
+                eprintln!("WARNING: failed to record unpublish history for pack '{p}': {e}");
+            }
         }
     }
 
@@ -1792,7 +1838,7 @@ pub fn apply_commit_request_with_policy(
         },
     )?;
 
-    // Record version history commits on `main` for every affected pack
+    // Record version history commits on `main` for every affected pack (derived from signed index diff too)
     {
         let mut touched_packs: BTreeSet<String> = preview
             .variants
@@ -1802,35 +1848,81 @@ pub fn apply_commit_request_with_policy(
         for (p, _) in &req.removed_variants {
             touched_packs.insert(p.clone());
         }
-        let removed_set: HashSet<&str> = req.removed_packs.iter().map(String::as_str).collect();
-        let primary_kid = key_id_vec.first().map(String::as_str);
-        for p in &touched_packs {
-            if !removed_set.contains(p.as_str()) {
-                let pack_kid = preview
-                    .variants
-                    .iter()
-                    .find(|v| &v.pack == p)
-                    .map(|v| v.signer_key_id.as_str())
-                    .or(primary_kid);
-                let _ = crate::versioning::record_live_publish_commit(
-                    data_dir,
-                    p,
-                    actor_user,
-                    pack_kid,
-                    req.version_meta.as_ref(),
-                );
+        let mut removed_packs_all: BTreeSet<String> = req.removed_packs.iter().cloned().collect();
+        if let Some(ref oi) = old_index {
+            let new_pack_map: HashMap<&str, &IndexPackInfo> = index_payload
+                .packs
+                .iter()
+                .map(|p| (p.name.as_str(), p))
+                .collect();
+            for old_p in &oi.packs {
+                match new_pack_map.get(old_p.name.as_str()) {
+                    None => {
+                        removed_packs_all.insert(old_p.name.clone());
+                    }
+                    Some(new_p) => {
+                        if old_p.variants.keys().any(|vn| !new_p.variants.contains_key(vn))
+                            || old_p.minecraft != new_p.minecraft
+                            || old_p.loader != new_p.loader
+                            || old_p.description != new_p.description
+                        {
+                            touched_packs.insert(old_p.name.clone());
+                        }
+                    }
+                }
             }
         }
-        for p in &req.removed_packs {
-            let _ = crate::versioning::record_live_unpublish_commit(
+        let published_packs: Vec<&String> = touched_packs
+            .iter()
+            .filter(|p| !removed_packs_all.contains(p.as_str()))
+            .collect();
+        let single_pack_meta = if published_packs.len() == 1 && removed_packs_all.is_empty() {
+            req.version_meta.as_ref()
+        } else {
+            None
+        };
+        let single_unpub_msg = if removed_packs_all.len() == 1 && published_packs.is_empty() {
+            req.version_meta
+                .as_ref()
+                .and_then(|m| m.message.as_deref())
+        } else {
+            None
+        };
+        let primary_kid = key_id_vec.first().map(String::as_str);
+        for p in &published_packs {
+            let pack_kid = preview
+                .variants
+                .iter()
+                .find(|v| &v.pack == *p)
+                .map(|v| v.signer_key_id.as_str())
+                .or(primary_kid);
+            let updated_vars: Vec<String> = preview
+                .variants
+                .iter()
+                .filter(|v| &v.pack == *p)
+                .map(|v| v.variant.clone())
+                .collect();
+            if let Err(e) = crate::versioning::record_live_publish_commit_with_variants(
+                data_dir,
+                p,
+                actor_user,
+                pack_kid,
+                single_pack_meta,
+                Some(&updated_vars),
+            ) {
+                eprintln!("WARNING: failed to record version history for pack '{p}': {e}");
+            }
+        }
+        for p in &removed_packs_all {
+            if let Err(e) = crate::versioning::record_live_unpublish_commit(
                 data_dir,
                 p,
                 actor_user,
                 primary_kid,
-                req.version_meta
-                    .as_ref()
-                    .and_then(|m| m.message.as_deref()),
-            );
+                single_unpub_msg,
+            ) {
+                eprintln!("WARNING: failed to record unpublish history for pack '{p}': {e}");
+            }
         }
     }
 

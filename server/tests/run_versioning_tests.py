@@ -184,15 +184,17 @@ def main():
         assert (game_dir / "mods" / "extra-1.0.jar").is_file()
 
         print("[4] Testing live Restore (rev 1 -> monotonic rev 3) & Undo Restore (rev 2 -> rev 4) with unmodified Java client...")
-        def sign_and_push_proposal(proposal_obj, filename="prop.psunsigned"):
+        def sign_and_push_proposal(proposal_obj, filename="prop.psunsigned", allow_index_changes=False):
             pf = tmp / filename
             pf.write_text(json.dumps(proposal_obj, indent=2))
-            base_tests.run(
-                [str(SRV), "sign", str(pf), "--server", base, "--key", str(op_sk),
-                 "--push", "--token-env", "PUSH_TOK", "--yes", "--insecure-dev",
-                 "--passphrase-env", "PACKSYNC_TEST_PASS"],
-                env={"PUSH_TOK": push_token},
-            )
+            cmd = [
+                str(SRV), "sign", str(pf), "--server", base, "--key", str(op_sk),
+                "--push", "--token-env", "PUSH_TOK", "--yes", "--insecure-dev",
+                "--passphrase-env", "PACKSYNC_TEST_PASS",
+            ]
+            if allow_index_changes:
+                cmd.append("--allow-index-changes")
+            base_tests.run(cmd, env={"PUSH_TOK": push_token})
 
         _, exp_restore = api_json(
             op, "POST", f"{base}/api/admin/history/foggia/export-restore",
@@ -268,10 +270,77 @@ def main():
         assert (game_beta / "mods" / "beta-only-1.0.jar").is_file()
         assert (game_beta / "mods" / "alpha-2.0.jar").is_file()
 
-        # Verify branch ref is tagged with `published_variant == "beta"`
+        # Verify branch ref is tagged with `published_variant == "beta"` AND still ahead of `main` (not merged!)
         _, refs = api_json(op, "GET", f"{base}/api/admin/history/foggia/refs", expected=200)
         beta_ref = next(b for b in refs["branches"] if b["name"] == "beta")
         assert beta_ref["published_variant"] == "beta"
+        assert beta_ref["ahead_of_main"] == 1, f"side-variant publish must not poison DAG: {beta_ref}"
+
+        _, log_after_var = api_json(op, "GET", f"{base}/api/admin/history/foggia/log?ref=main", expected=200)
+        assert log_after_var["commits"][0]["kind"] == "publish"
+        assert log_after_var["commits"][0]["second_parent_id"] is None
+        assert log_after_var["commits"][0]["diff_stats"]["variants_changed"] >= 1
+
+        # Retire `beta` via CLI `history export-remove-variant`, then re-publish `beta` -> monotonic rev 2!
+        rem_cli_out = tmp / "cli-remove-beta.psunsigned"
+        base_tests.run([
+            str(SRV), "history", "export-remove-variant", "foggia",
+            "--variant", "beta", "--data", str(data), "--base-url", base,
+            "--out", str(rem_cli_out), "--insecure-dev",
+        ])
+        sign_and_push_proposal(json.loads(rem_cli_out.read_text()), "cli-remove-beta.psunsigned")
+        _, exp_var2 = api_json(
+            op, "POST", f"{base}/api/admin/history/foggia/export-variant",
+            {"source": "beta", "target_variant": "beta"},
+            csrf=csrf, expected=200,
+        )
+        assert exp_var2["proposal"]["manifests"][0]["payload"]["revision"] == 2, exp_var2
+        sign_and_push_proposal(exp_var2["proposal"], "beta-variant-rev2.psunsigned", allow_index_changes=True)
+        # Unmodified Java client that already synced rev 1 MUST sync re-published rev 2 with zero anti-rollback error!
+        sync_java(f"{base}/packs/foggia/beta/manifest.json", game_beta, pinned_root)
+
+        # Side-variant publish of a feature branch followed by promoting/merging it to `main` MUST keep its mods!
+        api_json(op, "POST", f"{base}/api/admin/history/foggia/branches",
+                 {"name": "feat", "from": "main"}, csrf=csrf, expected=200)
+        up_feat_url = f"{base}/api/admin/drafts/upload?path={urllib.parse.quote('mods/feat-1.0.jar')}"
+        st_uf, _, raw_uf = base_tests.req_raw(
+            op, up_feat_url, method="POST", data=b"feat-jar-bytes",
+            headers={"X-CSRF-Token": csrf, "Content-Type": "application/octet-stream"},
+        )
+        assert st_uf == 200, (st_uf, raw_uf)
+        feat_file = json.loads(raw_uf.decode())
+        _, chk_feat = api_json(op, "POST", f"{base}/api/admin/history/foggia/checkout-draft",
+                               {"target": "feat", "save_draft": False}, csrf=csrf, expected=200)
+        feat_draft = chk_feat["draft"]
+        feat_draft["files"].append(feat_file)
+        api_json(op, "POST", f"{base}/api/admin/history/foggia/commit",
+                 {"branch": "feat", "draft": feat_draft, "message": "Add feat mod"},
+                 csrf=csrf, expected=200)
+        _, exp_feat_var = api_json(
+            op, "POST", f"{base}/api/admin/history/foggia/export-variant",
+            {"source": "feat", "target_variant": "feat"}, csrf=csrf, expected=200,
+        )
+        sign_and_push_proposal(exp_feat_var["proposal"], "feat-variant.psunsigned")
+        _, exp_feat_merge = api_json(
+            op, "POST", f"{base}/api/admin/history/foggia/export-merge",
+            {"source": "feat", "three_way": True, "strategy": "fail"}, csrf=csrf, expected=200,
+        )
+        sign_and_push_proposal(exp_feat_merge["proposal"], "feat-merge-main.psunsigned")
+        sync_java(f"{base}/packs/foggia/full/manifest.json", game_dir, pinned_root)
+        assert (game_dir / "mods" / "feat-1.0.jar").is_file(), "feat mod must arrive in main/full after side-variant publish + merge!"
+        # Clean up `feat` variant & branch
+        _, exp_rem_feat = api_json(
+            op, "POST", f"{base}/api/admin/history/foggia/export-remove-variant",
+            {"variant": "feat"}, csrf=csrf, expected=200,
+        )
+        sign_and_push_proposal(exp_rem_feat["proposal"], "remove-feat.psunsigned")
+        api_json(op, "DELETE", f"{base}/api/admin/history/foggia/branches/feat", csrf=csrf, expected=200)
+
+        # Reserved ref names & branch/tag collisions rejected cleanly
+        api_json(op, "POST", f"{base}/api/admin/history/foggia/branches",
+                 {"name": "--all", "from": "main"}, csrf=csrf, expected=400)
+        api_json(op, "POST", f"{base}/api/admin/history/foggia/tags",
+                 {"name": "beta", "target": rev1_cid}, csrf=csrf, expected=400)
 
         print("[6] Testing branch restore, 3-way merge conflict (409) & resolution, tags, pin, and GC retention...")
         # Non-destructive restore on `beta` back to rev2_cid, then undo back to beta_commit

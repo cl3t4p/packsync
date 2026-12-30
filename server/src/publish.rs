@@ -646,13 +646,15 @@ pub fn run_publish(opts: PublishOptions<'_>) -> Result<(), String> {
     )?;
 
     for pack_name in &seen_names {
-        let _ = crate::versioning::record_live_publish_commit(
+        if let Err(e) = crate::versioning::record_live_publish_commit(
             &opts.data_dir,
             pack_name,
             &actor,
             key_ids.first().map(String::as_str),
             None,
-        );
+        ) {
+            eprintln!("WARNING: failed to record version history for pack '{pack_name}': {e}");
+        }
     }
 
     println!("index (rev {idx_rev}): {public_url}/packs/index.json");
@@ -809,13 +811,15 @@ pub fn run_unpublish(
             details: json!({ "pack": pack_name }),
         },
     )?;
-    let _ = crate::versioning::record_live_unpublish_commit(
+    if let Err(e) = crate::versioning::record_live_unpublish_commit(
         data_dir,
         pack_name,
         &actor,
         first_kid.as_deref(),
         None,
-    );
+    ) {
+        eprintln!("WARNING: failed to record unpublish history for pack '{pack_name}': {e}");
+    }
     println!("Unpublished pack '{pack_name}'");
     Ok(())
 }

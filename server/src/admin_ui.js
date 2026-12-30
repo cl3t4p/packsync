@@ -3827,11 +3827,15 @@ document.addEventListener('click', (e) => {
     case 'refresh-history': loadHistoryTab(); break;
     case 'open-create-branch-modal': openCreateBranchModal(el.dataset.from || ''); break;
     case 'submit-create-branch': submitCreateBranch(); break;
-    case 'select-history-ref':
+    case 'select-history-ref': {
       HIST_STATE.ref = el.dataset.ref || 'main';
       HIST_STATE.offset = 0;
+      const refSel = document.getElementById('histRefSelect');
+      if (refSel) refSel.value = HIST_STATE.ref;
+      if (HIST_STATE.refs) renderHistoryRefs(HIST_STATE.refs);
       loadHistoryLog();
       break;
+    }
     case 'history-log-page':
       HIST_STATE.offset = Math.max(0, parseInt(el.dataset.offset, 10) || 0);
       loadHistoryLog();
@@ -3876,6 +3880,7 @@ document.addEventListener('change', (e) => {
   if (el.id === 'histRefSelect') {
     HIST_STATE.ref = el.value || 'main';
     HIST_STATE.offset = 0;
+    if (HIST_STATE.refs) renderHistoryRefs(HIST_STATE.refs);
     loadHistoryLog();
     return;
   }
@@ -4267,23 +4272,34 @@ function renderHistoryLog(log) {
               ds.replaced ? `<span class="diff-rep">&#8644;${ds.replaced}</span>` : '',
               ds.updated ? `<span class="diff-upd">~${ds.updated}</span>` : '',
               ds.removed ? `<span class="diff-rem">-${ds.removed}</span>` : '',
+              ds.variants_changed ? `<span class="pill accent">${ds.variants_changed} var</span>` : '',
               ds.meta_changed ? `<span class="pill">meta</span>` : ''
             ].filter(Boolean).join(' ') || '<span class="muted">no file diff</span>' : '<span class="muted">—</span>';
 
             const bs = c.blob_status || {};
             const gcBadge = bs.missing_local > 0
-              ? `<span class="pill err" title="${bs.missing_local} of ${bs.total_local} local blobs were pruned by GC">Archived (-${bs.missing_local} blobs)</span>`
+              ? `<span class="pill err" title="${bs.missing_local} of ${bs.total_local} local blobs were pruned by GC">Archived (-${bs.missing_local} blobs)</span>${c.pinned ? ' <span class="pill warn" title="Pinned (some blobs were already pruned before pinning)">&#128204; Pinned</span>' : ''}`
               : (c.pinned
                   ? '<span class="pill warn" title="Pinned: local blobs are permanently protected from GC">&#128204; Pinned</span>'
-                  : (bs.protected_by_gc
-                      ? '<span class="pill ok" title="Protected by branch HEAD, tag, or GC retention window">Protected</span>'
-                      : '<span class="pill" title="Outside retention window; eligible for blob pruning on next GC">Eligible for GC</span>'));
+                  : (bs.total_local === 0
+                      ? '<span class="pill" title="No local server blobs (external/Modrinth CDN files only)">External only</span>'
+                      : (bs.protected_by_gc
+                          ? '<span class="pill ok" title="Protected by branch HEAD, tag, or GC retention window">Protected</span>'
+                          : '<span class="pill" title="Outside retention window; eligible for blob pruning on next GC">Eligible for GC</span>')));
 
             const restoreTargetLabel = c.published_rev ? `rev ${c.published_rev} (${c.short_id})` : c.short_id;
+            const isBranchRestore = Boolean(c.branch_hint && c.branch_hint !== 'main' && !c.published_rev);
+            const matchingHintBranch = isBranchRestore
+              ? ((HIST_STATE.refs && HIST_STATE.refs.branches) || []).find(b => !b.is_main && b.name === c.branch_hint)
+              : null;
             const undoRestoreBtn = (c.kind === 'restore' && c.parent_id)
               ? (canDirectRestoreBranch
                   ? `<button class="btn sm" data-action="restore-commit-branch" data-branch="${esc(viewingBranch.name)}" data-commit="${esc(c.parent_id)}" title="Undo this restore by restoring parent ${esc(c.parent_id.slice(0, 10))}">Undo Restore</button>`
-                  : `<button class="btn sm" data-action="restore-commit-live" data-commit="${esc(c.parent_id)}" data-label="undo restore (${esc(c.parent_id.slice(0, 10))})" title="Export proposal undoing this restore">Undo Restore</button>`)
+                  : (isBranchRestore
+                      ? (matchingHintBranch
+                          ? `<button class="btn sm" data-action="restore-commit-branch" data-branch="${esc(matchingHintBranch.name)}" data-commit="${esc(c.parent_id)}" title="Undo this restore on branch '${esc(matchingHintBranch.name)}'">Undo Restore</button>`
+                          : '')
+                      : `<button class="btn sm" data-action="restore-commit-live" data-commit="${esc(c.parent_id)}" data-label="undo restore (${esc(c.parent_id.slice(0, 10))})" title="Export proposal undoing this restore on live main">Undo Restore</button>`))
               : '';
 
             return `
@@ -4474,7 +4490,11 @@ async function toggleCommitPin(commitId, pinned) {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ pinned }),
     });
-    toast(`${c.pinned ? 'Pinned' : 'Unpinned'} commit ${c.short_id}`, 'ok');
+    if (c.pinned && c.blob_status && c.blob_status.missing_local > 0) {
+      toast(`Pinned ${c.short_id} (warning: ${c.blob_status.missing_local} local blob(s) were already pruned by GC)`, 'err');
+    } else {
+      toast(`${c.pinned ? 'Pinned' : 'Unpinned'} commit ${c.short_id}`, 'ok');
+    }
     closeHistoryModal();
     await loadHistoryLog();
   } catch (err) {
@@ -4573,7 +4593,7 @@ async function runDiffInModal() {
 
 function openPublishVariantModal(branch) {
   if (!HIST_STATE.pack || !branch) return;
-  const suggested = branch.toLowerCase().replace(/[^a-z0-9._-]+/g, '-').replace(/^[^a-z0-9]+|[^a-z0-9]+$/g, '') || 'beta';
+  const suggested = branch.toLowerCase().replace(/[^a-z0-9_-]+/g, '-').replace(/-+/g, '-').replace(/^[^a-z0-9]+|[^a-z0-9]+$/g, '') || 'beta';
   showHistoryModal(`Publish Branch '${branch}' as Live Variant`, `
     <p class="muted" style="margin-top:0">
       Generates an offline-signable <code>.psunsigned</code> proposal adding or updating a single live variant on <code>${esc(HIST_STATE.pack)}</code>

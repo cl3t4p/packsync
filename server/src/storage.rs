@@ -928,7 +928,7 @@ pub fn gc_data_report_with_retention(
     let _lock = PublishLock::acquire(data_dir)?;
     let blobs_dir = data_dir.join("blobs");
     let draft_blobs_dir = data_dir.join(DRAFT_BLOBS_DIR);
-    let history_gc = crate::versioning::collect_protected_history_blobs(data_dir, retention);
+    let history_gc = crate::versioning::collect_protected_history_blobs(data_dir, retention)?;
 
     if !blobs_dir.is_dir() && !draft_blobs_dir.is_dir() {
         return Ok(GcReport {

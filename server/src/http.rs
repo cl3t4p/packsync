@@ -3433,13 +3433,23 @@ async fn fallback_handler() -> Response {
 // Pack Version History & Branches Admin API (Server-Only Git-like DAG)
 // =============================================================================
 
+fn ensure_seeded_if_needed(auth: &AuthManager, data_dir: &Path) {
+    let needs_seed = auth
+        .with_read_db(|c| Ok(versioning::has_unseeded_live_packs(c, data_dir)))
+        .unwrap_or(false);
+    if needs_seed {
+        let _ = auth.with_db(|c| versioning::ensure_live_packs_seeded_with_conn(c, data_dir));
+    }
+}
+
 async fn api_history_packs(
     State(st): State<Arc<AppState>>,
     Extension((auth, _)): Extension<(Arc<AuthManager>, AuthIdentity)>,
 ) -> Response {
     let data_dir = st.data_dir.clone();
     let res = tokio::task::spawn_blocking(move || {
-        auth.with_db(|c| versioning::list_versioned_packs(c, &data_dir))
+        ensure_seeded_if_needed(&auth, &data_dir);
+        auth.with_read_db(|c| versioning::list_versioned_packs(c, &data_dir))
     })
     .await;
     match res {
@@ -3456,7 +3466,8 @@ async fn api_history_refs(
 ) -> Response {
     let data_dir = st.data_dir.clone();
     let res = tokio::task::spawn_blocking(move || {
-        auth.with_db(|c| versioning::list_pack_refs(c, &data_dir, &pack))
+        ensure_seeded_if_needed(&auth, &data_dir);
+        auth.with_read_db(|c| versioning::list_pack_refs(c, &data_dir, &pack))
     })
     .await;
     match res {
@@ -3488,7 +3499,8 @@ async fn api_history_log(
     let data_dir = st.data_dir.clone();
     let retention = HistoryRetentionPolicy::from_env();
     let res = tokio::task::spawn_blocking(move || {
-        auth.with_db(|c| {
+        ensure_seeded_if_needed(&auth, &data_dir);
+        auth.with_read_db(|c| {
             versioning::get_commit_log(
                 c,
                 &data_dir,
@@ -3516,7 +3528,8 @@ async fn api_history_commit_detail(
     let data_dir = st.data_dir.clone();
     let retention = HistoryRetentionPolicy::from_env();
     let res = tokio::task::spawn_blocking(move || {
-        auth.with_db(|c| versioning::get_commit_detail(c, &data_dir, &pack, &rev, retention))
+        ensure_seeded_if_needed(&auth, &data_dir);
+        auth.with_read_db(|c| versioning::get_commit_detail(c, &data_dir, &pack, &rev, retention))
     })
     .await;
     match res {
@@ -3540,7 +3553,8 @@ async fn api_history_diff(
 ) -> Response {
     let data_dir = st.data_dir.clone();
     let res = tokio::task::spawn_blocking(move || {
-        auth.with_db(|c| versioning::diff_commits(c, &data_dir, &pack, &q.from, &q.to))
+        ensure_seeded_if_needed(&auth, &data_dir);
+        auth.with_read_db(|c| versioning::diff_commits(c, &data_dir, &pack, &q.from, &q.to))
     })
     .await;
     match res {
@@ -3935,6 +3949,7 @@ async fn api_history_merge_branch(
     let pack_ev = pack.clone();
     let src_ev = req.source.clone();
     let dst_ev = req.target_branch.clone();
+    let insecure_dev = st.insecure_dev;
     let res = tokio::task::spawn_blocking(move || {
         auth.with_db(|c| {
             versioning::merge_into_branch(
@@ -3946,6 +3961,7 @@ async fn api_history_merge_branch(
                 &user,
                 req.message.as_deref(),
                 strat,
+                insecure_dev,
             )
         })
     })

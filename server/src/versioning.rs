@@ -1,6 +1,6 @@
 use crate::builder::{
     DraftFile, DraftPack, DraftVariant, ExportUnsignedResponse, UNSIGNED_FORMAT,
-    UnsignedManifestProposal, UnsignedReleaseProposal, export_unsigned_from_draft_with_mode,
+    UnsignedManifestProposal, UnsignedReleaseProposal, export_unsigned_from_draft_with_history,
     validate_draft_basic,
 };
 use crate::publish::{
@@ -150,6 +150,8 @@ pub struct CommitDiffStats {
     pub updated: usize,
     pub removed: usize,
     pub meta_changed: bool,
+    #[serde(default)]
+    pub variants_changed: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -377,10 +379,14 @@ pub fn is_valid_ref_name(name: &str) -> bool {
     if name.is_empty() || name.len() > MAX_REF_NAME_LEN {
         return false;
     }
-    if name.eq_ignore_ascii_case("HEAD") {
+    if name.eq_ignore_ascii_case("HEAD") || name.eq_ignore_ascii_case("ALL") {
         return false;
     }
-    if name.starts_with('/') || name.ends_with('/') || name.starts_with('.') || name.ends_with('.')
+    if name.starts_with('-')
+        || name.starts_with('/')
+        || name.ends_with('/')
+        || name.starts_with('.')
+        || name.ends_with('.')
     {
         return false;
     }
@@ -393,21 +399,33 @@ pub fn is_valid_ref_name(name: &str) -> bool {
 
 pub fn suggest_variant_name_for_branch(branch: &str) -> String {
     let mut out = String::new();
+    let mut last_dash = false;
     for ch in branch.chars() {
         let c = ch.to_ascii_lowercase();
-        if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') {
+        if c.is_ascii_alphanumeric() || c == '_' {
             out.push(c);
-        } else {
+            last_dash = false;
+        } else if !last_dash {
             out.push('-');
+            last_dash = true;
         }
     }
-    let trimmed = out.trim_matches(|c: char| !c.is_ascii_alphanumeric()).to_string();
-    if trimmed.is_empty() {
+    let trimmed = out
+        .trim_matches(|c: char| !c.is_ascii_alphanumeric())
+        .to_string();
+    let candidate = if trimmed.is_empty() {
         "branch".to_string()
     } else if trimmed.len() > 48 {
-        trimmed[..48].to_string()
+        trimmed[..48]
+            .trim_end_matches(|c: char| !c.is_ascii_alphanumeric())
+            .to_string()
     } else {
         trimmed
+    };
+    if is_valid_variant_name(&candidate) {
+        candidate
+    } else {
+        "branch".to_string()
     }
 }
 
@@ -483,18 +501,30 @@ pub fn open_versioning_db(data_dir: &Path) -> Result<Connection, String> {
     Ok(conn)
 }
 
-fn open_versioning_db_readonly(data_dir: &Path) -> Option<Connection> {
+fn open_versioning_db_readonly(data_dir: &Path) -> Result<Option<Connection>, String> {
     let db_path = data_dir.join(".packsync.db");
     if !db_path.is_file() {
-        return None;
+        return Ok(None);
     }
     let conn = Connection::open_with_flags(
         &db_path,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )
-    .ok()?;
-    let _ = conn.execute_batch("PRAGMA busy_timeout=5000;");
-    Some(conn)
+    .map_err(|e| format!("open versioning DB {} read-only: {e}", db_path.display()))?;
+    conn.execute_batch("PRAGMA busy_timeout=5000;")
+        .map_err(|e| format!("configure read-only versioning DB: {e}"))?;
+    Ok(Some(conn))
+}
+
+fn versioning_tables_exist(conn: &Connection) -> Result<bool, String> {
+    conn.query_row(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'pack_commits'",
+        [],
+        |_| Ok(true),
+    )
+    .optional()
+    .map(|v| v.unwrap_or(false))
+    .map_err(|e| format!("check versioning schema: {e}"))
 }
 
 // =============================================================================
@@ -757,36 +787,28 @@ fn insert_commit_and_update_ref(
     p: &NewCommitParams<'_>,
     update_branch: Option<&str>,
     published_variant_opt: Option<&str>,
+    expected_branch_head: Option<Option<&str>>,
 ) -> Result<String, String> {
     let snapshot_json =
         serde_json::to_string(p.snapshot).map_err(|e| format!("serialize snapshot: {e}"))?;
-    let mut created_at = p.created_at;
-    let mut commit_id = compute_commit_id(
-        p.pack,
-        p.parent_id,
-        p.second_parent_id,
-        p.restored_from,
-        p.kind,
-        p.published_rev,
-        p.author,
-        p.signer_key_id,
-        p.message,
-        created_at,
-        &snapshot_json,
-    );
+    let (file_count, total_bytes) = snapshot_summary_counts(p.snapshot);
+    let blobs = collect_snapshot_blobs(p.snapshot);
 
-    while conn
-        .query_row(
-            "SELECT 1 FROM pack_commits WHERE commit_id = ?1",
-            params![commit_id],
-            |_| Ok(()),
-        )
-        .optional()
-        .map_err(|e| format!("check commit_id: {e}"))?
-        .is_some()
-    {
-        created_at += 1;
-        commit_id = compute_commit_id(
+    conn.execute_batch("BEGIN IMMEDIATE;")
+        .map_err(|e| format!("begin commit tx: {e}"))?;
+    let res: Result<String, String> = (|| {
+        if let (Some(branch), Some(expected)) = (update_branch, expected_branch_head) {
+            let current = get_ref_commit(conn, p.pack, "branch", branch)?;
+            if current.as_deref() != expected {
+                return Err(format!(
+                    "branch '{branch}' on pack '{}' was updated concurrently; please retry",
+                    p.pack
+                ));
+            }
+        }
+
+        let mut created_at = p.created_at;
+        let mut commit_id = compute_commit_id(
             p.pack,
             p.parent_id,
             p.second_parent_id,
@@ -799,14 +821,33 @@ fn insert_commit_and_update_ref(
             created_at,
             &snapshot_json,
         );
-    }
 
-    let (file_count, total_bytes) = snapshot_summary_counts(p.snapshot);
-    let blobs = collect_snapshot_blobs(p.snapshot);
+        while conn
+            .query_row(
+                "SELECT 1 FROM pack_commits WHERE commit_id = ?1",
+                params![commit_id],
+                |_| Ok(()),
+            )
+            .optional()
+            .map_err(|e| format!("check commit_id: {e}"))?
+            .is_some()
+        {
+            created_at += 1;
+            commit_id = compute_commit_id(
+                p.pack,
+                p.parent_id,
+                p.second_parent_id,
+                p.restored_from,
+                p.kind,
+                p.published_rev,
+                p.author,
+                p.signer_key_id,
+                p.message,
+                created_at,
+                &snapshot_json,
+            );
+        }
 
-    conn.execute_batch("BEGIN IMMEDIATE;")
-        .map_err(|e| format!("begin commit tx: {e}"))?;
-    let res: Result<(), String> = (|| {
         conn.execute(
             "INSERT INTO pack_commits (
                  commit_id, pack, parent_id, second_parent_id, restored_from,
@@ -865,11 +906,11 @@ fn insert_commit_and_update_ref(
             )
             .map_err(|e| format!("update branch ref {branch}: {e}"))?;
         }
-        Ok(())
+        Ok(commit_id)
     })();
 
     match res {
-        Ok(()) => {
+        Ok(commit_id) => {
             conn.execute_batch("COMMIT;")
                 .map_err(|e| format!("commit tx: {e}"))?;
             Ok(commit_id)
@@ -948,11 +989,112 @@ pub fn ensure_live_packs_seeded_with_conn(
                 },
                 Some(DEFAULT_BRANCH),
                 None,
+                Some(None),
             )?;
             seeded += 1;
         }
     }
     Ok(seeded)
+}
+
+/// Returns true if any currently live pack in `packs/index.json` has zero commits in SQLite yet.
+/// Safe to execute on a read-only WAL connection.
+pub fn has_unseeded_live_packs(conn: &Connection, data_dir: &Path) -> bool {
+    let Some(idx) = read_existing_index(&data_dir.join("packs/index.json")) else {
+        return false;
+    };
+    if idx.packs.is_empty() {
+        return false;
+    }
+    if !versioning_tables_exist(conn).unwrap_or(false) {
+        return true;
+    }
+    for p in &idx.packs {
+        let count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM pack_commits WHERE pack = ?1",
+                params![p.name],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        if count == 0 {
+            return true;
+        }
+    }
+    false
+}
+
+/// Computes the highest published manifest revision ever recorded in history for every variant of `pack`.
+/// Prevents anti-rollback client lockout when restoring an unpublished pack or re-publishing a retired variant.
+pub fn max_historical_variant_revisions(
+    conn: &Connection,
+    pack: &str,
+) -> Result<HashMap<String, u64>, String> {
+    if !versioning_tables_exist(conn)? {
+        return Ok(HashMap::new());
+    }
+    let mut stmt = conn
+        .prepare(
+            "SELECT snapshot_json FROM pack_commits
+             WHERE pack = ?1 AND published_rev IS NOT NULL",
+        )
+        .map_err(|e| format!("prepare historical variant revisions: {e}"))?;
+    let rows = stmt
+        .query_map(params![pack], |r| r.get::<_, String>(0))
+        .map_err(|e| format!("query historical variant revisions: {e}"))?;
+    let mut max_revs: HashMap<String, u64> = HashMap::new();
+    for row in rows {
+        let raw = row.map_err(|e| format!("read historical snapshot: {e}"))?;
+        if let Ok(snap) = serde_json::from_str::<PackSnapshot>(&raw) {
+            for (vn, mf) in &snap.manifests {
+                let entry = max_revs.entry(vn.clone()).or_insert(0);
+                if mf.revision > *entry {
+                    *entry = mf.revision;
+                }
+            }
+        }
+    }
+    Ok(max_revs)
+}
+
+pub fn max_historical_variant_revisions_from_dir(data_dir: &Path, pack: &str) -> HashMap<String, u64> {
+    match open_versioning_db_readonly(data_dir) {
+        Ok(Some(conn)) => max_historical_variant_revisions(&conn, pack).unwrap_or_default(),
+        _ => HashMap::new(),
+    }
+}
+
+fn snapshot_matches_live_manifests(target_snap: &PackSnapshot, live_snap: &PackSnapshot) -> bool {
+    if target_snap.unpublished || live_snap.unpublished {
+        return false;
+    }
+    let Ok(target_vars) = resolve_draft_effective_variants(&target_snap.draft) else {
+        return false;
+    };
+    if target_vars.len() != live_snap.manifests.len() {
+        return false;
+    }
+    for (vn, (t_files, _)) in &target_vars {
+        let Some(live_mf) = live_snap.manifests.get(vn) else {
+            return false;
+        };
+        if t_files.len() != live_mf.files.len() {
+            return false;
+        }
+        let t_set: BTreeMap<String, &str> = t_files
+            .iter()
+            .map(|f| (f.path.to_ascii_lowercase(), f.sha256.as_str()))
+            .collect();
+        let l_set: BTreeMap<String, &str> = live_mf
+            .files
+            .iter()
+            .map(|f| (f.path.to_ascii_lowercase(), f.sha256.as_str()))
+            .collect();
+        if t_set != l_set {
+            return false;
+        }
+    }
+    true
 }
 
 pub fn record_live_publish_commit(
@@ -962,46 +1104,80 @@ pub fn record_live_publish_commit(
     signer_key_id: Option<&str>,
     meta: Option<&VersionCommitMeta>,
 ) -> Result<String, String> {
+    record_live_publish_commit_with_variants(data_dir, pack_name, author, signer_key_id, meta, None)
+}
+
+pub fn record_live_publish_commit_with_variants(
+    data_dir: &Path,
+    pack_name: &str,
+    author: &str,
+    signer_key_id: Option<&str>,
+    meta: Option<&VersionCommitMeta>,
+    updated_variants: Option<&[String]>,
+) -> Result<String, String> {
     let conn = open_versioning_db(data_dir)?;
     let (snapshot, max_rev, manifest_signer) = snapshot_from_live_pack(data_dir, pack_name)?;
     let clean_meta = meta.map(VersionCommitMeta::sanitized).unwrap_or_default();
+    let live_variant_names: HashSet<String> = snapshot.manifests.keys().cloned().collect();
+
+    // Only accept published_variant if it actually exists live AND was touched by this publish.
+    let validated_published_variant = clean_meta.published_variant.as_deref().filter(|pv| {
+        live_variant_names.contains(*pv)
+            && updated_variants
+                .map(|uv| uv.iter().any(|v| v == pv))
+                .unwrap_or(true)
+    });
 
     let parent_id = get_ref_commit(&conn, pack_name, "branch", DEFAULT_BRANCH)?;
+    // Verify restored_from actually exists for this pack AND its resolved files match the signed live manifests.
     let restored_from = match clean_meta.restored_from.as_deref() {
-        Some(cid) => conn
-            .query_row(
-                "SELECT commit_id FROM pack_commits WHERE pack = ?1 AND commit_id = ?2",
-                params![pack_name, cid],
-                |r| r.get::<_, String>(0),
-            )
-            .optional()
-            .map_err(|e| format!("verify restored_from commit: {e}"))?,
+        Some(cid) => match load_commit_row(&conn, pack_name, cid) {
+            Ok((_, target_snap)) if snapshot_matches_live_manifests(&target_snap, &snapshot) => {
+                Some(cid.to_string())
+            }
+            _ => None,
+        },
         None => None,
     };
 
-    let second_parent_id = if let Some(ref sc) = clean_meta.source_commit {
-        let exists: Option<String> = conn
-            .query_row(
+    // CRITICAL: Publishing a branch as a side variant (published_variant.is_some()) does NOT merge
+    // that branch into `main`'s primary variant. Never record a second_parent_id merge edge for a
+    // side-variant publish, otherwise future 3-way merges of that branch into `main` compute the
+    // wrong LCA and silently drop the branch's changes!
+    let second_parent_id = if validated_published_variant.is_some() || restored_from.is_some() {
+        None
+    } else {
+        let candidate = if let Some(ref sc) = clean_meta.source_commit {
+            conn.query_row(
                 "SELECT commit_id FROM pack_commits WHERE pack = ?1 AND commit_id = ?2",
                 params![pack_name, sc],
-                |r| r.get(0),
+                |r| r.get::<_, String>(0),
             )
             .optional()
-            .map_err(|e| format!("verify source_commit: {e}"))?;
-        if exists.as_deref() == parent_id.as_deref() {
-            None
+            .map_err(|e| format!("verify source_commit: {e}"))?
+        } else if let Some(ref sb) = clean_meta.source_branch {
+            get_ref_commit(&conn, pack_name, "branch", sb)?
         } else {
-            exists
-        }
-    } else if let Some(ref sb) = clean_meta.source_branch {
-        let br_head = get_ref_commit(&conn, pack_name, "branch", sb)?;
-        if br_head.as_deref() == parent_id.as_deref() {
             None
-        } else {
-            br_head
+        };
+        match candidate {
+            Some(ref sc) => {
+                if parent_id.as_deref() == Some(sc.as_str()) {
+                    None
+                } else if let Some(ref pid) = parent_id {
+                    // Reject redundant/spoofed merge edge if `sc` is already an ancestor of `main`.
+                    let parents = load_commit_parents_map(&conn, pack_name)?;
+                    if reachable_ancestors(&parents, pid).contains(sc) {
+                        None
+                    } else {
+                        Some(sc.clone())
+                    }
+                } else {
+                    Some(sc.clone())
+                }
+            }
+            None => None,
         }
-    } else {
-        None
     };
 
     let kind = if restored_from.is_some() {
@@ -1016,7 +1192,7 @@ pub fn record_live_publish_commit(
         format!("Restore commit {} (rev {max_rev})", &rf[..10.min(rf.len())])
     } else if let (Some(sb), Some(pv)) = (
         clean_meta.source_branch.as_deref(),
-        clean_meta.published_variant.as_deref(),
+        validated_published_variant,
     ) {
         format!("Publish branch '{sb}' as variant '{pv}' (rev {max_rev})")
     } else if let Some(sb) = clean_meta.source_branch.as_deref() {
@@ -1047,11 +1223,12 @@ pub fn record_live_publish_commit(
         },
         Some(DEFAULT_BRANCH),
         None,
+        Some(parent_id.as_deref()),
     )?;
 
     if let (Some(sb), Some(pv)) = (
         clean_meta.source_branch.as_deref(),
-        clean_meta.published_variant.as_deref(),
+        validated_published_variant,
     ) && sb != DEFAULT_BRANCH
     {
         let _ = conn.execute(
@@ -1060,8 +1237,6 @@ pub fn record_live_publish_commit(
             params![pv, pack_name, sb],
         );
     }
-
-    let live_variant_names: HashSet<String> = snapshot.manifests.keys().cloned().collect();
     if let Ok(mut stmt) = conn.prepare(
         "SELECT name, published_variant FROM pack_refs
          WHERE pack = ?1 AND ref_type = 'branch' AND published_variant IS NOT NULL",
@@ -1132,6 +1307,7 @@ pub fn record_live_unpublish_commit(
         },
         Some(DEFAULT_BRANCH),
         None,
+        Some(parent_id.as_deref()),
     )?;
     let _ = conn.execute(
         "UPDATE pack_refs SET published_variant = NULL WHERE pack = ?1 AND ref_type = 'branch'",
@@ -1324,9 +1500,9 @@ pub fn find_lca(conn: &Connection, pack: &str, commit_a: &str, commit_b: &str) -
 pub fn collect_protected_history_blobs(
     data_dir: &Path,
     retention: HistoryRetentionPolicy,
-) -> HistoryGcInfo {
-    let Some(conn) = open_versioning_db_readonly(data_dir) else {
-        return HistoryGcInfo::default();
+) -> Result<HistoryGcInfo, String> {
+    let Some(conn) = open_versioning_db_readonly(data_dir)? else {
+        return Ok(HistoryGcInfo::default());
     };
     collect_protected_history_blobs_with_conn(&conn, retention)
 }
@@ -1334,37 +1510,56 @@ pub fn collect_protected_history_blobs(
 pub fn collect_protected_history_blobs_with_conn(
     conn: &Connection,
     retention: HistoryRetentionPolicy,
-) -> HistoryGcInfo {
+) -> Result<HistoryGcInfo, String> {
+    if !versioning_tables_exist(conn)? {
+        return Ok(HistoryGcInfo::default());
+    }
     let mut info = HistoryGcInfo::default();
     let now = Utc::now().timestamp();
     let cutoff = if retention.keep_days > 0 {
-        now.saturating_sub((retention.keep_days as i64).saturating_mul(86_400))
+        let keep_secs = i64::try_from(retention.keep_days)
+            .unwrap_or(i64::MAX)
+            .saturating_mul(86_400);
+        now.saturating_sub(keep_secs)
     } else {
         i64::MAX
     };
 
-    if let Ok(mut stmt) = conn.prepare("SELECT DISTINCT commit_id FROM pack_refs")
-        && let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(0))
     {
-        for cid in rows.flatten() {
-            info.protected_commit_ids.insert(cid);
+        let mut stmt = conn
+            .prepare("SELECT DISTINCT commit_id FROM pack_refs")
+            .map_err(|e| format!("prepare pack_refs for GC retention: {e}"))?;
+        let rows = stmt
+            .query_map([], |r| r.get::<_, String>(0))
+            .map_err(|e| format!("query pack_refs for GC retention: {e}"))?;
+        for row in rows {
+            info.protected_commit_ids
+                .insert(row.map_err(|e| format!("read pack_refs row: {e}"))?);
         }
     }
 
     let mut per_pack_seen: HashMap<String, usize> = HashMap::new();
-    if let Ok(mut stmt) = conn.prepare(
-        "SELECT commit_id, pack, created_at, pinned
-         FROM pack_commits
-         ORDER BY pack ASC, created_at DESC, rowid DESC",
-    ) && let Ok(rows) = stmt.query_map([], |r| {
-        Ok((
-            r.get::<_, String>(0)?,
-            r.get::<_, String>(1)?,
-            r.get::<_, i64>(2)?,
-            r.get::<_, i64>(3)?,
-        ))
-    }) {
-        for (cid, pack, created_at, pinned) in rows.flatten() {
+    {
+        let mut stmt = conn
+            .prepare(
+                "SELECT commit_id, pack, created_at, pinned
+                 FROM pack_commits
+                 ORDER BY pack ASC, created_at DESC, rowid DESC",
+            )
+            .map_err(|e| format!("prepare pack_commits for GC retention: {e}"))?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, i64>(2)?,
+                    r.get::<_, i64>(3)?,
+                ))
+            })
+            .map_err(|e| format!("query pack_commits for GC retention: {e}"))?;
+        for row in rows {
+            let (cid, pack, created_at, pinned) =
+                row.map_err(|e| format!("read pack_commits row: {e}"))?;
             let idx = per_pack_seen.entry(pack).or_insert(0);
             let in_last_n = retention.keep_last > 0 && *idx < retention.keep_last;
             *idx += 1;
@@ -1381,19 +1576,22 @@ pub fn collect_protected_history_blobs_with_conn(
         }
     }
 
-    if !info.protected_commit_ids.is_empty()
-        && let Ok(mut stmt) =
-            conn.prepare("SELECT commit_id, sha256 FROM pack_commit_blobs WHERE is_local = 1")
-        && let Ok(rows) = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
-    {
-        for (cid, sha) in rows.flatten() {
+    if !info.protected_commit_ids.is_empty() {
+        let mut stmt = conn
+            .prepare("SELECT commit_id, sha256 FROM pack_commit_blobs WHERE is_local = 1")
+            .map_err(|e| format!("prepare pack_commit_blobs for GC retention: {e}"))?;
+        let rows = stmt
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+            .map_err(|e| format!("query pack_commit_blobs for GC retention: {e}"))?;
+        for row in rows {
+            let (cid, sha) = row.map_err(|e| format!("read pack_commit_blobs row: {e}"))?;
             if info.protected_commit_ids.contains(&cid) && SHA256_RE.is_match(&sha) {
                 info.protected_local_blobs.insert(sha);
             }
         }
     }
 
-    info
+    Ok(info)
 }
 
 fn blob_exists_on_disk(data_dir: &Path, sha: &str) -> bool {
@@ -1432,25 +1630,55 @@ fn commit_blob_status(
 
 /// Marks commits whose local blobs were intentionally deleted by GC so `verify` distinguishes
 /// intentional GC archiving from unexpected missing/corrupt blobs even across policy changes.
+/// Only marks commits for blobs that no longer exist anywhere on disk (neither `blobs/` nor
+/// `draft-blobs/`), so cleaning up a redundant `draft-blobs/` duplicate never marks a live commit.
 pub fn mark_commits_pruned_for_blobs(data_dir: &Path, deleted_shas: &[String]) {
     if deleted_shas.is_empty() {
         return;
     }
-    let Ok(conn) = open_versioning_db(data_dir) else {
+    let gone_shas: Vec<&str> = deleted_shas
+        .iter()
+        .map(|raw| raw.rsplit('/').next().unwrap_or(raw.as_str()))
+        .filter(|sha| SHA256_RE.is_match(sha) && !blob_exists_on_disk(data_dir, sha))
+        .collect();
+    if gone_shas.is_empty() {
         return;
+    }
+    let conn = match open_versioning_db(data_dir) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("WARNING: failed to open versioning DB to mark GC-pruned commits: {e}");
+            return;
+        }
     };
-    let Ok(mut stmt) = conn.prepare(
-        "UPDATE pack_commits SET pruned_by_gc = 1
-         WHERE commit_id IN (
-             SELECT commit_id FROM pack_commit_blobs WHERE sha256 = ?1 AND is_local = 1
-         )",
-    ) else {
+    if let Err(e) = conn.execute_batch("BEGIN IMMEDIATE;") {
+        eprintln!("WARNING: failed to begin tx for marking GC-pruned commits: {e}");
         return;
-    };
-    for raw in deleted_shas {
-        let sha = raw.rsplit('/').next().unwrap_or(raw);
-        if SHA256_RE.is_match(sha) {
-            let _ = stmt.execute(params![sha]);
+    }
+    let res: Result<(), String> = (|| {
+        let mut stmt = conn
+            .prepare(
+                "UPDATE pack_commits SET pruned_by_gc = 1
+                 WHERE commit_id IN (
+                     SELECT commit_id FROM pack_commit_blobs WHERE sha256 = ?1 AND is_local = 1
+                 )",
+            )
+            .map_err(|e| format!("prepare pruned_by_gc update: {e}"))?;
+        for sha in &gone_shas {
+            stmt.execute(params![sha])
+                .map_err(|e| format!("mark pruned_by_gc for {sha}: {e}"))?;
+        }
+        Ok(())
+    })();
+    match res {
+        Ok(()) => {
+            if let Err(e) = conn.execute_batch("COMMIT;") {
+                eprintln!("WARNING: failed to commit GC-pruned marks: {e}");
+            }
+        }
+        Err(e) => {
+            let _ = conn.execute_batch("ROLLBACK;");
+            eprintln!("WARNING: failed to mark GC-pruned commits: {e}");
         }
     }
 }
@@ -1461,43 +1689,77 @@ pub fn verify_protected_commits(
     verified_draft_blobs: &HashSet<String>,
     retention: HistoryRetentionPolicy,
 ) -> (usize, usize, Vec<String>) {
-    let Some(conn) = open_versioning_db_readonly(data_dir) else {
-        return (0, 0, Vec::new());
+    let conn = match open_versioning_db_readonly(data_dir) {
+        Ok(Some(c)) => c,
+        Ok(None) => return (0, 0, Vec::new()),
+        Err(e) => return (0, 0, vec![format!("version history DB unreadable: {e}")]),
     };
-    let gc_info = collect_protected_history_blobs_with_conn(&conn, retention);
+    match versioning_tables_exist(&conn) {
+        Ok(false) => return (0, 0, Vec::new()),
+        Err(e) => return (0, 0, vec![format!("version history schema check failed: {e}")]),
+        Ok(true) => {}
+    }
+    let gc_info = match collect_protected_history_blobs_with_conn(&conn, retention) {
+        Ok(info) => info,
+        Err(e) => return (0, 0, vec![format!("version history retention query failed: {e}")]),
+    };
     let mut errors = Vec::new();
     let mut pruned_commits: HashSet<String> = HashSet::new();
-    if let Ok(mut stmt) = conn.prepare("SELECT commit_id FROM pack_commits WHERE pruned_by_gc != 0")
-        && let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(0))
-    {
-        for cid in rows.flatten() {
-            pruned_commits.insert(cid);
-        }
+    match conn.prepare("SELECT commit_id FROM pack_commits WHERE pruned_by_gc != 0") {
+        Ok(mut stmt) => match stmt.query_map([], |r| r.get::<_, String>(0)) {
+            Ok(rows) => {
+                for row in rows {
+                    match row {
+                        Ok(cid) => {
+                            pruned_commits.insert(cid);
+                        }
+                        Err(e) => errors.push(format!("read pruned commit row: {e}")),
+                    }
+                }
+            }
+            Err(e) => errors.push(format!("query pruned commits: {e}")),
+        },
+        Err(e) => errors.push(format!("prepare pruned commits query: {e}")),
     }
 
-    if let Ok(mut stmt) = conn.prepare(
+    match conn.prepare(
         "SELECT c.pack, c.commit_id, b.sha256
          FROM pack_commit_blobs b
          JOIN pack_commits c ON c.commit_id = b.commit_id
          WHERE b.is_local = 1",
-    ) && let Ok(rows) = stmt.query_map([], |r| {
-        Ok((
-            r.get::<_, String>(0)?,
-            r.get::<_, String>(1)?,
-            r.get::<_, String>(2)?,
-        ))
-    }) {
-        for (pack, cid, sha) in rows.flatten() {
-            if !gc_info.protected_commit_ids.contains(&cid) || pruned_commits.contains(&cid) {
-                continue;
+    ) {
+        Ok(mut stmt) => match stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        }) {
+            Ok(rows) => {
+                for row in rows {
+                    match row {
+                        Ok((pack, cid, sha)) => {
+                            if !gc_info.protected_commit_ids.contains(&cid)
+                                || pruned_commits.contains(&cid)
+                            {
+                                continue;
+                            }
+                            if !verified_public_blobs.contains(&sha)
+                                && !verified_draft_blobs.contains(&sha)
+                            {
+                                errors.push(format!(
+                                    "protected history commit {pack}@{} references missing or corrupt local blob {sha}",
+                                    &cid[..10.min(cid.len())]
+                                ));
+                            }
+                        }
+                        Err(e) => errors.push(format!("read commit blob row: {e}")),
+                    }
+                }
             }
-            if !verified_public_blobs.contains(&sha) && !verified_draft_blobs.contains(&sha) {
-                errors.push(format!(
-                    "protected history commit {pack}@{} references missing or corrupt local blob {sha}",
-                    &cid[..10.min(cid.len())]
-                ));
-            }
-        }
+            Err(e) => errors.push(format!("query commit blobs: {e}")),
+        },
+        Err(e) => errors.push(format!("prepare commit blobs query: {e}")),
     }
 
     let archived_total = gc_info
@@ -1965,28 +2227,33 @@ fn load_refs_by_commit(conn: &Connection, pack: &str) -> Result<HashMap<String, 
     Ok(map)
 }
 
-fn build_commit_summary(
+fn build_commit_summary_with_cache(
     conn: &Connection,
     data_dir: &Path,
     row: &CommitRow,
     snap: &PackSnapshot,
     refs_map: &HashMap<String, Vec<RefBadge>>,
     protected_commits: &HashSet<String>,
+    snap_cache: &mut HashMap<String, PackSnapshot>,
 ) -> CommitSummary {
     let blob_status = commit_blob_status(conn, data_dir, &row.commit_id, protected_commits);
     let diff_stats = if let Some(ref pid) = row.parent_id {
-        load_commit_row(conn, &row.pack, pid)
-            .ok()
-            .map(|(_, psnap)| {
-                let d = compute_snapshot_diff(Some(pid), Some(&psnap), &row.commit_id, snap);
-                CommitDiffStats {
-                    added: d.base_files.added.len(),
-                    replaced: d.base_files.replaced.len(),
-                    updated: d.base_files.updated.len(),
-                    removed: d.base_files.removed.len(),
-                    meta_changed: !d.meta_changes.is_empty(),
-                }
-            })
+        if !snap_cache.contains_key(pid)
+            && let Ok((_, psnap)) = load_commit_row(conn, &row.pack, pid)
+        {
+            snap_cache.insert(pid.clone(), psnap);
+        }
+        snap_cache.get(pid).map(|psnap| {
+            let d = compute_snapshot_diff(Some(pid), Some(psnap), &row.commit_id, snap);
+            CommitDiffStats {
+                added: d.base_files.added.len(),
+                replaced: d.base_files.replaced.len(),
+                updated: d.base_files.updated.len(),
+                removed: d.base_files.removed.len(),
+                meta_changed: !d.meta_changes.is_empty(),
+                variants_changed: d.variants.len(),
+            }
+        })
     } else {
         Some(CommitDiffStats {
             added: snap.draft.files.len(),
@@ -1994,6 +2261,7 @@ fn build_commit_summary(
             updated: 0,
             removed: 0,
             meta_changed: false,
+            variants_changed: snap.draft.variants.len(),
         })
     };
     CommitSummary {
@@ -2020,11 +2288,25 @@ fn build_commit_summary(
     }
 }
 
+fn build_commit_summary(
+    conn: &Connection,
+    data_dir: &Path,
+    row: &CommitRow,
+    snap: &PackSnapshot,
+    refs_map: &HashMap<String, Vec<RefBadge>>,
+    protected_commits: &HashSet<String>,
+) -> CommitSummary {
+    let mut cache = HashMap::new();
+    build_commit_summary_with_cache(conn, data_dir, row, snap, refs_map, protected_commits, &mut cache)
+}
+
 pub fn list_versioned_packs(
     conn: &Connection,
     data_dir: &Path,
 ) -> Result<Vec<VersionedPackSummary>, String> {
-    let _ = ensure_live_packs_seeded_with_conn(conn, data_dir);
+    if !versioning_tables_exist(conn)? {
+        return Ok(Vec::new());
+    }
     let live_idx = read_existing_index(&data_dir.join("packs/index.json"));
     let live_map: HashMap<String, Vec<String>> = live_idx
         .map(|idx| {
@@ -2109,7 +2391,6 @@ pub fn list_pack_refs(
     if !is_valid_pack_name(pack) {
         return Err(format!("invalid pack name '{pack}'"));
     }
-    let _ = ensure_live_packs_seeded_with_conn(conn, data_dir);
 
     let live_variants: Vec<String> = read_existing_index(&data_dir.join("packs/index.json"))
         .and_then(|idx| idx.packs.into_iter().find(|p| p.name == pack))
@@ -2244,7 +2525,6 @@ pub fn get_commit_log(
     if !is_valid_pack_name(pack) {
         return Err(format!("invalid pack name '{pack}'"));
     }
-    let _ = ensure_live_packs_seeded_with_conn(conn, data_dir);
 
     let limit = limit.clamp(1, 200);
     let spec = ref_spec.map(str::trim).filter(|s| !s.is_empty()).unwrap_or(DEFAULT_BRANCH);
@@ -2281,20 +2561,24 @@ pub fn get_commit_log(
     };
 
     let total = ordered_ids.len();
-    let gc_info = collect_protected_history_blobs_with_conn(conn, retention);
+    let gc_info = collect_protected_history_blobs_with_conn(conn, retention)?;
     let refs_map = load_refs_by_commit(conn, pack)?;
 
     let mut commits = Vec::new();
+    let mut snap_cache: HashMap<String, PackSnapshot> = HashMap::new();
     for cid in ordered_ids.into_iter().skip(offset).take(limit) {
         if let Ok((row, snap)) = load_commit_row(conn, pack, &cid) {
-            commits.push(build_commit_summary(
+            let summary = build_commit_summary_with_cache(
                 conn,
                 data_dir,
                 &row,
                 &snap,
                 &refs_map,
                 &gc_info.protected_commit_ids,
-            ));
+                &mut snap_cache,
+            );
+            snap_cache.insert(cid, snap);
+            commits.push(summary);
         }
     }
 
@@ -2319,10 +2603,9 @@ pub fn get_commit_detail(
     if !is_valid_pack_name(pack) {
         return Err(format!("invalid pack name '{pack}'"));
     }
-    let _ = ensure_live_packs_seeded_with_conn(conn, data_dir);
     let cid = resolve_ref(conn, pack, rev_spec)?;
     let (row, snap) = load_commit_row(conn, pack, &cid)?;
-    let gc_info = collect_protected_history_blobs_with_conn(conn, retention);
+    let gc_info = collect_protected_history_blobs_with_conn(conn, retention)?;
     let refs_map = load_refs_by_commit(conn, pack)?;
     let commit = build_commit_summary(
         conn,
@@ -2384,7 +2667,7 @@ pub fn collect_missing_local_blobs(data_dir: &Path, snap: &PackSnapshot) -> Vec<
 
 pub fn diff_commits(
     conn: &Connection,
-    data_dir: &Path,
+    _data_dir: &Path,
     pack: &str,
     from_spec: &str,
     to_spec: &str,
@@ -2392,7 +2675,6 @@ pub fn diff_commits(
     if !is_valid_pack_name(pack) {
         return Err(format!("invalid pack name '{pack}'"));
     }
-    let _ = ensure_live_packs_seeded_with_conn(conn, data_dir);
     let from_id = resolve_ref(conn, pack, from_spec)?;
     let to_id = resolve_ref(conn, pack, to_spec)?;
     let (_, from_snap) = load_commit_row(conn, pack, &from_id)?;
@@ -2429,6 +2711,11 @@ pub fn create_branch(
 
     if get_ref_commit(conn, pack, "branch", branch_name)?.is_some() {
         return Err(format!("branch '{branch_name}' already exists on pack '{pack}'"));
+    }
+    if get_ref_commit(conn, pack, "tag", branch_name)?.is_some() {
+        return Err(format!(
+            "a tag named '{branch_name}' already exists on pack '{pack}'; choose a distinct branch name"
+        ));
     }
     let source = from_spec
         .map(str::trim)
@@ -2481,6 +2768,11 @@ pub fn create_tag(
         return Err(format!("invalid tag name '{tag_name}'"));
     }
     let _ = ensure_live_packs_seeded_with_conn(conn, data_dir);
+    if get_ref_commit(conn, pack, "branch", tag_name)?.is_some() {
+        return Err(format!(
+            "a branch named '{tag_name}' already exists on pack '{pack}'; choose a distinct tag name"
+        ));
+    }
     let cid = resolve_ref(conn, pack, target_spec)?;
     let now = Utc::now().timestamp();
     conn.execute(
@@ -2537,7 +2829,7 @@ pub fn set_commit_pinned(
     .map_err(|e| format!("update pin for {cid}: {e}"))?;
 
     let (row, snap) = load_commit_row(conn, pack, &cid)?;
-    let gc_info = collect_protected_history_blobs_with_conn(conn, HistoryRetentionPolicy::from_env());
+    let gc_info = collect_protected_history_blobs_with_conn(conn, HistoryRetentionPolicy::from_env())?;
     let refs_map = load_refs_by_commit(conn, pack)?;
     Ok(build_commit_summary(
         conn,
@@ -2604,7 +2896,16 @@ pub fn commit_draft_to_branch(
         ));
     }
 
-    let parent_id = match get_ref_commit(conn, pack, "branch", branch_name)? {
+    let existing_branch_head = get_ref_commit(conn, pack, "branch", branch_name)?;
+    if existing_branch_head.is_none()
+        && create_if_missing
+        && get_ref_commit(conn, pack, "tag", branch_name)?.is_some()
+    {
+        return Err(format!(
+            "a tag named '{branch_name}' already exists on pack '{pack}'; choose a distinct branch name"
+        ));
+    }
+    let parent_id = match existing_branch_head.clone() {
         Some(head) => Some(head),
         None if create_if_missing => get_ref_commit(conn, pack, "branch", DEFAULT_BRANCH)?,
         None => {
@@ -2634,10 +2935,11 @@ pub fn commit_draft_to_branch(
         },
         Some(branch_name),
         None,
+        Some(existing_branch_head.as_deref()),
     )?;
 
     let (row, snap) = load_commit_row(conn, pack, &cid)?;
-    let gc_info = collect_protected_history_blobs_with_conn(conn, HistoryRetentionPolicy::from_env());
+    let gc_info = collect_protected_history_blobs_with_conn(conn, HistoryRetentionPolicy::from_env())?;
     let refs_map = load_refs_by_commit(conn, pack)?;
     Ok(build_commit_summary(
         conn,
@@ -2745,10 +3047,11 @@ pub fn restore_branch(
         },
         Some(branch_name),
         None,
+        Some(Some(current_head.as_str())),
     )?;
 
     let (row, snap) = load_commit_row(conn, pack, &new_cid)?;
-    let gc_info = collect_protected_history_blobs_with_conn(conn, HistoryRetentionPolicy::from_env());
+    let gc_info = collect_protected_history_blobs_with_conn(conn, HistoryRetentionPolicy::from_env())?;
     let refs_map = load_refs_by_commit(conn, pack)?;
     Ok((
         build_commit_summary(
@@ -2768,18 +3071,29 @@ pub fn restore_branch(
 // =============================================================================
 
 fn draft_file_eq(a: &DraftFile, b: &DraftFile) -> bool {
-    a.path == b.path && a.sha256 == b.sha256 && a.size == b.size && a.url == b.url
+    fn norm_url(u: &Option<String>) -> Option<&str> { u.as_deref().map(str::trim).filter(|s| !s.is_empty()) }
+    a.path.eq_ignore_ascii_case(&b.path)
+        && a.sha256 == b.sha256
+        && a.size == b.size
+        && norm_url(&a.url) == norm_url(&b.url)
 }
 
 fn draft_variant_eq(a: &DraftVariant, b: &DraftVariant) -> bool {
-    a.extends == b.extends
-        && a.exclude == b.exclude
-        && a.clean == b.clean
-        && a.overlays.len() == b.overlays.len()
-        && a.overlays
-            .iter()
-            .zip(b.overlays.iter())
-            .all(|(x, y)| draft_file_eq(x, y))
+    if a.extends != b.extends || a.clean != b.clean || a.overlays.len() != b.overlays.len() {
+        return false;
+    }
+    let mut ex_a = a.exclude.clone();
+    let mut ex_b = b.exclude.clone();
+    ex_a.sort();
+    ex_b.sort();
+    if ex_a != ex_b {
+        return false;
+    }
+    let mut ov_a: Vec<&DraftFile> = a.overlays.iter().collect();
+    let mut ov_b: Vec<&DraftFile> = b.overlays.iter().collect();
+    ov_a.sort_by_key(|f| f.path.to_ascii_lowercase());
+    ov_b.sort_by_key(|f| f.path.to_ascii_lowercase());
+    ov_a.iter().zip(ov_b.iter()).all(|(x, y)| draft_file_eq(x, y))
 }
 
 fn merge_opt_field<T: Clone + PartialEq>(
@@ -3023,6 +3337,7 @@ pub fn three_way_merge_drafts(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn merge_into_branch(
     conn: &Connection,
     data_dir: &Path,
@@ -3032,6 +3347,7 @@ pub fn merge_into_branch(
     author: &str,
     message: Option<&str>,
     strategy: MergeStrategy,
+    insecure_dev: bool,
 ) -> Result<MergeResult, String> {
     if !is_valid_pack_name(pack) {
         return Err(format!("invalid pack name '{pack}'"));
@@ -3079,6 +3395,11 @@ pub fn merge_into_branch(
     if source_snap.unpublished {
         return Err("cannot merge an unpublish tombstone commit".into());
     }
+    if target_snap.unpublished {
+        return Err(format!(
+            "cannot merge into unpublish tombstone on branch '{target_branch}'; restore or commit a pack snapshot first"
+        ));
+    }
 
     let fast_forward = lca.as_deref() == Some(target_cid.as_str());
     let (merged_draft, conflicts) = if fast_forward {
@@ -3107,6 +3428,11 @@ pub fn merge_into_branch(
             conflicts,
         });
     }
+
+    validate_draft_basic(&merged_draft, insecure_dev)
+        .map_err(|e| format!("merged snapshot is invalid: {e}"))?;
+    resolve_draft_effective_variants(&merged_draft)
+        .map_err(|e| format!("merged snapshot variants are invalid: {e}"))?;
 
     let snapshot = PackSnapshot {
         schema: 1,
@@ -3148,10 +3474,11 @@ pub fn merge_into_branch(
         },
         Some(target_branch),
         None,
+        Some(Some(target_cid.as_str())),
     )?;
 
     let (row, snap) = load_commit_row(conn, pack, &new_cid)?;
-    let gc_info = collect_protected_history_blobs_with_conn(conn, HistoryRetentionPolicy::from_env());
+    let gc_info = collect_protected_history_blobs_with_conn(conn, HistoryRetentionPolicy::from_env())?;
     let refs_map = load_refs_by_commit(conn, pack)?;
     let summary = build_commit_summary(
         conn,
@@ -3212,12 +3539,14 @@ pub fn export_unsigned_restore(
         ));
     }
 
-    let mut resp = export_unsigned_from_draft_with_mode(
+    let hist_revs = max_historical_variant_revisions(conn, pack)?;
+    let mut resp = export_unsigned_from_draft_with_history(
         &target_snap.draft,
         data_dir,
         public_base_url,
         actor_user,
         insecure_dev,
+        Some(&hist_revs),
     )?;
 
     let short = &target_cid[..10.min(target_cid.len())];
@@ -3272,14 +3601,22 @@ pub fn export_unsigned_publish_branch_to_main(
 
     let draft_to_export = if three_way {
         if let Some(main_cid) = get_ref_commit(conn, pack, "branch", DEFAULT_BRANCH)? {
-            if main_cid == source_cid {
+            let (_, main_snap) = load_commit_row(conn, pack, &main_cid)?;
+            if main_snap.unpublished {
                 source_snap.draft.clone()
+            } else if main_cid == source_cid {
+                return Err(format!(
+                    "main is already at '{source_spec}' (nothing to merge)"
+                ));
             } else {
                 let lca = find_lca(conn, pack, &main_cid, &source_cid)?;
-                if lca.as_deref() == Some(main_cid.as_str()) {
+                if lca.as_deref() == Some(source_cid.as_str()) {
+                    return Err(format!(
+                        "main already includes '{source_spec}' (nothing to merge)"
+                    ));
+                } else if lca.as_deref() == Some(main_cid.as_str()) {
                     source_snap.draft.clone()
                 } else {
-                    let (_, main_snap) = load_commit_row(conn, pack, &main_cid)?;
                     let base_snap = match lca.as_deref() {
                         Some(bid) => Some(load_commit_row(conn, pack, bid)?.1),
                         None => None,
@@ -3303,12 +3640,14 @@ pub fn export_unsigned_publish_branch_to_main(
         source_snap.draft.clone()
     };
 
-    let mut resp = export_unsigned_from_draft_with_mode(
+    let hist_revs = max_historical_variant_revisions(conn, pack)?;
+    let mut resp = export_unsigned_from_draft_with_history(
         &draft_to_export,
         data_dir,
         public_base_url,
         actor_user,
         insecure_dev,
+        Some(&hist_revs),
     )?;
 
     let short = &source_cid[..10.min(source_cid.len())];
@@ -3353,7 +3692,7 @@ pub fn export_unsigned_branch_as_variant(
     }
     if !is_valid_variant_name(target_variant) {
         return Err(format!(
-            "invalid target variant name '{target_variant}' (use lowercase alphanumeric, '.', '_', '-')"
+            "invalid target variant name '{target_variant}' (use lowercase alphanumeric, '_', '-')"
         ));
     }
     let base_url = validate_public_base_url(public_base_url, insecure_dev)?;
@@ -3452,7 +3791,13 @@ pub fn export_unsigned_branch_as_variant(
             .join(target_variant)
             .join("manifest.json"),
     );
-    let next_rev = old_mf.as_ref().map(|m| m.revision + 1).unwrap_or(1);
+    let next_rev = match old_mf.as_ref() {
+        Some(m) => m.revision + 1,
+        None => {
+            let hist_revs = max_historical_variant_revisions(conn, pack)?;
+            hist_revs.get(target_variant).copied().unwrap_or(0) + 1
+        }
+    };
     let total_bytes: u64 = entries.iter().map(|e| e.size).sum();
 
     let payload = ManifestPayload {
@@ -3477,19 +3822,54 @@ pub fn export_unsigned_branch_as_variant(
         .map_err(|e| format!("serialize manifest {pack}/{target_variant}: {e}"))?;
     let manifest_sha256 = hex::encode(Sha256::digest(&payload_bytes));
 
+    let old_index = read_existing_index(&packs_dir.join("index.json"));
+    let prev_vi = old_index
+        .as_ref()
+        .and_then(|oi| oi.packs.iter().find(|p| p.name == pack))
+        .filter(|op| {
+            op.minecraft == source_snap.draft.minecraft && op.loader == source_snap.draft.loader
+        })
+        .and_then(|op| op.variants.get(target_variant));
+    let (mrpack, mrpack_sha256) = match prev_vi {
+        Some(pv)
+            if pv.mrpack.is_some()
+                && pv.mrpack_sha256.is_some()
+                && packs_dir
+                    .join(pack)
+                    .join(target_variant)
+                    .join("pack.mrpack")
+                    .is_file() =>
+        {
+            (pv.mrpack.clone(), pv.mrpack_sha256.clone())
+        }
+        _ => (None, None),
+    };
+    let (prism, prism_sha256) = match prev_vi {
+        Some(pv)
+            if pv.prism.is_some()
+                && pv.prism_sha256.is_some()
+                && packs_dir
+                    .join(pack)
+                    .join(target_variant)
+                    .join("prism.zip")
+                    .is_file() =>
+        {
+            (pv.prism.clone(), pv.prism_sha256.clone())
+        }
+        _ => (None, None),
+    };
+
     let new_var_info = IndexVariantInfo {
         url: format!("{base_url}/packs/{pack}/{target_variant}/manifest.json"),
         files: payload.files.len(),
         bytes: total_bytes,
         revision: Some(next_rev),
         manifest_sha256: Some(manifest_sha256),
-        mrpack: None,
-        mrpack_sha256: None,
-        prism: None,
-        prism_sha256: None,
+        mrpack,
+        mrpack_sha256,
+        prism,
+        prism_sha256,
     };
-
-    let old_index = read_existing_index(&packs_dir.join("index.json"));
     let mut merged_packs: BTreeMap<String, IndexPackInfo> = old_index
         .as_ref()
         .map(|oi| {
@@ -3686,6 +4066,13 @@ mod tests {
         assert!(!is_valid_ref_name("trailing/"));
         assert!(!is_valid_ref_name("a//b"));
         assert!(!is_valid_ref_name("has space"));
+        assert!(!is_valid_ref_name("--all"));
+        assert!(!is_valid_ref_name("ALL"));
+        assert!(!is_valid_ref_name("-leading-dash"));
+        let suggested = suggest_variant_name_for_branch("feature/create-6.0");
+        assert_eq!(suggested, "feature-create-6-0");
+        assert!(is_valid_variant_name(&suggested));
+        assert!(is_valid_variant_name(&suggest_variant_name_for_branch("v1.2.3")));
     }
 
     #[test]
@@ -3735,7 +4122,7 @@ mod tests {
         let c_exp = commit_draft_to_branch(&conn, data, "foggia", "exp", &d_exp, "alice", "add c", false, true).unwrap();
         assert_eq!(c_exp.parent_id.as_deref(), Some(c1.commit_id.as_str()));
 
-        let mres = merge_into_branch(&conn, data, "foggia", "exp", "dev", "alice", None, MergeStrategy::Fail).unwrap();
+        let mres = merge_into_branch(&conn, data, "foggia", "exp", "dev", "alice", None, MergeStrategy::Fail, true).unwrap();
         assert!(mres.merged);
         assert!(mres.conflicts.is_empty());
         let merged_cid = mres.new_commit.as_ref().unwrap().commit_id.clone();
@@ -3763,12 +4150,12 @@ mod tests {
         );
         commit_draft_to_branch(&conn, data, "foggia", "exp", &d_exp_conf, "bob", "exp edits a", false, true).unwrap();
 
-        let conf_res = merge_into_branch(&conn, data, "foggia", "exp", "dev", "alice", None, MergeStrategy::Fail).unwrap();
+        let conf_res = merge_into_branch(&conn, data, "foggia", "exp", "dev", "alice", None, MergeStrategy::Fail, true).unwrap();
         assert!(!conf_res.merged);
         assert_eq!(conf_res.conflicts.len(), 1);
         assert_eq!(conf_res.conflicts[0].target, "mods/a-1.0.jar");
 
-        let res_theirs = merge_into_branch(&conn, data, "foggia", "exp", "dev", "alice", None, MergeStrategy::Theirs).unwrap();
+        let res_theirs = merge_into_branch(&conn, data, "foggia", "exp", "dev", "alice", None, MergeStrategy::Theirs, true).unwrap();
         assert!(res_theirs.merged);
         let det2 = get_commit_detail(&conn, data, "foggia", "dev", HistoryRetentionPolicy::default()).unwrap();
         let a_entry = det2.snapshot.draft.files.iter().find(|f| f.path == "mods/a-1.0.jar").unwrap();
@@ -3797,7 +4184,7 @@ mod tests {
         let info = collect_protected_history_blobs_with_conn(
             &conn,
             HistoryRetentionPolicy { keep_last: 1, keep_days: 0 },
-        );
+        ).unwrap();
         assert!(info.protected_commit_ids.contains(&cids[0]));
         assert!(info.protected_commit_ids.contains(&cids[1]));
         assert!(!info.protected_commit_ids.contains(&cids[2]));
@@ -3855,12 +4242,12 @@ mod tests {
 
         // Publish rev 1 (mod-v1)
         let d1 = mk_draft("foggia", vec![mk_file("mods/cool-1.0.jar", &sha1, sz1, None)]);
-        let exp1 = export_unsigned_from_draft_with_mode(&d1, data, base_url, "alice", false).unwrap();
+        let exp1 = export_unsigned_from_draft_with_history(&d1, data, base_url, "alice", false, None).unwrap();
         sign_and_apply(exp1.proposal);
 
         // Publish rev 2 (mod-v2 replaces mod-v1)
         let d2 = mk_draft("foggia", vec![mk_file("mods/cool-2.0.jar", &sha2, sz2, None)]);
-        let exp2 = export_unsigned_from_draft_with_mode(&d2, data, base_url, "alice", false).unwrap();
+        let exp2 = export_unsigned_from_draft_with_history(&d2, data, base_url, "alice", false, None).unwrap();
         sign_and_apply(exp2.proposal);
 
         let conn = open_versioning_db(data).unwrap();
@@ -4003,5 +4390,444 @@ mod tests {
         assert!(prot_n >= 2);
         assert!(arch_n >= 1);
         assert!(rep.ok, "verify should pass after intentional GC archiving: {:?}", rep.errors);
+    }
+
+    #[test]
+    fn side_variant_publish_does_not_poison_merge_lca() {
+        use crate::crypto::{CTX_INDEX, CTX_MANIFEST, HybridKeyPair, sign_envelope};
+        use crate::remote::{PublishCommitRequest, SignedManifestCommit, apply_commit_request};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let data = tmp.path();
+        let kp = HybridKeyPair::generate(Some("tester".into())).unwrap();
+        let pk = kp.to_public().unwrap();
+        let base_url = "https://packs.example.com";
+
+        let sign_and_apply = |prop: UnsignedReleaseProposal| {
+            let idx_bytes = serde_json::to_vec_pretty(&prop.index_payload).unwrap();
+            let idx_env = sign_envelope(&idx_bytes, CTX_INDEX, &[&kp]).unwrap();
+            let manifests = prop
+                .manifests
+                .into_iter()
+                .map(|m| {
+                    let mb = serde_json::to_vec_pretty(&m.payload).unwrap();
+                    SignedManifestCommit {
+                        pack: m.pack,
+                        variant: m.variant,
+                        envelope: sign_envelope(&mb, CTX_MANIFEST, &[&kp]).unwrap(),
+                    }
+                })
+                .collect();
+            let req = PublishCommitRequest {
+                action: prop.action,
+                index_envelope: idx_env,
+                manifests,
+                removed_variants: prop.removed_variants,
+                removed_packs: prop.removed_packs,
+                version_meta: prop.version_meta,
+            };
+            apply_commit_request(req, data, &[pk.clone()], None, "alice", "test", false).unwrap()
+        };
+
+        let (sha1, sz1) = write_blob(data, b"base-mod");
+        let (sha_beta, sz_beta) = write_blob(data, b"beta-mod");
+
+        let d1 = mk_draft("foggia", vec![mk_file("mods/base-1.0.jar", &sha1, sz1, None)]);
+        sign_and_apply(
+            export_unsigned_from_draft_with_history(&d1, data, base_url, "alice", false, None)
+                .unwrap()
+                .proposal,
+        );
+
+        let conn = open_versioning_db(data).unwrap();
+        create_branch(&conn, data, "foggia", "beta", Some("main"), "alice").unwrap();
+        let d_beta = mk_draft(
+            "foggia",
+            vec![
+                mk_file("mods/base-1.0.jar", &sha1, sz1, None),
+                mk_file("mods/beta-1.0.jar", &sha_beta, sz_beta, None),
+            ],
+        );
+        let b1 = commit_draft_to_branch(&conn, data, "foggia", "beta", &d_beta, "alice", "add beta mod", false, false).unwrap();
+
+        // Publish `beta` as live side variant `beta`
+        let exp_var = export_unsigned_branch_as_variant(
+            &conn, data, "foggia", "beta", None, "beta", base_url, "alice", false, None,
+        ).unwrap();
+        sign_and_apply(exp_var.proposal);
+
+        // `main` commit must NOT have `second_parent_id = b1` or kind == "merge", and `diff_stats.variants_changed >= 1`
+        let log = get_commit_log(&conn, data, "foggia", Some("main"), 10, 0, HistoryRetentionPolicy::default()).unwrap();
+        assert_eq!(log.commits[0].kind, "publish");
+        assert!(log.commits[0].second_parent_id.is_none());
+        assert!(log.commits[0].diff_stats.as_ref().unwrap().variants_changed >= 1);
+
+        // `beta` must STILL be 1 commit ahead of `main`
+        let refs = list_pack_refs(&conn, data, "foggia").unwrap();
+        let beta_ref = refs.branches.iter().find(|b| b.name == "beta").unwrap();
+        assert_eq!(beta_ref.ahead_of_main, 1);
+        assert_eq!(beta_ref.published_variant.as_deref(), Some("beta"));
+
+        // Now merge `beta` into `main`: `full` MUST receive `mods/beta-1.0.jar`!
+        let (exp_merge_opt, conflicts) = export_unsigned_publish_branch_to_main(
+            &conn, data, "foggia", "beta", base_url, "alice", false, None, true, MergeStrategy::Fail,
+        ).unwrap();
+        assert!(conflicts.is_empty());
+        let exp_merge = exp_merge_opt.unwrap();
+        let full_mf = exp_merge.proposal.manifests.iter().find(|m| m.variant == "full").unwrap();
+        assert!(
+            full_mf.payload.files.iter().any(|f| f.path == "mods/beta-1.0.jar"),
+            "beta mod must not be dropped when merging beta into main after side-variant publish"
+        );
+        sign_and_apply(exp_merge.proposal);
+
+        // After merging to main, `main` HEAD is now a real merge commit with second_parent_id = b1
+        let log_after = get_commit_log(&conn, data, "foggia", Some("main"), 10, 0, HistoryRetentionPolicy::default()).unwrap();
+        assert_eq!(log_after.commits[0].kind, "merge");
+        assert_eq!(log_after.commits[0].second_parent_id.as_deref(), Some(b1.commit_id.as_str()));
+
+        // Re-merging an already-merged branch into main must be rejected cleanly (no no-op bump)
+        let dup_err = export_unsigned_publish_branch_to_main(
+            &conn, data, "foggia", "beta", base_url, "alice", false, None, true, MergeStrategy::Fail,
+        )
+        .unwrap_err();
+        assert!(dup_err.contains("already includes"), "{dup_err}");
+    }
+
+    #[test]
+    fn redundant_draft_blob_gc_does_not_mark_live_commit_pruned() {
+        use crate::crypto::{CTX_INDEX, CTX_MANIFEST, HybridKeyPair, sign_envelope};
+        use crate::remote::{PublishCommitRequest, SignedManifestCommit, apply_commit_request};
+        use crate::storage::{
+            atomic_write_json_private, gc_data_report_with_retention, verify_data_report_with_root,
+        };
+
+        let tmp = tempfile::tempdir().unwrap();
+        let data = tmp.path();
+        let kp = HybridKeyPair::generate(Some("tester".into())).unwrap();
+        let pk = kp.to_public().unwrap();
+        let base_url = "https://packs.example.com";
+
+        let (sha1, sz1) = write_blob(data, b"live-mod-bytes");
+        let d1 = mk_draft("foggia", vec![mk_file("mods/live-1.0.jar", &sha1, sz1, None)]);
+        let exp1 = export_unsigned_from_draft_with_history(&d1, data, base_url, "alice", false, None).unwrap();
+        let idx_env = sign_envelope(&serde_json::to_vec_pretty(&exp1.proposal.index_payload).unwrap(), CTX_INDEX, &[&kp]).unwrap();
+        let mf_env = sign_envelope(&serde_json::to_vec_pretty(&exp1.proposal.manifests[0].payload).unwrap(), CTX_MANIFEST, &[&kp]).unwrap();
+        apply_commit_request(
+            PublishCommitRequest {
+                action: "publish".into(),
+                index_envelope: idx_env,
+                manifests: vec![SignedManifestCommit { pack: "foggia".into(), variant: "full".into(), envelope: mf_env }],
+                removed_variants: vec![],
+                removed_packs: vec![],
+                version_meta: None,
+            },
+            data, &[pk], None, "alice", "test", false,
+        ).unwrap();
+
+        // Place a redundant duplicate of sha1 in draft-blobs/ and expire its GC grace period
+        atomic_write_bytes(&data.join(DRAFT_BLOBS_DIR).join(&sha1), b"live-mod-bytes").unwrap();
+        atomic_write_json_private(
+            &data.join(".gc-state.json"),
+            &serde_json::json!({
+                "first_unreferenced_at": {},
+                "first_unreferenced_draft_blobs": { sha1.clone(): "2020-01-01T00:00:00Z" }
+            }),
+        ).unwrap();
+
+        let gc = gc_data_report_with_retention(data, 3600, false, HistoryRetentionPolicy::default()).unwrap();
+        assert!(!data.join(DRAFT_BLOBS_DIR).join(&sha1).exists(), "redundant draft copy should be cleaned");
+        assert!(data.join("blobs").join(&sha1).is_file(), "public live blob must remain");
+        assert_eq!(gc.deleted_blobs, vec![format!("{DRAFT_BLOBS_DIR}/{sha1}")]);
+
+        // Live main commit must NOT be marked pruned_by_gc = 1!
+        let conn = open_versioning_db(data).unwrap();
+        let pruned_count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM pack_commits WHERE pruned_by_gc != 0", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(pruned_count, 0, "live commit must not be marked pruned_by_gc when public blob exists");
+
+        let vrep = verify_data_report_with_root(data, None, None, false).unwrap();
+        assert!(vrep.ok);
+        assert_eq!(vrep.protected_commits_verified, 1);
+        assert_eq!(vrep.archived_commits, 0);
+
+        // If public blob is later lost unexpectedly, verify_protected_commits MUST catch it!
+        let (_, _, errs) = verify_protected_commits(data, &HashSet::new(), &HashSet::new(), HistoryRetentionPolicy::default());
+        assert!(!errs.is_empty(), "verify must detect missing blob on live commit");
+    }
+
+    #[test]
+    fn monotonic_revisions_preserved_across_unpublish_restore_and_variant_retirement() {
+        use crate::crypto::{CTX_INDEX, CTX_MANIFEST, HybridKeyPair, sign_envelope};
+        use crate::remote::{PublishCommitRequest, SignedManifestCommit, apply_commit_request};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let data = tmp.path();
+        let kp = HybridKeyPair::generate(Some("tester".into())).unwrap();
+        let pk = kp.to_public().unwrap();
+        let base_url = "https://packs.example.com";
+
+        let sign_and_apply = |prop: UnsignedReleaseProposal| {
+            let idx_env = sign_envelope(&serde_json::to_vec_pretty(&prop.index_payload).unwrap(), CTX_INDEX, &[&kp]).unwrap();
+            let manifests = prop.manifests.into_iter().map(|m| {
+                let mb = serde_json::to_vec_pretty(&m.payload).unwrap();
+                SignedManifestCommit {
+                    pack: m.pack,
+                    variant: m.variant,
+                    envelope: sign_envelope(&mb, CTX_MANIFEST, &[&kp]).unwrap(),
+                }
+            }).collect();
+            apply_commit_request(
+                PublishCommitRequest {
+                    action: prop.action,
+                    index_envelope: idx_env,
+                    manifests,
+                    removed_variants: prop.removed_variants,
+                    removed_packs: prop.removed_packs,
+                    version_meta: prop.version_meta,
+                },
+                data, &[pk.clone()], None, "alice", "test", false,
+            ).unwrap()
+        };
+
+        let (sha1, sz1) = write_blob(data, b"mod-v1");
+        let (sha2, sz2) = write_blob(data, b"mod-v2");
+
+        // Publish full rev 1, then rev 2
+        let d1 = mk_draft("foggia", vec![mk_file("mods/a-1.0.jar", &sha1, sz1, None)]);
+        sign_and_apply(export_unsigned_from_draft_with_history(&d1, data, base_url, "alice", false, None).unwrap().proposal);
+        let d2 = mk_draft("foggia", vec![mk_file("mods/a-2.0.jar", &sha2, sz2, None)]);
+        sign_and_apply(export_unsigned_from_draft_with_history(&d2, data, base_url, "alice", false, None).unwrap().proposal);
+
+        // Publish branch `beta` as variant `beta` (rev 1), update to rev 2, then retire it
+        let conn = open_versioning_db(data).unwrap();
+        create_branch(&conn, data, "foggia", "beta", Some("main"), "alice").unwrap();
+        let exp_b1 = export_unsigned_branch_as_variant(&conn, data, "foggia", "beta", None, "beta", base_url, "alice", false, None).unwrap();
+        assert_eq!(exp_b1.proposal.manifests[0].payload.revision, 1);
+        sign_and_apply(exp_b1.proposal);
+        let exp_b2 = export_unsigned_branch_as_variant(&conn, data, "foggia", "beta", None, "beta", base_url, "alice", false, None).unwrap();
+        assert_eq!(exp_b2.proposal.manifests[0].payload.revision, 2);
+        sign_and_apply(exp_b2.proposal);
+
+        // Also place fake mrpack/prism on disk + index to verify preservation on update
+        atomic_write_bytes(&data.join("packs/foggia/beta/pack.mrpack"), b"mrpack").unwrap();
+        atomic_write_bytes(&data.join("packs/foggia/beta/prism.zip"), b"prism").unwrap();
+
+        let exp_rem = export_unsigned_remove_variant(data, "foggia", "beta", base_url, "alice", false).unwrap();
+        sign_and_apply(exp_rem.proposal);
+        assert!(!data.join("packs/foggia/beta").exists());
+
+        // Re-publishing retired variant `beta` MUST jump to rev 3 (not reset to 1!)
+        let exp_b3 = export_unsigned_branch_as_variant(&conn, data, "foggia", "beta", None, "beta", base_url, "alice", false, None).unwrap();
+        assert_eq!(exp_b3.proposal.manifests[0].payload.revision, 3);
+
+        // Unpublish entire pack `foggia`
+        let exp_unpub = crate::builder::export_unsigned_unpublish("foggia", data, base_url, "alice").unwrap();
+        sign_and_apply(exp_unpub.proposal);
+        assert!(!data.join("packs/foggia").exists());
+
+        // Restoring rev:2 onto unpublished pack MUST produce full rev 3 (not reset to 1!)
+        let exp_res = export_unsigned_restore(&conn, data, "foggia", "rev:2", base_url, "alice", false, None).unwrap();
+        let full_res = exp_res.proposal.manifests.iter().find(|m| m.variant == "full").unwrap();
+        assert_eq!(full_res.payload.revision, 3);
+
+        // Merging branch `beta` onto unpublished `main` tombstone must keep all branch files & use rev 3
+        let (exp_m, confs) = export_unsigned_publish_branch_to_main(
+            &conn, data, "foggia", "beta", base_url, "alice", false, None, true, MergeStrategy::Fail,
+        ).unwrap();
+        assert!(confs.is_empty());
+        let full_m = exp_m.unwrap().proposal.manifests.into_iter().find(|m| m.variant == "full").unwrap();
+        assert_eq!(full_m.payload.revision, 3);
+        assert_eq!(full_m.payload.files.len(), 1);
+    }
+
+    #[test]
+    fn gc_and_verify_fail_closed_on_corrupt_db_and_saturate_keep_days() {
+        use crate::storage::gc_data_report_with_retention;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let data = tmp.path();
+        let conn = open_versioning_db(data).unwrap();
+        let (sha, sz) = write_blob(data, b"keep-days-test");
+        let d = mk_draft("pack1", vec![mk_file("mods/x.jar", &sha, sz, None)]);
+        let c = commit_draft_to_branch(&conn, data, "pack1", "dev", &d, "u", "c1", true, true).unwrap();
+
+        // Huge keep_days must saturate instead of wrapping negative
+        let info = collect_protected_history_blobs_with_conn(
+            &conn,
+            HistoryRetentionPolicy { keep_last: 0, keep_days: u64::MAX },
+        ).unwrap();
+        assert!(info.protected_commit_ids.contains(&c.commit_id));
+        drop(conn);
+
+        // Corrupt .packsync.db -> both GC and verify must fail closed
+        fs::write(data.join(".packsync.db"), b"not-a-valid-sqlite-database").unwrap();
+        let gc_res = gc_data_report_with_retention(data, 3600, true, HistoryRetentionPolicy::default());
+        assert!(gc_res.is_err(), "GC must fail closed when .packsync.db is unreadable/corrupt");
+
+        let (_, _, errs) = verify_protected_commits(data, &HashSet::new(), &HashSet::new(), HistoryRetentionPolicy::default());
+        assert!(!errs.is_empty(), "verify must report an error when .packsync.db is unreadable/corrupt");
+    }
+
+    #[test]
+    fn unsigned_version_meta_spoofing_rejected_and_silent_unpublish_recorded() {
+        use crate::crypto::{CTX_INDEX, CTX_MANIFEST, HybridKeyPair, sign_envelope};
+        use crate::remote::{PublishCommitRequest, SignedManifestCommit, apply_commit_request};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let data = tmp.path();
+        let kp = HybridKeyPair::generate(Some("tester".into())).unwrap();
+        let pk = kp.to_public().unwrap();
+        let base_url = "https://packs.example.com";
+
+        let (sha1, sz1) = write_blob(data, b"v1");
+        let (sha2, sz2) = write_blob(data, b"v2");
+        let (sha3, sz3) = write_blob(data, b"v3");
+
+        let publish_draft = |d: &DraftPack, vmeta: Option<VersionCommitMeta>| {
+            let exp = export_unsigned_from_draft_with_history(d, data, base_url, "alice", false, None).unwrap();
+            let idx_env = sign_envelope(&serde_json::to_vec_pretty(&exp.proposal.index_payload).unwrap(), CTX_INDEX, &[&kp]).unwrap();
+            let mf_env = sign_envelope(&serde_json::to_vec_pretty(&exp.proposal.manifests[0].payload).unwrap(), CTX_MANIFEST, &[&kp]).unwrap();
+            apply_commit_request(
+                PublishCommitRequest {
+                    action: "publish".into(),
+                    index_envelope: idx_env,
+                    manifests: vec![SignedManifestCommit { pack: d.name.clone(), variant: "full".into(), envelope: mf_env }],
+                    removed_variants: vec![],
+                    removed_packs: vec![],
+                    version_meta: vmeta,
+                },
+                data, &[pk.clone()], None, "alice", "test", false,
+            ).unwrap();
+        };
+
+        let d1 = mk_draft("foggia", vec![mk_file("mods/a-1.jar", &sha1, sz1, None)]);
+        publish_draft(&d1, None);
+        let d2 = mk_draft("foggia", vec![mk_file("mods/a-2.jar", &sha2, sz2, None)]);
+        publish_draft(&d2, None);
+
+        let conn = open_versioning_db(data).unwrap();
+        let log2 = get_commit_log(&conn, data, "foggia", Some("main"), 10, 0, HistoryRetentionPolicy::default()).unwrap();
+        let rev1_cid = log2.commits[1].commit_id.clone();
+        create_branch(&conn, data, "foggia", "beta", Some(&rev1_cid), "alice").unwrap();
+
+        // Attempt to spoof restored_from=rev1_cid, source_commit=rev1_cid, and published_variant="nonexistent" on a rev 3 publish
+        let d3 = mk_draft("foggia", vec![mk_file("mods/a-3.jar", &sha3, sz3, None)]);
+        publish_draft(
+            &d3,
+            Some(VersionCommitMeta {
+                message: Some("legit rev 3".into()),
+                restored_from: Some(rev1_cid.clone()),
+                source_branch: Some("beta".into()),
+                source_commit: Some(rev1_cid.clone()),
+                published_variant: Some("other".into()),
+            }),
+        );
+
+        let log3 = get_commit_log(&conn, data, "foggia", Some("main"), 10, 0, HistoryRetentionPolicy::default()).unwrap();
+        assert_eq!(log3.commits[0].kind, "publish");
+        assert!(log3.commits[0].restored_from.is_none(), "forged restored_from must be rejected");
+        assert!(log3.commits[0].second_parent_id.is_none(), "ancestor source_commit must not become merge parent");
+        let refs = list_pack_refs(&conn, data, "foggia").unwrap();
+        let beta = refs.branches.iter().find(|b| b.name == "beta").unwrap();
+        assert!(beta.published_variant.is_none());
+
+        // Now submit a signed index dropping `foggia` WITHOUT listing it in `removed_packs`
+        let old_idx = read_existing_index(&data.join("packs/index.json")).unwrap();
+        let empty_idx = IndexPayload {
+            schema: 2,
+            revision: old_idx.revision + 1,
+            generated: Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true),
+            expires: None,
+            installer: None,
+            installer_sha256: None,
+            packs: vec![],
+        };
+        let idx_env = sign_envelope(&serde_json::to_vec_pretty(&empty_idx).unwrap(), CTX_INDEX, &[&kp]).unwrap();
+        apply_commit_request(
+            PublishCommitRequest {
+                action: "publish".into(),
+                index_envelope: idx_env,
+                manifests: vec![],
+                removed_variants: vec![],
+                removed_packs: vec![], // intentionally omitted!
+                version_meta: None,
+            },
+            data, &[pk], None, "alice", "test", false,
+        ).unwrap();
+
+        let log4 = get_commit_log(&conn, data, "foggia", Some("main"), 10, 0, HistoryRetentionPolicy::default()).unwrap();
+        assert_eq!(log4.commits[0].kind, "unpublish");
+        assert!(log4.commits[0].unpublished);
+    }
+
+    #[test]
+    fn merge_validation_rejects_prefix_collision_extends_cycle_and_branch_tag_collision() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data = tmp.path();
+        let conn = open_versioning_db(data).unwrap();
+
+        let (sha1, sz1) = write_blob(data, b"f1");
+        let (sha2, sz2) = write_blob(data, b"f2");
+        let (sha3, sz3) = write_blob(data, b"f3");
+
+        // Normalized url None vs Some("") must NOT cause a false merge conflict
+        let base_d = mk_draft("pack1", vec![mk_file("mods/base.jar", &sha1, sz1, None)]);
+        let mut ours_d = base_d.clone();
+        ours_d.files[0].url = Some(String::new());
+        let mut theirs_d = base_d.clone();
+        theirs_d.files[0].url = None;
+        let (_, confs) = three_way_merge_drafts(Some(&base_d), &ours_d, &theirs_d, MergeStrategy::Fail);
+        assert!(confs.is_empty(), "None vs empty url must not conflict");
+
+        // Branch/tag name collision rejection
+        let c1 = commit_draft_to_branch(&conn, data, "pack1", "dev", &base_d, "alice", "init", true, true).unwrap();
+        assert!(create_tag(&conn, data, "pack1", "dev", &c1.commit_id, "alice").is_err());
+        create_tag(&conn, data, "pack1", "v1", &c1.commit_id, "alice").unwrap();
+        assert!(create_branch(&conn, data, "pack1", "v1", Some(&c1.commit_id), "alice").is_err());
+
+        // Prefix collision introduced only by merging two individually-valid branches
+        create_branch(&conn, data, "pack1", "b_dir", Some(&c1.commit_id), "alice").unwrap();
+        let mut d_file = base_d.clone();
+        d_file.files.push(mk_file("mods/foo", &sha2, sz2, None));
+        commit_draft_to_branch(&conn, data, "pack1", "dev", &d_file, "alice", "add file mods/foo", false, true).unwrap();
+
+        let mut d_dir = base_d.clone();
+        d_dir.files.push(mk_file("mods/foo/bar.jar", &sha3, sz3, None));
+        commit_draft_to_branch(&conn, data, "pack1", "b_dir", &d_dir, "alice", "add mods/foo/bar.jar", false, true).unwrap();
+
+        let err = merge_into_branch(&conn, data, "pack1", "b_dir", "dev", "alice", None, MergeStrategy::Fail, true).unwrap_err();
+        assert!(err.contains("merged snapshot is invalid"), "{err}");
+
+        // Extends cycle introduced only by merging two individually-valid branches
+        create_branch(&conn, data, "pack1", "cyc_a", Some(&c1.commit_id), "alice").unwrap();
+        create_branch(&conn, data, "pack1", "cyc_b", Some(&c1.commit_id), "alice").unwrap();
+        let mut da = base_d.clone();
+        da.variants.insert("v1".into(), DraftVariant { extends: Some("full".into()), ..Default::default() });
+        da.variants.insert("v2".into(), DraftVariant { extends: Some("v1".into()), ..Default::default() });
+        commit_draft_to_branch(&conn, data, "pack1", "cyc_a", &da, "alice", "v2->v1", false, true).unwrap();
+
+        let mut db = base_d.clone();
+        db.variants.insert("v1".into(), DraftVariant { extends: Some("v2".into()), ..Default::default() });
+        db.variants.insert("v2".into(), DraftVariant { extends: Some("full".into()), ..Default::default() });
+        commit_draft_to_branch(&conn, data, "pack1", "cyc_b", &db, "alice", "v1->v2", false, true).unwrap();
+
+        // Resolving variant conflicts with `ours` or `theirs`? Actually v1 & v2 both changed -> test dangling extends without conflict:
+        create_branch(&conn, data, "pack1", "dang_a", Some(&c1.commit_id), "alice").unwrap();
+        create_branch(&conn, data, "pack1", "dang_b", Some(&c1.commit_id), "alice").unwrap();
+        let mut d_base_v = base_d.clone();
+        d_base_v.variants.insert("v1".into(), DraftVariant::default());
+        let cv = commit_draft_to_branch(&conn, data, "pack1", "dang_a", &d_base_v, "alice", "add v1", false, true).unwrap();
+        create_branch(&conn, data, "pack1", "dang_c", Some(&cv.commit_id), "alice").unwrap();
+        // dang_a removes v1; dang_c adds v2 extending v1
+        let d_rm_v1 = base_d.clone();
+        commit_draft_to_branch(&conn, data, "pack1", "dang_a", &d_rm_v1, "alice", "rm v1", false, true).unwrap();
+        let mut d_add_v2 = d_base_v.clone();
+        d_add_v2.variants.insert("v2".into(), DraftVariant { extends: Some("v1".into()), ..Default::default() });
+        commit_draft_to_branch(&conn, data, "pack1", "dang_c", &d_add_v2, "alice", "v2 extends v1", false, true).unwrap();
+
+        let err2 = merge_into_branch(&conn, data, "pack1", "dang_c", "dang_a", "alice", None, MergeStrategy::Fail, true).unwrap_err();
+        assert!(err2.contains("merged snapshot variants are invalid"), "{err2}");
     }
 }
