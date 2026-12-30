@@ -211,7 +211,7 @@ function updateSimpleProgressUi(idPrefix, title, pct, detail, indeterminate = fa
   if (det && detail != null) det.textContent = detail;
 }
 
-const VALID_TABS = new Set(['packs', 'builder', 'publish', 'tokens', 'keys', 'storage']);
+const VALID_TABS = new Set(['packs', 'builder', 'history', 'publish', 'tokens', 'keys', 'storage']);
 let ACTIVE_TAB = null;
 let TAB_TRANSITION_SEQ = 0;
 
@@ -266,6 +266,7 @@ function activateTab(tab, updateHistory = true) {
     if (tab === 'tokens') loadTokens();
     if (tab === 'storage') loadAudit();
     if (tab === 'builder') initBuilder();
+    if (tab === 'history') loadHistoryTab();
   }
 }
 
@@ -362,6 +363,14 @@ async function refreshStatus() {
     renderPacksList(STATUS.packs, null);
   }
   refreshClientTrust().catch(() => {});
+  const klEl = document.getElementById('gcKeepLast');
+  const kdEl = document.getElementById('gcKeepDays');
+  if (klEl && !klEl.dataset.userEdited && typeof STATUS.history_keep_last === 'number') {
+    klEl.value = String(STATUS.history_keep_last);
+  }
+  if (kdEl && !kdEl.dataset.userEdited && typeof STATUS.history_keep_days === 'number') {
+    kdEl.value = String(STATUS.history_keep_days);
+  }
   if (DRAFT && DRAFT.name) {
     fetchLiveDraftSnapshot(DRAFT.name, true).catch(() => {});
   }
@@ -465,6 +474,7 @@ function renderPacksList(packs, hitMap) {
             <div class="muted">${esc([p.minecraft && ('Minecraft ' + p.minecraft), p.loader].filter(Boolean).join(' · ') || 'No metadata')}</div>
           </div>
           <div class="row-inline">
+            <button class="btn sm" data-action="open-pack-history" data-pack="${esc(p.name)}">History</button>
             <button class="btn sm primary" data-action="edit-live-pack" data-pack="${esc(p.name)}">Edit Pack</button>
             <button class="btn sm danger" data-action="export-unpublish-pack" data-pack="${esc(p.name)}">Unpublish</button>
           </div>
@@ -850,7 +860,10 @@ async function runVerify() {
   try {
     const r = await api('/api/admin/verify', { method: 'POST' });
     if (r.ok) {
-      out.innerHTML = `<div class="alert ok"><b>VERIFY OK:</b> ${r.blobs_verified} blob(s), ${r.manifests_verified} manifest(s), all Ed25519 + ML-DSA-87 signatures valid.</div>`;
+      const histNote = (r.protected_commits_verified || r.archived_commits)
+        ? ` · ${r.protected_commits_verified || 0} protected history commit(s) verified${r.archived_commits ? ` (${r.archived_commits} archived)` : ''}`
+        : '';
+      out.innerHTML = `<div class="alert ok"><b>VERIFY OK:</b> ${r.blobs_verified} blob(s), ${r.manifests_verified} manifest(s), all Ed25519 + ML-DSA-87 signatures valid${histNote}.</div>`;
     } else {
       out.innerHTML = `<div class="alert err"><b>VERIFY FAILED (${r.errors.length} error(s)):</b><ul>${r.errors.map(e => `<li>${esc(e)}</li>`).join('')}</ul></div>`;
     }
@@ -861,19 +874,34 @@ async function runVerify() {
 
 async function runGc(dryRun) {
   const grace_secs = parseInt(document.getElementById('gcGrace').value, 10) || 86400;
+  const klVal = parseInt(document.getElementById('gcKeepLast')?.value ?? '', 10);
+  const kdVal = parseInt(document.getElementById('gcKeepDays')?.value ?? '', 10);
+  const body = { grace_secs, dry_run: dryRun };
+  if (!isNaN(klVal) && klVal >= 0) body.history_keep_last = klVal;
+  if (!isNaN(kdVal) && kdVal >= 0) body.history_keep_days = kdVal;
   const out = document.getElementById('gcOut');
   try {
     const r = await api('/api/admin/gc', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ grace_secs, dry_run: dryRun }),
+      body: JSON.stringify(body),
     });
     out.innerHTML = `<div class="alert ${dryRun ? 'info' : 'ok'}">
       <b>${dryRun ? 'GC Dry Run' : 'GC Complete'}:</b>
       ${r.deleted_blobs.length} blob(s) ${dryRun ? 'eligible' : 'deleted'} (${fmtBytes(r.freed_bytes)}),
       ${r.newly_marked} newly unreferenced, ${r.waiting_in_grace} within ${r.grace_secs}s grace period.
+      <div class="muted" style="margin-top:0.35rem;font-size:0.82rem">
+        Retained storage: <b>${r.live_blob_count ?? 0}</b> live (${fmtBytes(r.live_blob_bytes ?? 0)}) ·
+        <b>${r.draft_blob_count ?? 0}</b> draft (${fmtBytes(r.draft_blob_bytes ?? 0)}) ·
+        <b>${r.history_only_blob_count ?? 0}</b> history-only (${fmtBytes(r.history_only_blob_bytes ?? 0)}) ·
+        Commits: <b>${r.protected_commits ?? 0}</b> protected / <b>${r.archived_commits ?? 0}</b> archived
+        (policy: last ${r.history_keep_last ?? 20}, ${r.history_keep_days ?? 30}d)
+      </div>
     </div>`;
-    if (!dryRun) refreshStatus();
+    if (!dryRun) {
+      refreshStatus();
+      if (ACTIVE_TAB === 'history') loadHistoryTab();
+    }
   } catch (err) {
     out.innerHTML = `<div class="alert err">${esc(err.message)}</div>`;
   }
@@ -3407,8 +3435,19 @@ function handleLiveEvent(ev) {
       if (ACTIVE_TAB === 'builder') {
         scheduleDebounced('drafts', () => refreshDraftSelectorOnly());
       }
+      if (ACTIVE_TAB === 'history') {
+        scheduleDebounced('history', () => loadHistoryTab(true));
+      }
       if (ev.kind === 'resync' && ACTIVE_TAB === 'tokens') {
         scheduleDebounced('tokens', () => loadTokens(true));
+      }
+      break;
+    case 'history':
+      if (ACTIVE_TAB === 'history') {
+        scheduleDebounced('history', () => loadHistoryTab(true));
+      }
+      if (ACTIVE_TAB === 'storage') {
+        scheduleDebounced('audit', () => loadAudit(true));
       }
       break;
     case 'audit':
@@ -3779,6 +3818,42 @@ document.addEventListener('click', (e) => {
       DIFF_COLLAPSED = !DIFF_COLLAPSED;
       renderDraftDiff();
       break;
+    case 'open-pack-history':
+      HIST_STATE.pack = el.dataset.pack;
+      HIST_STATE.ref = 'main';
+      HIST_STATE.offset = 0;
+      activateTab('history', true);
+      break;
+    case 'refresh-history': loadHistoryTab(); break;
+    case 'open-create-branch-modal': openCreateBranchModal(el.dataset.from || ''); break;
+    case 'submit-create-branch': submitCreateBranch(); break;
+    case 'select-history-ref':
+      HIST_STATE.ref = el.dataset.ref || 'main';
+      HIST_STATE.offset = 0;
+      loadHistoryLog();
+      break;
+    case 'history-log-page':
+      HIST_STATE.offset = Math.max(0, parseInt(el.dataset.offset, 10) || 0);
+      loadHistoryLog();
+      break;
+    case 'inspect-commit': openCommitDetailModal(el.dataset.commit); break;
+    case 'toggle-commit-pin': toggleCommitPin(el.dataset.commit, el.dataset.pinned === 'true'); break;
+    case 'open-tag-modal': openTagModal(el.dataset.commit); break;
+    case 'submit-create-tag': submitCreateTag(); break;
+    case 'delete-tag': deleteHistoryTag(el.dataset.tag); break;
+    case 'delete-branch': deleteHistoryBranch(el.dataset.branch); break;
+    case 'checkout-commit-draft': checkoutCommitToBuilder(el.dataset.commit); break;
+    case 'restore-commit-live': exportRestoreLive(el.dataset.commit, el.dataset.label || ''); break;
+    case 'restore-commit-branch': restoreCommitOnBranch(el.dataset.branch, el.dataset.commit); break;
+    case 'open-diff-modal': openDiffModal(el.dataset.from || '', el.dataset.to || ''); break;
+    case 'submit-diff-modal': runDiffInModal(); break;
+    case 'open-publish-variant-modal': openPublishVariantModal(el.dataset.branch); break;
+    case 'submit-publish-variant': submitPublishVariant(); break;
+    case 'remove-live-variant': exportRemoveLiveVariant(el.dataset.variant); break;
+    case 'open-merge-modal': openMergeModal(el.dataset.source); break;
+    case 'submit-merge': submitMerge(el.dataset.strategy || ''); break;
+    case 'open-commit-branch-modal': openCommitBranchModal(); break;
+    case 'submit-commit-branch': submitCommitBranch(); break;
   }
 });
 
@@ -3791,6 +3866,23 @@ document.addEventListener('change', (e) => {
   if (el.id === 'bMc' || el.id === 'bLoaderKind') { onMcOrLoaderChanged(); return; }
   if (el.id === 'bLoaderVer') { syncDraftFromInputs(); renderDraftDiff(); return; }
   if (el.id === 'mrpackImportInput') { importMrpackFile(el); return; }
+  if (el.id === 'histPackSelect') {
+    HIST_STATE.pack = el.value;
+    HIST_STATE.ref = 'main';
+    HIST_STATE.offset = 0;
+    loadHistoryPackData();
+    return;
+  }
+  if (el.id === 'histRefSelect') {
+    HIST_STATE.ref = el.value || 'main';
+    HIST_STATE.offset = 0;
+    loadHistoryLog();
+    return;
+  }
+  if (el.id === 'gcKeepLast' || el.id === 'gcKeepDays') {
+    el.dataset.userEdited = '1';
+    return;
+  }
   const act = el.dataset && el.dataset.change;
   if (act === 'set-variant-extends') setVariantExtends(el.dataset.variant, el.value);
   else if (act === 'upload-variant-overlay') uploadVariantOverlay(el.dataset.variant, el);
@@ -3833,3 +3925,828 @@ document.addEventListener('keydown', (e) => {
     document.querySelectorAll('.modal-bg.open').forEach(m => m.classList.remove('open'));
   }
 });
+
+// =============================================================================
+// Pack Version History & Branches UI (Server-Only Git-like DAG)
+// =============================================================================
+
+const HIST_STATE = {
+  pack: '',
+  ref: 'main',
+  limit: 30,
+  offset: 0,
+  packs: [],
+  refs: null,
+  log: null,
+};
+
+function fmtUnixTime(ts) {
+  if (!ts) return '—';
+  const d = new Date(ts * 1000);
+  if (isNaN(d.getTime())) return String(ts);
+  return d.toLocaleString(undefined, {
+    year: 'numeric', month: 'short', day: '2-digit',
+    hour: '2-digit', minute: '2-digit'
+  });
+}
+
+function showHistoryModal(title, bodyHtml) {
+  document.getElementById('historyModalTitle').textContent = title;
+  document.getElementById('historyModalBody').innerHTML = bodyHtml;
+  document.getElementById('historyModal').classList.add('open');
+}
+
+function closeHistoryModal() {
+  const m = document.getElementById('historyModal');
+  if (m) m.classList.remove('open');
+}
+
+function triggerDownloadProposal(res, containerId, noteHtml = '') {
+  const jsonText = JSON.stringify(res.proposal, null, 2) + '\n';
+  const blob = new Blob([jsonText], { type: 'application/json' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = res.filename;
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+  setTimeout(() => URL.revokeObjectURL(url), 5000);
+
+  const base = (ME && ME.public_base_url) || location.origin;
+  const signCmd = `packsync-srv sign ${res.filename} --server ${base} --key ~/keys/op.key -o release.psbundle`;
+  const signPushCmd = `packsync-srv sign ${res.filename} --server ${base} --key ~/keys/op.key --push --token-env PACKSYNC_PUSH_TOKEN`;
+  const box = document.getElementById(containerId);
+  if (box) {
+    box.innerHTML = `
+      <div class="alert ok" style="margin-top:0.75rem;margin-bottom:0">
+        <b>Downloaded <code>${esc(res.filename)}</code></b> (index rev ${res.proposal.index_payload.revision}).
+        ${noteHtml}
+        <div class="muted" style="margin-top:0.35rem">Review and sign offline with your private key:</div>
+        <pre>${esc(signCmd)}</pre>
+        <div class="row-inline" style="margin-top:0.4rem">
+          <button class="btn sm" data-copy="${esc(signCmd)}" data-copy-label="Copied sign command">Copy Sign Command</button>
+          <button class="btn sm" data-copy="${esc(signPushCmd)}" data-copy-label="Copied sign+push command">Copy Sign+Push Command</button>
+          <button class="btn sm primary" data-action="activate-tab" data-tab="publish">Go to Publish Release &rarr;</button>
+          <button class="btn sm" data-action="clear-el" data-target="${esc(containerId)}">Dismiss</button>
+        </div>
+      </div>
+      ${(res.warnings || []).length ? `<div class="alert err"><b>Warnings:</b><ul>${res.warnings.map(w => `<li>${esc(w)}</li>`).join('')}</ul></div>` : ''}
+    `;
+  }
+  toast(`Exported ${res.filename}`, 'ok');
+}
+
+function renderStructuredPackDiff(diff) {
+  if (!diff || !diff.has_changes) {
+    return '<div class="alert info">No differences between these snapshots.</div>';
+  }
+  let html = '<div class="diff-grid">';
+  if (diff.meta_changes && diff.meta_changes.length) {
+    html += `
+      <div class="diff-section">
+        <div class="diff-section-head"><span>Metadata Changes (${diff.meta_changes.length})</span></div>
+        <div class="diff-list">
+          ${diff.meta_changes.map(m => `
+            <div class="diff-meta-row">
+              <b>${esc(m.field)}:</b>
+              <span class="diff-old">${esc(m.old)}</span>
+              <span class="diff-arrow">&rarr;</span>
+              <span class="diff-new">${esc(m.new)}</span>
+            </div>
+          `).join('')}
+        </div>
+      </div>
+    `;
+  }
+  const renderFileSet = (title, fs) => {
+    if (!fs) return '';
+    const count = (fs.added?.length || 0) + (fs.replaced?.length || 0) + (fs.updated?.length || 0) + (fs.removed?.length || 0);
+    if (!count) return '';
+    return `
+      <div class="diff-section">
+        <div class="diff-section-head">
+          <span>${esc(title)}</span>
+          <span class="row-inline">
+            ${fs.added.length ? `<span class="pill ok">+${fs.added.length} added</span>` : ''}
+            ${fs.replaced.length ? `<span class="pill rep">&#8644;${fs.replaced.length} replaced</span>` : ''}
+            ${fs.updated.length ? `<span class="pill warn">~${fs.updated.length} updated</span>` : ''}
+            ${fs.removed.length ? `<span class="pill err">-${fs.removed.length} removed</span>` : ''}
+          </span>
+        </div>
+        <div class="diff-list diff-scroll">
+          ${fs.added.map(f => `<div class="diff-add">+ ${esc(f.path)} <span class="muted">(${fmtBytes(f.size)})</span></div>`).join('')}
+          ${fs.replaced.map(r => `<div class="diff-rep">&#8644; <span class="diff-old">${esc(r.old_path)}</span><span class="diff-arrow">&rarr;</span><span class="diff-new">${esc(r.new_path)}</span></div>`).join('')}
+          ${fs.updated.map(u => `<div class="diff-upd">~ ${esc(u.path)} <span class="muted">(${fmtBytes(u.old_size)} &rarr; ${fmtBytes(u.new_size)})</span></div>`).join('')}
+          ${fs.removed.map(f => `<div class="diff-rem">- ${esc(f.path)} <span class="muted">(${fmtBytes(f.size)})</span></div>`).join('')}
+        </div>
+      </div>
+    `;
+  };
+  html += renderFileSet('Base Pack Files', diff.base_files);
+  if (diff.variants && diff.variants.length) {
+    for (const v of diff.variants) {
+      html += renderFileSet(`Variant: ${v.variant} (${v.status})`, v.files);
+    }
+  }
+  html += '</div>';
+  return html;
+}
+
+async function loadHistoryTab(silent = false) {
+  try {
+    const res = await api('/api/admin/history');
+    HIST_STATE.packs = res.packs || [];
+    const sel = document.getElementById('histPackSelect');
+    if (sel) {
+      const prev = HIST_STATE.pack || sel.value;
+      sel.innerHTML = '<option value="">— Select pack —</option>' +
+        HIST_STATE.packs.map(p => {
+          const revTxt = p.main_published_rev ? `rev ${p.main_published_rev}` : 'unpublished';
+          return `<option value="${esc(p.pack)}">${esc(p.pack)} (${revTxt} · ${p.commits_count} commits · ${p.branches_count} br)</option>`;
+        }).join('');
+      if (prev && HIST_STATE.packs.some(p => p.pack === prev)) {
+        HIST_STATE.pack = prev;
+        sel.value = prev;
+      } else if (HIST_STATE.packs.length > 0) {
+        HIST_STATE.pack = HIST_STATE.packs[0].pack;
+        sel.value = HIST_STATE.pack;
+      } else {
+        HIST_STATE.pack = '';
+      }
+    }
+    if (HIST_STATE.pack) {
+      await loadHistoryPackData(silent);
+    } else {
+      document.getElementById('histBranchesBox').innerHTML = '<span class="muted">No versioned packs yet. Publish a pack or commit a draft to a branch to start tracking history.</span>';
+      document.getElementById('histTagsBox').innerHTML = '';
+      document.getElementById('histLogBox').innerHTML = '<span class="muted">No commits yet.</span>';
+      document.getElementById('histPackLiveMeta').textContent = '';
+    }
+  } catch (err) {
+    if (!silent) toast('History load failed: ' + err.message, 'err');
+  }
+}
+
+async function loadHistoryPackData(silent = false) {
+  if (!HIST_STATE.pack) return;
+  try {
+    const refs = await api(`/api/admin/history/${encodeURIComponent(HIST_STATE.pack)}/refs`);
+    HIST_STATE.refs = refs;
+
+    const refSel = document.getElementById('histRefSelect');
+    if (refSel) {
+      const cur = HIST_STATE.ref || 'main';
+      let opts = '<option value="--all">All commits</option>';
+      for (const b of (refs.branches || [])) {
+        opts += `<option value="${esc(b.name)}">branch: ${esc(b.name)} (${esc(b.short_id)})</option>`;
+      }
+      for (const t of (refs.tags || [])) {
+        opts += `<option value="${esc(t.name)}">tag: ${esc(t.name)} (${esc(t.short_id)})</option>`;
+      }
+      refSel.innerHTML = opts;
+      const validValues = new Set(['--all', ...(refs.branches || []).map(b => b.name), ...(refs.tags || []).map(t => t.name)]);
+      if (validValues.has(cur)) {
+        refSel.value = cur;
+      } else if (refs.branches && refs.branches.length) {
+        HIST_STATE.ref = refs.branches[0].name;
+        refSel.value = HIST_STATE.ref;
+      } else {
+        HIST_STATE.ref = '--all';
+        refSel.value = '--all';
+      }
+    }
+
+    renderHistoryRefs(refs);
+    await loadHistoryLog(silent);
+  } catch (err) {
+    if (!silent) toast('Failed to load pack refs: ' + err.message, 'err');
+  }
+}
+
+function renderHistoryRefs(refs) {
+  const metaEl = document.getElementById('histPackLiveMeta');
+  if (metaEl) {
+    metaEl.innerHTML = refs.is_live
+      ? `Live variants: ${refs.live_variants.map(v => `<span class="pill ok">${esc(v)}</span>`).join(' ')} · ${refs.total_commits} commit(s)`
+      : `<span class="pill warn">Not currently live</span> · ${refs.total_commits} commit(s)`;
+  }
+
+  const bBox = document.getElementById('histBranchesBox');
+  if (!refs.branches || !refs.branches.length) {
+    bBox.innerHTML = '<span class="muted">No branches yet.</span>';
+  } else {
+    bBox.innerHTML = `
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>Branch</th><th>HEAD</th><th>Status</th><th>Latest Message</th><th>Actions</th></tr></thead>
+          <tbody>
+            ${refs.branches.map(b => {
+              const active = HIST_STATE.ref === b.name;
+              const statusPills = [
+                b.is_main ? '<span class="pill ok">Live Main</span>' : '',
+                b.published_rev ? `<span class="pill accent">rev ${b.published_rev}</span>` : '',
+                b.published_variant ? `<span class="pill rep">Live variant: ${esc(b.published_variant)}</span>` : '',
+                (!b.is_main && (b.ahead_of_main || b.behind_main))
+                  ? `<span class="pill">+${b.ahead_of_main} / -${b.behind_main} vs main</span>`
+                  : ''
+              ].filter(Boolean).join(' ');
+              return `
+                <tr>
+                  <td class="nowrap">
+                    <b>${esc(b.name)}</b>${active ? ' <span class="pill accent">viewing</span>' : ''}
+                  </td>
+                  <td class="nowrap"><code>${esc(b.short_id)}</code></td>
+                  <td class="nowrap">${statusPills || '<span class="muted">—</span>'}</td>
+                  <td>${esc(b.head_message)} <span class="muted">· ${esc(b.updated_by)} · ${fmtUnixTime(b.updated_at)}</span></td>
+                  <td>
+                    <div class="row-inline">
+                      <button class="btn sm" data-action="select-history-ref" data-ref="${esc(b.name)}">Log</button>
+                      <button class="btn sm" data-action="checkout-commit-draft" data-commit="${esc(b.commit_id)}" title="Load this branch HEAD into Pack Builder">Edit</button>
+                      ${!b.is_main ? `<button class="btn sm primary" data-action="open-publish-variant-modal" data-branch="${esc(b.name)}" title="Export offline-signable proposal publishing this branch as a live variant">Publish as Variant</button>` : ''}
+                      ${!b.is_main ? `<button class="btn sm" data-action="open-merge-modal" data-source="${esc(b.name)}">Merge…</button>` : ''}
+                      ${b.published_variant ? `<button class="btn sm danger" data-action="remove-live-variant" data-variant="${esc(b.published_variant)}" title="Export proposal removing this live variant">Retire Variant</button>` : ''}
+                      ${!b.is_main ? `<button class="btn sm danger" data-action="delete-branch" data-branch="${esc(b.name)}">Delete</button>` : ''}
+                    </div>
+                  </td>
+                </tr>
+              `;
+            }).join('')}
+          </tbody>
+        </table>
+      </div>
+    `;
+  }
+
+  const tBox = document.getElementById('histTagsBox');
+  if (!refs.tags || !refs.tags.length) {
+    tBox.innerHTML = '<div class="muted" style="font-size:0.82rem">No tags yet. Tag any commit below to label milestones and permanently protect their blobs from GC.</div>';
+  } else {
+    tBox.innerHTML = `
+      <div class="row-inline" style="gap:0.45rem">
+        <span class="muted" style="font-size:0.8rem;font-weight:600;text-transform:uppercase">Tags (GC-protected):</span>
+        ${refs.tags.map(t => `
+          <span class="pill warn" title="${esc(t.message)} (${esc(t.short_id)} by ${esc(t.updated_by)})">
+            &#127991; ${esc(t.name)} &rarr; ${esc(t.short_id)}
+            <button type="button" class="btn sm" style="padding:0 0.3rem;margin-left:0.25rem;border:none;background:none;color:inherit" data-action="inspect-commit" data-commit="${esc(t.commit_id)}" title="Inspect tagged commit">view</button>
+            <button type="button" class="btn sm" style="padding:0 0.25rem;border:none;background:none;color:var(--red)" data-action="delete-tag" data-tag="${esc(t.name)}" title="Delete tag">&times;</button>
+          </span>
+        `).join('')}
+      </div>
+    `;
+  }
+}
+
+async function loadHistoryLog(silent = false) {
+  if (!HIST_STATE.pack) return;
+  try {
+    const q = new URLSearchParams({
+      ref: HIST_STATE.ref || 'main',
+      limit: String(HIST_STATE.limit),
+      offset: String(HIST_STATE.offset),
+    });
+    const log = await api(`/api/admin/history/${encodeURIComponent(HIST_STATE.pack)}/log?${q.toString()}`);
+    HIST_STATE.log = log;
+    renderHistoryLog(log);
+  } catch (err) {
+    if (!silent) toast('Failed to load commit log: ' + err.message, 'err');
+  }
+}
+
+function commitKindPill(kind) {
+  switch (kind) {
+    case 'publish': return '<span class="pill ok">publish</span>';
+    case 'restore': return '<span class="pill rep">restore</span>';
+    case 'merge': return '<span class="pill accent">merge</span>';
+    case 'snapshot': return '<span class="pill">snapshot</span>';
+    case 'seed': return '<span class="pill ok">seed</span>';
+    case 'unpublish': return '<span class="pill err">unpublish</span>';
+    default: return `<span class="pill">${esc(kind)}</span>`;
+  }
+}
+
+function renderHistoryLog(log) {
+  const sub = document.getElementById('histLogSubtitle');
+  if (sub) {
+    sub.textContent = `(${log.ref_spec} · ${log.total} commit${log.total === 1 ? '' : 's'})`;
+  }
+  const pager = document.getElementById('histLogPager');
+  if (pager) {
+    const hasPrev = log.offset > 0;
+    const hasNext = log.offset + log.commits.length < log.total;
+    pager.innerHTML = (hasPrev || hasNext) ? `
+      <button class="btn sm" ${hasPrev ? '' : 'disabled'} data-action="history-log-page" data-offset="${Math.max(0, log.offset - log.limit)}">&larr; Newer</button>
+      <span class="muted">${log.offset + 1}–${log.offset + log.commits.length} of ${log.total}</span>
+      <button class="btn sm" ${hasNext ? '' : 'disabled'} data-action="history-log-page" data-offset="${log.offset + log.limit}">Older &rarr;</button>
+    ` : '';
+  }
+
+  const box = document.getElementById('histLogBox');
+  if (!log.commits || !log.commits.length) {
+    box.innerHTML = '<span class="muted">No commits found for this ref.</span>';
+    return;
+  }
+
+  const viewingBranch = (HIST_STATE.refs && HIST_STATE.refs.branches || []).find(b => b.name === HIST_STATE.ref);
+  const canDirectRestoreBranch = Boolean(viewingBranch && !viewingBranch.is_main);
+
+  box.innerHTML = `
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th>Commit</th><th>Message &amp; Refs</th><th>Changes</th><th>Blobs / GC</th><th>Author / Time</th><th>Actions</th></tr></thead>
+        <tbody>
+          ${log.commits.map(c => {
+            const refBadges = (c.refs || []).map(r => {
+              if (r.ref_type === 'tag') return `<span class="pill warn">&#127991; ${esc(r.name)}</span>`;
+              const cls = r.name === 'main' ? 'ok' : 'accent';
+              return `<span class="pill ${cls}">${esc(r.name)}${r.published_variant ? ` &rarr; ${esc(r.published_variant)}` : ''}</span>`;
+            }).join(' ');
+            const ds = c.diff_stats;
+            const diffHtml = ds ? [
+              ds.added ? `<span class="diff-add">+${ds.added}</span>` : '',
+              ds.replaced ? `<span class="diff-rep">&#8644;${ds.replaced}</span>` : '',
+              ds.updated ? `<span class="diff-upd">~${ds.updated}</span>` : '',
+              ds.removed ? `<span class="diff-rem">-${ds.removed}</span>` : '',
+              ds.meta_changed ? `<span class="pill">meta</span>` : ''
+            ].filter(Boolean).join(' ') || '<span class="muted">no file diff</span>' : '<span class="muted">—</span>';
+
+            const bs = c.blob_status || {};
+            const gcBadge = bs.missing_local > 0
+              ? `<span class="pill err" title="${bs.missing_local} of ${bs.total_local} local blobs were pruned by GC">Archived (-${bs.missing_local} blobs)</span>`
+              : (c.pinned
+                  ? '<span class="pill warn" title="Pinned: local blobs are permanently protected from GC">&#128204; Pinned</span>'
+                  : (bs.protected_by_gc
+                      ? '<span class="pill ok" title="Protected by branch HEAD, tag, or GC retention window">Protected</span>'
+                      : '<span class="pill" title="Outside retention window; eligible for blob pruning on next GC">Eligible for GC</span>'));
+
+            const restoreTargetLabel = c.published_rev ? `rev ${c.published_rev} (${c.short_id})` : c.short_id;
+            const undoRestoreBtn = (c.kind === 'restore' && c.parent_id)
+              ? (canDirectRestoreBranch
+                  ? `<button class="btn sm" data-action="restore-commit-branch" data-branch="${esc(viewingBranch.name)}" data-commit="${esc(c.parent_id)}" title="Undo this restore by restoring parent ${esc(c.parent_id.slice(0, 10))}">Undo Restore</button>`
+                  : `<button class="btn sm" data-action="restore-commit-live" data-commit="${esc(c.parent_id)}" data-label="undo restore (${esc(c.parent_id.slice(0, 10))})" title="Export proposal undoing this restore">Undo Restore</button>`)
+              : '';
+
+            return `
+              <tr>
+                <td class="nowrap">
+                  <button type="button" class="key-chip" data-action="inspect-commit" data-commit="${esc(c.commit_id)}" title="${esc(c.commit_id)}">${esc(c.short_id)}</button>
+                  <div style="margin-top:0.25rem">${commitKindPill(c.kind)}${c.published_rev ? ` <span class="pill accent">rev ${c.published_rev}</span>` : ''}</div>
+                </td>
+                <td>
+                  <div><b>${esc(c.message)}</b></div>
+                  <div class="row-inline" style="margin-top:0.25rem;gap:0.3rem">
+                    ${refBadges}
+                    ${c.restored_from ? `<span class="muted" style="font-size:0.78rem">restored from <code>${esc(c.restored_from.slice(0, 10))}</code></span>` : ''}
+                    ${c.second_parent_id ? `<span class="muted" style="font-size:0.78rem">merged <code>${esc(c.second_parent_id.slice(0, 10))}</code></span>` : ''}
+                  </div>
+                </td>
+                <td class="nowrap">
+                  <div>${diffHtml}</div>
+                  <div class="muted" style="font-size:0.76rem">${c.file_count} files · ${fmtBytes(c.total_bytes)}</div>
+                </td>
+                <td class="nowrap">
+                  ${gcBadge}
+                  <div class="muted" style="font-size:0.75rem">${bs.present_local ?? 0}/${bs.total_local ?? 0} local blobs</div>
+                </td>
+                <td class="nowrap">
+                  <div><b>${esc(c.author)}</b></div>
+                  <div class="muted" style="font-size:0.76rem">${fmtUnixTime(c.created_at)}</div>
+                </td>
+                <td>
+                  <div class="row-inline" style="gap:0.3rem">
+                    <button class="btn sm" data-action="inspect-commit" data-commit="${esc(c.commit_id)}">Diff</button>
+                    ${!c.unpublished && canDirectRestoreBranch ? `<button class="btn sm primary" data-action="restore-commit-branch" data-branch="${esc(viewingBranch.name)}" data-commit="${esc(c.commit_id)}">Restore on Branch</button>` : ''}
+                    ${!c.unpublished && !canDirectRestoreBranch ? `<button class="btn sm primary" data-action="restore-commit-live" data-commit="${esc(c.commit_id)}" data-label="${esc(restoreTargetLabel)}" ${bs.missing_local > 0 ? 'disabled title="Local blobs pruned; click Edit to partially recover in Pack Builder"' : ''}>Restore Live</button>` : ''}
+                    ${undoRestoreBtn}
+                    ${!c.unpublished ? `<button class="btn sm" data-action="checkout-commit-draft" data-commit="${esc(c.commit_id)}" title="Load snapshot into Pack Builder">Builder</button>` : ''}
+                    <button class="btn sm" data-action="open-create-branch-modal" data-from="${esc(c.commit_id)}" title="Create a new branch starting at this commit">Branch</button>
+                    <button class="btn sm" data-action="open-tag-modal" data-commit="${esc(c.commit_id)}">Tag</button>
+                    <button class="btn sm" data-action="toggle-commit-pin" data-commit="${esc(c.commit_id)}" data-pinned="${c.pinned ? 'false' : 'true'}">${c.pinned ? 'Unpin' : 'Pin'}</button>
+                  </div>
+                </td>
+              </tr>
+            `;
+          }).join('')}
+        </tbody>
+      </table>
+    </div>
+  `;
+}
+
+async function openCommitDetailModal(commitId) {
+  if (!HIST_STATE.pack || !commitId) return;
+  showHistoryModal(`Commit ${commitId.slice(0, 10)}`, '<div class="muted">Loading commit details…</div>');
+  try {
+    const det = await api(`/api/admin/history/${encodeURIComponent(HIST_STATE.pack)}/commits/${encodeURIComponent(commitId)}`);
+    const c = det.commit;
+    const missingHtml = (det.missing_blobs && det.missing_blobs.length)
+      ? `<div class="alert err"><b>Archived — ${det.missing_blobs.length} local blob(s) pruned by GC:</b>
+          <ul>${det.missing_blobs.map(m => `<li><code>${esc(m.sha256.slice(0, 16))}…</code> (${fmtBytes(m.size)}): ${m.paths.map(p => `<code>${esc(p)}</code>`).join(', ')}</li>`).join('')}</ul>
+          <span class="muted">You can still load this commit into Pack Builder to recover all Modrinth mods and surviving files.</span>
+         </div>`
+      : '';
+    const variantsList = Object.keys(det.snapshot?.draft?.variants || {});
+    const body = `
+      <div class="audit-kv-grid">
+        <div class="audit-kv wide"><div class="k">Commit ID</div><div class="v"><code>${esc(c.commit_id)}</code></div></div>
+        <div class="audit-kv"><div class="k">Message</div><div class="v"><b>${esc(c.message)}</b></div></div>
+        <div class="audit-kv"><div class="k">Kind / Rev</div><div class="v">${commitKindPill(c.kind)} ${c.published_rev ? `<span class="pill accent">rev ${c.published_rev}</span>` : ''}</div></div>
+        <div class="audit-kv"><div class="k">Author / Time</div><div class="v">${esc(c.author)} · ${fmtUnixTime(c.created_at)}</div></div>
+        <div class="audit-kv"><div class="k">Signer Key</div><div class="v">${c.signer_key_id ? `<code>${esc(c.signer_key_id.slice(0, 16))}…</code>` : '<span class="muted">unsigned branch commit</span>'}</div></div>
+        <div class="audit-kv"><div class="k">Snapshot</div><div class="v">${c.file_count} files · ${fmtBytes(c.total_bytes)} · variants: ${esc(variantsList.join(', ') || 'none')}</div></div>
+        <div class="audit-kv"><div class="k">Parents</div><div class="v">${c.parent_id ? `<code>${esc(c.parent_id.slice(0, 10))}</code>` : '(root)'}${c.second_parent_id ? ` + <code>${esc(c.second_parent_id.slice(0, 10))}</code>` : ''}</div></div>
+      </div>
+      ${missingHtml}
+      <div class="row-inline" style="margin-bottom:0.85rem">
+        ${!c.unpublished ? `<button class="btn sm primary" data-action="restore-commit-live" data-commit="${esc(c.commit_id)}" data-label="${esc(c.short_id)}" ${det.missing_blobs?.length ? 'disabled' : ''}>Restore to Live (.psunsigned)</button>` : ''}
+        ${!c.unpublished ? `<button class="btn sm" data-action="checkout-commit-draft" data-commit="${esc(c.commit_id)}">Load in Pack Builder</button>` : ''}
+        <button class="btn sm" data-action="open-create-branch-modal" data-from="${esc(c.commit_id)}">Branch From Here</button>
+        <button class="btn sm" data-action="open-tag-modal" data-commit="${esc(c.commit_id)}">Tag Commit</button>
+        <button class="btn sm" data-action="toggle-commit-pin" data-commit="${esc(c.commit_id)}" data-pinned="${c.pinned ? 'false' : 'true'}">${c.pinned ? 'Unpin Blobs' : 'Pin Blobs (GC)'}</button>
+      </div>
+      <h3>Changes vs Parent</h3>
+      ${renderStructuredPackDiff(det.diff_vs_parent)}
+    `;
+    showHistoryModal(`Commit ${c.short_id} — ${c.pack}`, body);
+  } catch (err) {
+    showHistoryModal('Commit Details', `<div class="alert err">${esc(err.message)}</div>`);
+  }
+}
+
+function openCreateBranchModal(fromCommit) {
+  if (!HIST_STATE.pack) return toast('Select a pack first', 'err');
+  const fromDefault = fromCommit || (HIST_STATE.ref && HIST_STATE.ref !== '--all' ? HIST_STATE.ref : 'main');
+  showHistoryModal(`New Branch on ${HIST_STATE.pack}`, `
+    <div class="form-grid">
+      <div class="field"><label>Branch Name</label><input id="hmBranchName" type="text" placeholder="e.g. beta, feature/create-6"></div>
+      <div class="field"><label>Start From (branch, tag, or commit)</label><input id="hmBranchFrom" type="text" value="${esc(fromDefault)}"></div>
+    </div>
+    <div class="row-inline" style="margin-top:0.9rem">
+      <button class="btn primary" data-action="submit-create-branch">Create Branch</button>
+      <button class="btn" data-action="close-modal" data-modal="historyModal">Cancel</button>
+    </div>
+  `);
+}
+
+async function submitCreateBranch() {
+  const name = (document.getElementById('hmBranchName')?.value || '').trim();
+  const from = (document.getElementById('hmBranchFrom')?.value || '').trim() || 'main';
+  if (!name) return toast('Enter a branch name', 'err');
+  try {
+    const b = await api(`/api/admin/history/${encodeURIComponent(HIST_STATE.pack)}/branches`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name, from }),
+    });
+    closeHistoryModal();
+    HIST_STATE.ref = b.name;
+    HIST_STATE.offset = 0;
+    toast(`Created branch '${b.name}' at ${b.short_id}`, 'ok');
+    await loadHistoryPackData();
+  } catch (err) {
+    toast(err.message, 'err');
+  }
+}
+
+async function deleteHistoryBranch(branch) {
+  if (!HIST_STATE.pack || !branch) return;
+  if (!confirm(`Delete branch '${branch}' on '${HIST_STATE.pack}'? Existing commits stay in history until normal GC retention expires.`)) return;
+  try {
+    await api(`/api/admin/history/${encodeURIComponent(HIST_STATE.pack)}/branches/${encodeURIComponent(branch).replace(/%2F/g, '/')}`, { method: 'DELETE' });
+    if (HIST_STATE.ref === branch) HIST_STATE.ref = 'main';
+    toast(`Deleted branch '${branch}'`, 'ok');
+    await loadHistoryPackData();
+  } catch (err) {
+    toast(err.message, 'err');
+  }
+}
+
+function openTagModal(commitId) {
+  if (!HIST_STATE.pack) return;
+  showHistoryModal(`Tag Commit ${commitId.slice(0, 10)}`, `
+    <div class="form-grid">
+      <div class="field"><label>Tag Name</label><input id="hmTagName" type="text" placeholder="e.g. v1.0-stable"></div>
+      <div class="field"><label>Target Commit</label><input id="hmTagTarget" type="text" value="${esc(commitId)}" readonly></div>
+    </div>
+    <p class="muted" style="font-size:0.82rem;margin-top:0.6rem">Tagged commits permanently protect their local blobs from GC until the tag is deleted.</p>
+    <div class="row-inline" style="margin-top:0.75rem">
+      <button class="btn primary" data-action="submit-create-tag">Create Tag</button>
+      <button class="btn" data-action="close-modal" data-modal="historyModal">Cancel</button>
+    </div>
+  `);
+}
+
+async function submitCreateTag() {
+  const name = (document.getElementById('hmTagName')?.value || '').trim();
+  const target = (document.getElementById('hmTagTarget')?.value || '').trim();
+  if (!name) return toast('Enter a tag name', 'err');
+  try {
+    const t = await api(`/api/admin/history/${encodeURIComponent(HIST_STATE.pack)}/tags`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name, target }),
+    });
+    closeHistoryModal();
+    toast(`Tagged '${t.name}' -> ${t.short_id}`, 'ok');
+    await loadHistoryPackData();
+  } catch (err) {
+    toast(err.message, 'err');
+  }
+}
+
+async function deleteHistoryTag(tag) {
+  if (!HIST_STATE.pack || !tag) return;
+  if (!confirm(`Delete tag '${tag}'? Its commit blobs will fall back to normal GC retention.`)) return;
+  try {
+    await api(`/api/admin/history/${encodeURIComponent(HIST_STATE.pack)}/tags/${encodeURIComponent(tag).replace(/%2F/g, '/')}`, { method: 'DELETE' });
+    toast(`Deleted tag '${tag}'`, 'ok');
+    await loadHistoryPackData();
+  } catch (err) {
+    toast(err.message, 'err');
+  }
+}
+
+async function toggleCommitPin(commitId, pinned) {
+  if (!HIST_STATE.pack || !commitId) return;
+  try {
+    const c = await api(`/api/admin/history/${encodeURIComponent(HIST_STATE.pack)}/commits/${encodeURIComponent(commitId)}/pin`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ pinned }),
+    });
+    toast(`${c.pinned ? 'Pinned' : 'Unpinned'} commit ${c.short_id}`, 'ok');
+    closeHistoryModal();
+    await loadHistoryLog();
+  } catch (err) {
+    toast(err.message, 'err');
+  }
+}
+
+async function checkoutCommitToBuilder(commitId) {
+  if (!HIST_STATE.pack || !commitId) return;
+  try {
+    const res = await api(`/api/admin/history/${encodeURIComponent(HIST_STATE.pack)}/checkout-draft`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ target: commitId, save_draft: true }),
+    });
+    closeHistoryModal();
+    await initBuilder();
+    await loadDraft(res.draft.name);
+    activateTab('builder', true);
+    if (res.missing_blobs && res.missing_blobs.length) {
+      toast(`Loaded ${res.commit.short_id} (${res.missing_blobs.length} pruned local blob(s) need re-upload or removal)`, 'err');
+    } else {
+      toast(`Loaded commit ${res.commit.short_id} into Pack Builder`, 'ok');
+    }
+  } catch (err) {
+    toast(err.message, 'err');
+  }
+}
+
+async function exportRestoreLive(commitId, label) {
+  if (!HIST_STATE.pack || !commitId) return;
+  const msg = prompt(`Commit message for restoring ${label || commitId.slice(0, 10)} onto live '${HIST_STATE.pack}' (optional):`, '');
+  if (msg === null) return;
+  try {
+    const res = await api(`/api/admin/history/${encodeURIComponent(HIST_STATE.pack)}/export-restore`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ target: commitId, message: msg.trim() || null }),
+    });
+    closeHistoryModal();
+    triggerDownloadProposal(res, 'historyExportBox', `<div style="margin-top:0.25rem">Restoring <code>${esc(commitId.slice(0, 10))}</code> as a new monotonic revision (zero client changes; undoable anytime).</div>`);
+  } catch (err) {
+    toast('Restore export failed: ' + err.message, 'err');
+  }
+}
+
+async function restoreCommitOnBranch(branch, commitId) {
+  if (!HIST_STATE.pack || !branch || !commitId) return;
+  if (!confirm(`Restore branch '${branch}' to commit ${commitId.slice(0, 10)}? This creates a new restore commit (non-destructive and undoable).`)) return;
+  try {
+    const res = await api(`/api/admin/history/${encodeURIComponent(HIST_STATE.pack)}/restore`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ branch, target: commitId }),
+    });
+    toast(`Restored '${branch}' -> ${res.commit.short_id}`, 'ok');
+    await loadHistoryPackData();
+  } catch (err) {
+    toast('Branch restore failed: ' + err.message, 'err');
+  }
+}
+
+function openDiffModal(fromDefault, toDefault) {
+  if (!HIST_STATE.pack) return toast('Select a pack first', 'err');
+  const refs = HIST_STATE.refs;
+  const allRefs = [
+    ...((refs && refs.branches) || []).map(b => b.name),
+    ...((refs && refs.tags) || []).map(t => t.name),
+  ];
+  const f = fromDefault || (allRefs.includes('main') ? 'main' : (allRefs[0] || 'main'));
+  const t = toDefault || (allRefs.find(r => r !== f) || f);
+  showHistoryModal(`Compare Snapshots — ${HIST_STATE.pack}`, `
+    <div class="row-inline" style="margin-bottom:0.75rem">
+      <label class="muted">From: <input id="hmDiffFrom" type="text" value="${esc(f)}" placeholder="branch, tag, rev:N, or hash" style="width:200px"></label>
+      <label class="muted">To: <input id="hmDiffTo" type="text" value="${esc(t)}" placeholder="branch, tag, rev:N, or hash" style="width:200px"></label>
+      <button class="btn primary" data-action="submit-diff-modal">Compare</button>
+    </div>
+    <div id="hmDiffOut"><span class="muted">Enter any two branches, tags, <code>rev:N</code>, <code>main~1</code>, or commit hashes and click Compare.</span></div>
+  `);
+}
+
+async function runDiffInModal() {
+  const from = (document.getElementById('hmDiffFrom')?.value || '').trim();
+  const to = (document.getElementById('hmDiffTo')?.value || '').trim();
+  const out = document.getElementById('hmDiffOut');
+  if (!from || !to) return toast('Enter both From and To refs', 'err');
+  out.innerHTML = '<div class="muted">Computing diff…</div>';
+  try {
+    const q = new URLSearchParams({ from, to });
+    const diff = await api(`/api/admin/history/${encodeURIComponent(HIST_STATE.pack)}/diff?${q.toString()}`);
+    out.innerHTML = renderStructuredPackDiff(diff);
+  } catch (err) {
+    out.innerHTML = `<div class="alert err">${esc(err.message)}</div>`;
+  }
+}
+
+function openPublishVariantModal(branch) {
+  if (!HIST_STATE.pack || !branch) return;
+  const suggested = branch.toLowerCase().replace(/[^a-z0-9._-]+/g, '-').replace(/^[^a-z0-9]+|[^a-z0-9]+$/g, '') || 'beta';
+  showHistoryModal(`Publish Branch '${branch}' as Live Variant`, `
+    <p class="muted" style="margin-top:0">
+      Generates an offline-signable <code>.psunsigned</code> proposal adding or updating a single live variant on <code>${esc(HIST_STATE.pack)}</code>
+      while keeping all other live variants untouched. Existing <code>packsync.jar</code> clients can sync it with zero client updates.
+    </p>
+    <div class="form-grid">
+      <div class="field"><label>Source Branch</label><input id="hmPvSource" type="text" value="${esc(branch)}" readonly></div>
+      <div class="field"><label>Target Live Variant Name</label><input id="hmPvTargetVar" type="text" value="${esc(suggested)}" placeholder="e.g. beta, testing"></div>
+      <div class="field"><label>Source Variant in Branch (optional)</label><input id="hmPvSourceVar" type="text" placeholder="auto (full or largest)"></div>
+      <div class="field"><label>Commit Message (optional)</label><input id="hmPvMessage" type="text" placeholder="Publish branch '${esc(branch)}' as variant"></div>
+    </div>
+    <div class="row-inline" style="margin-top:0.9rem">
+      <button class="btn primary" data-action="submit-publish-variant">Export Unsigned (.psunsigned)</button>
+      <button class="btn" data-action="close-modal" data-modal="historyModal">Cancel</button>
+    </div>
+  `);
+}
+
+async function submitPublishVariant() {
+  const source = (document.getElementById('hmPvSource')?.value || '').trim();
+  const target_variant = (document.getElementById('hmPvTargetVar')?.value || '').trim();
+  const source_variant = (document.getElementById('hmPvSourceVar')?.value || '').trim() || null;
+  const message = (document.getElementById('hmPvMessage')?.value || '').trim() || null;
+  if (!target_variant) return toast('Enter a target variant name', 'err');
+  try {
+    const res = await api(`/api/admin/history/${encodeURIComponent(HIST_STATE.pack)}/export-variant`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ source, source_variant, target_variant, message }),
+    });
+    closeHistoryModal();
+    triggerDownloadProposal(res, 'historyExportBox', `<div style="margin-top:0.25rem">Publishes branch <code>${esc(source)}</code> as live variant <code>${esc(HIST_STATE.pack)}/${esc(target_variant)}</code>.</div>`);
+  } catch (err) {
+    toast(err.message, 'err');
+  }
+}
+
+async function exportRemoveLiveVariant(variant) {
+  if (!HIST_STATE.pack || !variant) return;
+  if (!confirm(`Generate an offline-signable proposal removing live variant '${HIST_STATE.pack}/${variant}'?`)) return;
+  try {
+    const res = await api(`/api/admin/history/${encodeURIComponent(HIST_STATE.pack)}/export-remove-variant`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ variant }),
+    });
+    triggerDownloadProposal(res, 'historyExportBox', `<div style="margin-top:0.25rem">Removes live variant <code>${esc(HIST_STATE.pack)}/${esc(variant)}</code> while preserving all other variants.</div>`);
+  } catch (err) {
+    toast(err.message, 'err');
+  }
+}
+
+function openMergeModal(sourceBranch) {
+  if (!HIST_STATE.pack || !sourceBranch) return;
+  const branches = (HIST_STATE.refs && HIST_STATE.refs.branches) || [];
+  const targets = branches.filter(b => b.name !== sourceBranch);
+  const opts = targets.map(b => `<option value="${esc(b.name)}">${esc(b.name)}${b.is_main ? ' (live — exports .psunsigned)' : ''}</option>`).join('');
+  showHistoryModal(`Merge '${sourceBranch}'`, `
+    <div class="form-grid">
+      <div class="field"><label>Source Branch</label><input id="hmMergeSource" type="text" value="${esc(sourceBranch)}" readonly></div>
+      <div class="field"><label>Target Branch</label><select id="hmMergeTarget">${opts || '<option value="main">main (live — exports .psunsigned)</option>'}</select></div>
+      <div class="field" style="grid-column:1 / -1"><label>Merge Commit Message (optional)</label><input id="hmMergeMsg" type="text" placeholder="Merge '${esc(sourceBranch)}'"></div>
+    </div>
+    <div id="hmMergeConflicts" style="margin-top:0.75rem"></div>
+    <div class="row-inline" style="margin-top:0.9rem">
+      <button class="btn primary" data-action="submit-merge" data-strategy="fail">Merge (3-Way)</button>
+      <button class="btn" data-action="close-modal" data-modal="historyModal">Cancel</button>
+    </div>
+  `);
+}
+
+async function submitMerge(strategy) {
+  const source = (document.getElementById('hmMergeSource')?.value || '').trim();
+  const target = (document.getElementById('hmMergeTarget')?.value || '').trim();
+  const message = (document.getElementById('hmMergeMsg')?.value || '').trim() || null;
+  const confBox = document.getElementById('hmMergeConflicts');
+  if (!source || !target) return;
+
+  const isMain = target === 'main';
+  const url = isMain
+    ? `/api/admin/history/${encodeURIComponent(HIST_STATE.pack)}/export-merge`
+    : `/api/admin/history/${encodeURIComponent(HIST_STATE.pack)}/merge`;
+  const payload = isMain
+    ? { source, message, three_way: true, strategy: strategy || 'fail' }
+    : { source, target_branch: target, message, strategy: strategy || 'fail' };
+
+  try {
+    const resp = await fetch(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': (ME && ME.csrf_token) || '' },
+      body: JSON.stringify(payload),
+    });
+    const data = await resp.json().catch(() => ({}));
+    if (resp.status === 409 && Array.isArray(data.conflicts)) {
+      confBox.innerHTML = `
+        <div class="alert err">
+          <b>${data.conflicts.length} merge conflict(s) detected:</b>
+          <ul>${data.conflicts.map(c => `<li><b>[${esc(c.kind)}]</b> <code>${esc(c.target)}</code> — target: <code>${esc(c.ours || '(deleted)')}</code> vs source: <code>${esc(c.theirs || '(deleted)')}</code></li>`).join('')}</ul>
+          <div class="row-inline" style="margin-top:0.5rem">
+            <button class="btn sm" data-action="submit-merge" data-strategy="ours">Resolve keeping Target (ours)</button>
+            <button class="btn sm primary" data-action="submit-merge" data-strategy="theirs">Resolve taking Source (theirs)</button>
+          </div>
+        </div>
+      `;
+      return;
+    }
+    if (!resp.ok) {
+      throw new Error(data.error || `HTTP ${resp.status}`);
+    }
+    closeHistoryModal();
+    if (isMain) {
+      triggerDownloadProposal(data, 'historyExportBox', `<div style="margin-top:0.25rem">3-way merge of branch <code>${esc(source)}</code> onto live <code>main</code>.</div>`);
+    } else if (data.new_commit) {
+      toast(`Merged '${source}' into '${target}' -> ${data.new_commit.short_id}`, 'ok');
+      await loadHistoryPackData();
+    } else {
+      toast(`Branch '${target}' is already up to date with '${source}'`, 'ok');
+    }
+  } catch (err) {
+    toast('Merge failed: ' + err.message, 'err');
+  }
+}
+
+async function openCommitBranchModal() {
+  if (!DRAFT || !DRAFT.name) return toast('Create or load a draft first', 'err');
+  syncDraftFromInputs();
+  let branches = [];
+  try {
+    const refs = await api(`/api/admin/history/${encodeURIComponent(DRAFT.name)}/refs`);
+    branches = (refs.branches || []).filter(b => !b.is_main);
+  } catch {}
+  const brOpts = branches.map(b => `<option value="${esc(b.name)}">${esc(b.name)} (${esc(b.short_id)})</option>`).join('');
+  showHistoryModal(`Commit Draft '${DRAFT.name}' to Branch`, `
+    <p class="muted" style="margin-top:0">
+      Saves an immutable snapshot commit on a non-<code>main</code> branch (existing branches or a brand-new branch).
+      Local uploaded blobs remain private until signed &amp; published.
+    </p>
+    <div class="form-grid">
+      <div class="field">
+        <label>Branch Name</label>
+        <input id="hmCommitBranch" type="text" list="hmBranchSuggestions" value="${esc(branches[0]?.name || 'dev')}" placeholder="e.g. dev, beta, feature/mods">
+        <datalist id="hmBranchSuggestions">${brOpts}</datalist>
+      </div>
+      <div class="field">
+        <label>Commit Message</label>
+        <input id="hmCommitMsg" type="text" placeholder="Describe what changed (e.g. update wizardry-spells)">
+      </div>
+    </div>
+    <div class="row-inline" style="margin-top:0.9rem">
+      <button class="btn primary" data-action="submit-commit-branch">Commit Snapshot</button>
+      <button class="btn" data-action="close-modal" data-modal="historyModal">Cancel</button>
+    </div>
+  `);
+}
+
+async function submitCommitBranch() {
+  if (!DRAFT || !DRAFT.name) return;
+  syncDraftFromInputs();
+  const branch = (document.getElementById('hmCommitBranch')?.value || '').trim();
+  const message = (document.getElementById('hmCommitMsg')?.value || '').trim();
+  if (!branch) return toast('Enter a branch name', 'err');
+  if (!message) return toast('Enter a commit message', 'err');
+  try {
+    const c = await api(`/api/admin/history/${encodeURIComponent(DRAFT.name)}/commit`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ branch, message, draft: DRAFT, create_if_missing: true }),
+    });
+    closeHistoryModal();
+    HIST_STATE.pack = DRAFT.name;
+    HIST_STATE.ref = branch;
+    toast(`Committed ${c.short_id} on '${branch}'`, 'ok');
+  } catch (err) {
+    toast('Commit failed: ' + err.message, 'err');
+  }
+}

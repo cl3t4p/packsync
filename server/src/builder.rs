@@ -126,6 +126,8 @@ pub struct UnsignedReleaseProposal {
     pub removed_variants: Vec<(String, String)>,
     #[serde(default)]
     pub removed_packs: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version_meta: Option<crate::versioning::VersionCommitMeta>,
 }
 
 #[derive(Debug, Serialize)]
@@ -254,7 +256,7 @@ pub fn delete_draft(conn: &Connection, name: &str) -> Result<bool, String> {
     Ok(n > 0)
 }
 
-fn validate_draft_basic(draft: &DraftPack, insecure_dev: bool) -> Result<(), String> {
+pub(crate) fn validate_draft_basic(draft: &DraftPack, insecure_dev: bool) -> Result<(), String> {
     if !is_valid_pack_name(&draft.name) {
         return Err(format!("Invalid pack name '{}'", draft.name));
     }
@@ -1847,6 +1849,7 @@ pub fn export_unsigned_from_draft_with_mode(
         manifests,
         removed_variants,
         removed_packs: Vec::new(),
+        version_meta: None,
     };
 
     Ok(ExportUnsignedResponse {
@@ -2265,7 +2268,13 @@ pub fn run_sign_proposal(opts: SignProposalOptions<'_>) -> Result<(), String> {
                 }
                 Some(prop_p) => {
                     if !touched_packs.contains(pname) {
-                        let live_val = serde_json::to_value(live_p).ok();
+                        let mut expected_live = (*live_p).clone();
+                        for (rp, rv) in &prop.removed_variants {
+                            if rp == *pname {
+                                expected_live.variants.remove(rv);
+                            }
+                        }
+                        let live_val = serde_json::to_value(&expected_live).ok();
                         let prop_val = serde_json::to_value(prop_p).ok();
                         if live_val != prop_val {
                             sensitive_index_change = true;
@@ -2408,6 +2417,21 @@ pub fn run_sign_proposal(opts: SignProposalOptions<'_>) -> Result<(), String> {
     println!("============================================================");
     println!("UNSIGNED RELEASE REVIEW ({})", sanitize_terminal_str(&opts.input.display().to_string()));
     println!("  Action:      {}", sanitize_terminal_str(&prop.action));
+    if let Some(ref vm) = prop.version_meta {
+        let vm = vm.sanitized();
+        if let Some(ref msg) = vm.message {
+            println!("  Message:     {}", sanitize_terminal_str(msg));
+        }
+        if let Some(ref rf) = vm.restored_from {
+            println!("  Restore of:  {}", sanitize_terminal_str(rf));
+        }
+        if let Some(ref sb) = vm.source_branch {
+            println!("  From branch: {}", sanitize_terminal_str(sb));
+        }
+        if let Some(ref pv) = vm.published_variant {
+            println!("  As variant:  {}", sanitize_terminal_str(pv));
+        }
+    }
     println!(
         "  Created by:  {} at {}",
         sanitize_terminal_str(&prop.created_by),
@@ -2884,6 +2908,7 @@ pub fn run_sign_proposal(opts: SignProposalOptions<'_>) -> Result<(), String> {
                 .collect(),
             removed_variants: prop.removed_variants,
             removed_packs: prop.removed_packs,
+            version_meta: prop.version_meta.clone(),
         };
         let target_server = validated_server_override
             .as_deref()
@@ -2918,6 +2943,7 @@ pub fn run_sign_proposal(opts: SignProposalOptions<'_>) -> Result<(), String> {
         created_at: Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true),
         removed_variants: prop.removed_variants,
         removed_packs: prop.removed_packs,
+        version_meta: prop.version_meta,
     };
     let mut zw = ZipWriter::new(
         File::create(&out_path).map_err(|e| format!("create {}: {e}", out_path.display()))?,
@@ -2981,6 +3007,7 @@ pub fn export_unsigned_unpublish(
         manifests: Vec::new(),
         removed_variants: Vec::new(),
         removed_packs: vec![pack_name.to_string()],
+        version_meta: None,
     };
     Ok(ExportUnsignedResponse {
         filename,

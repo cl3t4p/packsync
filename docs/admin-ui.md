@@ -39,23 +39,30 @@ Visual editor for creating new packs or modifying existing ones (drafts are pers
 - **Variants & Overlays:** Configure `extends` inheritance, search/filter base files to click-exclude (with `Excluded only` and `Client-only` filters), add glob exclusions (e.g. `shaderpacks/**`), and upload per-variant overlay files.
 - **Export Unsigned (`.psunsigned`):** Downloads an unsigned proposal plus copy-ready `packsync-srv sign` commands for offline review and signing.
 
-### 3. Publish Release
+### 3. History & Branches
+Server-side Git-like version control for every modpack (zero client changes, zero private keys on server):
+- **Branches & Tags:** `main` automatically tracks live verified releases (seeding from existing live packs on first startup). Create named branches from any commit, commit snapshots from Pack Builder (**Commit to Branch…**), tag milestones, or pin commits to permanently protect their local blobs from GC.
+- **Publish Branch as Live Variant:** Export an offline-signable `.psunsigned` proposal publishing any branch as a live variant (e.g. `foggia/beta`) while keeping all other live variants untouched, and retire the live variant when done.
+- **Diffs & 3-Way Merges:** Compare any two branches, tags, `rev:N`, `main~1`, or commit hashes with mod-aware diffing (`+`, `⇄`, `~`, `-`), and perform 3-way merges between branches or onto `main` with structured conflict detection.
+- **Restore & Undo Restore:** Restore any commit non-destructively (instant on non-`main` branches, or offline-signed monotonic `rev + 1` `.psunsigned` onto live `main`), undo any restore in one click, or load any commit (including archived commits) into **Pack Builder**.
+
+### 4. Publish Release
 - Drag-and-drop an offline-signed `.psbundle` archive (from `packsync-srv bundle` or `packsync-srv sign`).
 - Shows a real-time upload progress bar during preview upload and verification, displays the verified Ed25519 + ML-DSA-87 signer, blob deduplication stats, and per-variant file diffs (`+`, `⇄`, `~`, `-`), then publishes atomically on **Confirm & Publish** (also with live upload & commit progress).
 
-### 4. CLI Push Tokens
+### 5. CLI Push Tokens
 - Mint short-lived (5–60 min), strictly scoped `pst_...` bearer tokens tied to your Authentik identity:
   - `pack-publish` — upload blobs and commit signed pack updates (`packsync-srv push` / `sign --push`)
   - `client-release` — upload co-signed `packsync-core.jar` proposals
   - `trust-admin` — upload co-signed Root, operational keyset, or client proposals (`packsync-srv cosign --push`)
 - Tokens are shown once; only their SHA-256 hash is stored in SQLite. Active tokens can be revoked individually, and historical expired/revoked tokens are retained and paginated for auditing.
 
-### 5. Client & Keys
+### 6. Client & Keys
 - Displays live TUF-lite trust status: cold **Root** version & threshold, active **Operational Keyset** (`/client/keys.json`) revision, roles, `packs[]` scopes, signed `principals[]`, and expiry countdown badges (warning at <30 days remaining), plus the current `packsync-core.jar` release metadata.
 - Drag-and-drop offline co-signed `.psproposal` files (Root rotation, operational keyset update, or client release) with upload progress bar, cryptographic threshold verification, diff preview, and one-click commit.
 - Includes copy-ready commands for onboarding or rotating maintainers without server restarts or client rebuilds.
 
-### 6. Storage & Audit
+### 7. Storage & Audit
 - **Verify All Blobs & Signatures:** Runs full on-disk verification of every blob SHA-256, Root chain, `/client/keys.json`, `/client/release.json`, every manifest, and `packs/index.json`.
 - **Garbage Collection:** Run dry-run or live GC of unreferenced blobs past the configured grace period (minimum 3600 seconds) plus stale temp cleanup.
 - **Audit Log (`publish.log`):** Paginated viewer of every publish, unpublish, token/session, and trust/security event with structured modal inspection and raw JSON toggle.

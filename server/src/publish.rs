@@ -633,16 +633,27 @@ pub fn run_publish(opts: PublishOptions<'_>) -> Result<(), String> {
             pub_details.insert("installer_sha256".into(), json!(isha));
         }
     }
+    let actor = current_user();
     append_audit_log(
         &opts.data_dir,
         &AuditLogEntry {
             timestamp: Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true),
-            user: current_user(),
+            user: actor.clone(),
             action: "publish".to_string(),
             key_ids: key_ids.clone(),
             details: serde_json::Value::Object(pub_details),
         },
     )?;
+
+    for pack_name in &seen_names {
+        let _ = crate::versioning::record_live_publish_commit(
+            &opts.data_dir,
+            pack_name,
+            &actor,
+            key_ids.first().map(String::as_str),
+            None,
+        );
+    }
 
     println!("index (rev {idx_rev}): {public_url}/packs/index.json");
     Ok(())
@@ -786,16 +797,25 @@ pub fn run_unpublish(
         write_index_html(&data_dir.join("index.html"), &idx_val, &key_ids)?;
     }
 
+    let actor = current_user();
+    let first_kid = key_ids.first().cloned();
     append_audit_log(
         data_dir,
         &AuditLogEntry {
             timestamp: Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true),
-            user: current_user(),
+            user: actor.clone(),
             action: "unpublish".to_string(),
             key_ids,
             details: json!({ "pack": pack_name }),
         },
     )?;
+    let _ = crate::versioning::record_live_unpublish_commit(
+        data_dir,
+        pack_name,
+        &actor,
+        first_kid.as_deref(),
+        None,
+    );
     println!("Unpublished pack '{pack_name}'");
     Ok(())
 }

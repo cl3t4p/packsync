@@ -11,6 +11,7 @@ mod remote;
 mod search;
 mod storage;
 mod validate;
+mod versioning;
 
 use builder::{
     SignProposalOptions, delete_draft, fetch_loader_versions, fetch_minecraft_versions, export_unsigned_from_draft, export_unsigned_unpublish,
@@ -31,7 +32,7 @@ use search::search_packs_fts;
 use serde_json::Value;
 use std::fs;
 use std::path::{Path, PathBuf};
-use storage::{atomic_write_json, current_user, run_gc, run_verify};
+use storage::{atomic_write_json, current_user, run_gc_with_retention, run_verify};
 use zeroize::Zeroizing;
 
 #[derive(Parser)]
@@ -142,6 +143,199 @@ enum DraftCmd {
         base_url: String,
         #[arg(short, long)]
         out: Option<PathBuf>,
+    },
+}
+
+
+#[derive(Subcommand)]
+enum HistoryCmd {
+    /// Seed initial `main` commits for any currently live packs that have no version history yet
+    Seed {
+        #[arg(long, env = "PACKSYNC_DATA_DIR", default_value = "data")]
+        data: PathBuf,
+    },
+    /// List all packs tracked in version history
+    Packs {
+        #[arg(long, env = "PACKSYNC_DATA_DIR", default_value = "data")]
+        data: PathBuf,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show branches, tags, and live variants for a pack
+    Refs {
+        pack: String,
+        #[arg(long, env = "PACKSYNC_DATA_DIR", default_value = "data")]
+        data: PathBuf,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show commit log for a pack (defaults to `main`, or pass `--ref <branch|tag|commit|--all>`)
+    Log {
+        pack: String,
+        #[arg(long = "ref", default_value = "main")]
+        rev_ref: String,
+        #[arg(long, default_value_t = 30)]
+        limit: usize,
+        #[arg(long, default_value_t = 0)]
+        offset: usize,
+        #[arg(long, env = "PACKSYNC_DATA_DIR", default_value = "data")]
+        data: PathBuf,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Inspect a specific commit (branch, tag, `rev:N`, short/full commit hash, or `main~1`)
+    Show {
+        pack: String,
+        rev: String,
+        #[arg(long, env = "PACKSYNC_DATA_DIR", default_value = "data")]
+        data: PathBuf,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show a mod-aware diff between two refs or commits
+    Diff {
+        pack: String,
+        from: String,
+        to: String,
+        #[arg(long, env = "PACKSYNC_DATA_DIR", default_value = "data")]
+        data: PathBuf,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Create a new branch from a ref/commit (defaults to `main`)
+    BranchCreate {
+        pack: String,
+        branch: String,
+        #[arg(long, default_value = "main")]
+        from: String,
+        #[arg(long, env = "PACKSYNC_DATA_DIR", default_value = "data")]
+        data: PathBuf,
+    },
+    /// Delete a non-main branch
+    BranchDelete {
+        pack: String,
+        branch: String,
+        #[arg(long, env = "PACKSYNC_DATA_DIR", default_value = "data")]
+        data: PathBuf,
+    },
+    /// Tag a commit (tags protect blobs from GC indefinitely)
+    TagCreate {
+        pack: String,
+        tag: String,
+        target: String,
+        #[arg(long, env = "PACKSYNC_DATA_DIR", default_value = "data")]
+        data: PathBuf,
+    },
+    /// Delete a tag
+    TagDelete {
+        pack: String,
+        tag: String,
+        #[arg(long, env = "PACKSYNC_DATA_DIR", default_value = "data")]
+        data: PathBuf,
+    },
+    /// Pin or unpin a commit to permanently protect its local blobs from GC
+    Pin {
+        pack: String,
+        rev: String,
+        #[arg(long)]
+        unpin: bool,
+        #[arg(long, env = "PACKSYNC_DATA_DIR", default_value = "data")]
+        data: PathBuf,
+    },
+    /// Commit a saved Pack Builder draft snapshot onto a non-main branch
+    CommitDraft {
+        pack: String,
+        #[arg(long)]
+        branch: String,
+        #[arg(short, long)]
+        message: String,
+        #[arg(long)]
+        create_branch: bool,
+        #[arg(long, env = "PACKSYNC_DATA_DIR", default_value = "data")]
+        data: PathBuf,
+        #[arg(long)]
+        insecure_dev: bool,
+    },
+    /// Non-destructively restore a non-main branch to an earlier commit (creates a new restore commit)
+    RestoreBranch {
+        pack: String,
+        #[arg(long)]
+        branch: String,
+        target: String,
+        #[arg(short, long)]
+        message: Option<String>,
+        #[arg(long)]
+        allow_partial: bool,
+        #[arg(long, env = "PACKSYNC_DATA_DIR", default_value = "data")]
+        data: PathBuf,
+    },
+    /// 3-way merge a source branch/commit into a non-main target branch
+    Merge {
+        pack: String,
+        source: String,
+        #[arg(long)]
+        into: String,
+        #[arg(short, long)]
+        message: Option<String>,
+        /// Conflict resolution strategy: fail (default), ours, or theirs
+        #[arg(long, default_value = "fail")]
+        strategy: String,
+        #[arg(long, env = "PACKSYNC_DATA_DIR", default_value = "data")]
+        data: PathBuf,
+    },
+    /// Export an offline-signable .psunsigned proposal restoring any commit onto live `main`
+    ExportRestore {
+        pack: String,
+        target: String,
+        #[arg(long, env = "PACKSYNC_DATA_DIR", default_value = "data")]
+        data: PathBuf,
+        #[arg(long, env = "PUBLIC_BASE_URL")]
+        base_url: String,
+        #[arg(short, long)]
+        message: Option<String>,
+        #[arg(short, long)]
+        out: Option<PathBuf>,
+        #[arg(long)]
+        insecure_dev: bool,
+    },
+    /// Export an offline-signable .psunsigned proposal publishing a branch as a live variant
+    ExportVariant {
+        pack: String,
+        source: String,
+        #[arg(long)]
+        variant: String,
+        #[arg(long)]
+        source_variant: Option<String>,
+        #[arg(long, env = "PACKSYNC_DATA_DIR", default_value = "data")]
+        data: PathBuf,
+        #[arg(long, env = "PUBLIC_BASE_URL")]
+        base_url: String,
+        #[arg(short, long)]
+        message: Option<String>,
+        #[arg(short, long)]
+        out: Option<PathBuf>,
+        #[arg(long)]
+        insecure_dev: bool,
+    },
+    /// Export an offline-signable .psunsigned proposal promoting/merging a branch onto live `main`
+    ExportMerge {
+        pack: String,
+        source: String,
+        #[arg(long, env = "PACKSYNC_DATA_DIR", default_value = "data")]
+        data: PathBuf,
+        #[arg(long, env = "PUBLIC_BASE_URL")]
+        base_url: String,
+        #[arg(short, long)]
+        message: Option<String>,
+        /// Conflict strategy if main diverged: fail (default), ours, theirs
+        #[arg(long, default_value = "fail")]
+        strategy: String,
+        #[arg(long)]
+        no_three_way: bool,
+        #[arg(short, long)]
+        out: Option<PathBuf>,
+        #[arg(long)]
+        insecure_dev: bool,
     },
 }
 
@@ -774,6 +968,12 @@ enum Commands {
         insecure_dev: bool,
     },
 
+    /// Git-like pack versioning: commits, branches, tags, diffs, 3-way merges, restore & variant publishing
+    History {
+        #[command(subcommand)]
+        cmd: HistoryCmd,
+    },
+
     /// Garbage-collect blobs unreferenced for at least --grace-secs (minimum 3600s)
     Gc {
         #[arg(long, env = "PACKSYNC_DATA_DIR", default_value = "data")]
@@ -782,6 +982,12 @@ enum Commands {
         grace_secs: u64,
         #[arg(long)]
         dry_run: bool,
+        /// Retain local blobs for at least the last N commits per pack (0 = only branch HEADs, tags, pins & keep-days)
+        #[arg(long, env = "PACKSYNC_HISTORY_KEEP_LAST", default_value_t = versioning::DEFAULT_HISTORY_KEEP_LAST)]
+        history_keep_last: usize,
+        /// Retain local blobs for commits newer than D days (0 = disabled)
+        #[arg(long, env = "PACKSYNC_HISTORY_KEEP_DAYS", default_value_t = versioning::DEFAULT_HISTORY_KEEP_DAYS)]
+        history_keep_days: u64,
     },
 
     /// Serve public endpoints + optional Authentik OIDC Admin UI & zero-key upload API
@@ -1981,7 +2187,22 @@ fn run() -> Result<(), String> {
             root_keys,
             insecure_dev,
         } => run_verify(&data, root_keys.as_deref(), insecure_dev),
-        Commands::Gc { data, grace_secs, dry_run } => run_gc(&data, grace_secs, dry_run),
+        Commands::Gc {
+            data,
+            grace_secs,
+            dry_run,
+            history_keep_last,
+            history_keep_days,
+        } => run_gc_with_retention(
+            &data,
+            grace_secs,
+            dry_run,
+            versioning::HistoryRetentionPolicy {
+                keep_last: history_keep_last,
+                keep_days: history_keep_days,
+            },
+        ),
+        Commands::History { cmd } => run_history_cmd(cmd),
         Commands::Serve {
             data,
             listen,
@@ -2188,5 +2409,452 @@ fn main() {
     if let Err(e) = run() {
         eprintln!("ERROR: {e}");
         std::process::exit(1);
+    }
+}
+
+fn run_history_cmd(cmd: HistoryCmd) -> Result<(), String> {
+    match cmd {
+        HistoryCmd::Seed { data } => {
+            let n = versioning::ensure_live_packs_seeded(&data)?;
+            println!("Seeded {n} live pack(s) into version history");
+            Ok(())
+        }
+        HistoryCmd::Packs { data, json } => {
+            let conn = versioning::open_versioning_db(&data)?;
+            let packs = versioning::list_versioned_packs(&conn, &data)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&packs).unwrap());
+            } else if packs.is_empty() {
+                println!("No versioned packs found.");
+            } else {
+                for p in packs {
+                    let rev = p
+                        .main_published_rev
+                        .map(|r| format!("rev {r}"))
+                        .unwrap_or_else(|| "unpublished".into());
+                    println!(
+                        "{:<24} {:<10} {} commits, {} branches, {} tags (variants: {})",
+                        p.pack,
+                        rev,
+                        p.commits_count,
+                        p.branches_count,
+                        p.tags_count,
+                        if p.live_variants.is_empty() {
+                            "-".into()
+                        } else {
+                            p.live_variants.join(",")
+                        }
+                    );
+                }
+            }
+            Ok(())
+        }
+        HistoryCmd::Refs { pack, data, json } => {
+            let conn = versioning::open_versioning_db(&data)?;
+            let refs = versioning::list_pack_refs(&conn, &data, &pack)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&refs).unwrap());
+            } else {
+                println!("Branches ({}):", refs.branches.len());
+                for b in refs.branches {
+                    let pv = b
+                        .published_variant
+                        .as_deref()
+                        .map(|v| format!(" [live variant: {v}]"))
+                        .unwrap_or_default();
+                    let ab = if b.is_main {
+                        String::new()
+                    } else {
+                        format!(" (+{} / -{} vs main)", b.ahead_of_main, b.behind_main)
+                    };
+                    println!("  {:<20} {}{}{}  {}", b.name, b.short_id, pv, ab, b.head_message);
+                }
+                if !refs.tags.is_empty() {
+                    println!("Tags ({}):", refs.tags.len());
+                    for t in refs.tags {
+                        println!("  {:<20} {}  {}", t.name, t.short_id, t.message);
+                    }
+                }
+            }
+            Ok(())
+        }
+        HistoryCmd::Log {
+            pack,
+            rev_ref,
+            limit,
+            offset,
+            data,
+            json,
+        } => {
+            let conn = versioning::open_versioning_db(&data)?;
+            let log = versioning::get_commit_log(
+                &conn,
+                &data,
+                &pack,
+                Some(&rev_ref),
+                limit,
+                offset,
+                versioning::HistoryRetentionPolicy::from_env(),
+            )?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&log).unwrap());
+            } else if log.commits.is_empty() {
+                println!("No commits found for {pack}@{rev_ref}.");
+            } else {
+                for c in log.commits {
+                    let refs_str = if c.refs.is_empty() {
+                        String::new()
+                    } else {
+                        let names: Vec<String> = c
+                            .refs
+                            .iter()
+                            .map(|r| {
+                                if r.ref_type == "tag" {
+                                    format!("tag:{}", r.name)
+                                } else {
+                                    r.name.clone()
+                                }
+                            })
+                            .collect();
+                        format!(" ({})", names.join(", "))
+                    };
+                    let rev_str = c
+                        .published_rev
+                        .map(|r| format!(" [rev {r}]"))
+                        .unwrap_or_default();
+                    let pin_str = if c.pinned { " [pinned]" } else { "" };
+                    let blob_str = if c.blob_status.missing_local > 0 {
+                        format!(" [archived: {} missing blobs]", c.blob_status.missing_local)
+                    } else {
+                        String::new()
+                    };
+                    println!(
+                        "{}{}{}  [{}] by {} — {}{}{}",
+                        c.short_id, refs_str, rev_str, c.kind, c.author, c.message, pin_str, blob_str
+                    );
+                }
+            }
+            Ok(())
+        }
+        HistoryCmd::Show {
+            pack,
+            rev,
+            data,
+            json,
+        } => {
+            let conn = versioning::open_versioning_db(&data)?;
+            let detail = versioning::get_commit_detail(
+                &conn,
+                &data,
+                &pack,
+                &rev,
+                versioning::HistoryRetentionPolicy::from_env(),
+            )?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&detail).unwrap());
+            } else {
+                let c = &detail.commit;
+                println!("commit {}", c.commit_id);
+                println!("Pack:    {} ({} files, {} bytes)", c.pack, c.file_count, c.total_bytes);
+                println!("Kind:    {}", c.kind);
+                println!("Author:  {}", c.author);
+                if let Some(r) = c.published_rev {
+                    println!("Rev:     {r}");
+                }
+                if let Some(ref rf) = c.restored_from {
+                    println!("Restore: from {rf}");
+                }
+                println!("Message: {}", c.message);
+                println!(
+                    "Blobs:   {}/{} local present (protected_by_gc={}, restorable={})",
+                    c.blob_status.present_local,
+                    c.blob_status.total_local,
+                    c.blob_status.protected_by_gc,
+                    c.blob_status.restorable
+                );
+                if let Some(ref d) = detail.diff_vs_parent {
+                    println!(
+                        "Diff:    +{} added, ⇄{} replaced, ~{} updated, -{} removed ({} meta changes)",
+                        d.base_files.added.len(),
+                        d.base_files.replaced.len(),
+                        d.base_files.updated.len(),
+                        d.base_files.removed.len(),
+                        d.meta_changes.len()
+                    );
+                }
+            }
+            Ok(())
+        }
+        HistoryCmd::Diff {
+            pack,
+            from,
+            to,
+            data,
+            json,
+        } => {
+            let conn = versioning::open_versioning_db(&data)?;
+            let diff = versioning::diff_commits(&conn, &data, &pack, &from, &to)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&diff).unwrap());
+            } else if !diff.has_changes {
+                println!("No differences between {from} and {to}.");
+            } else {
+                for m in &diff.meta_changes {
+                    println!("meta {}: {} -> {}", m.field, m.old, m.new);
+                }
+                for f in &diff.base_files.added {
+                    println!("  + {}", f.path);
+                }
+                for r in &diff.base_files.replaced {
+                    println!("  ⇄ {} -> {}", r.old_path, r.new_path);
+                }
+                for u in &diff.base_files.updated {
+                    println!("  ~ {} ({} -> {} B)", u.path, u.old_size, u.new_size);
+                }
+                for f in &diff.base_files.removed {
+                    println!("  - {}", f.path);
+                }
+            }
+            Ok(())
+        }
+        HistoryCmd::BranchCreate {
+            pack,
+            branch,
+            from,
+            data,
+        } => {
+            let conn = versioning::open_versioning_db(&data)?;
+            let b = versioning::create_branch(&conn, &data, &pack, &branch, Some(&from), &current_user())?;
+            println!("Created branch '{}' at {}", b.name, b.short_id);
+            Ok(())
+        }
+        HistoryCmd::BranchDelete { pack, branch, data } => {
+            let conn = versioning::open_versioning_db(&data)?;
+            if versioning::delete_branch(&conn, &pack, &branch)? {
+                println!("Deleted branch '{branch}' on '{pack}'");
+                Ok(())
+            } else {
+                Err(format!("branch '{branch}' not found on '{pack}'"))
+            }
+        }
+        HistoryCmd::TagCreate {
+            pack,
+            tag,
+            target,
+            data,
+        } => {
+            let conn = versioning::open_versioning_db(&data)?;
+            let t = versioning::create_tag(&conn, &data, &pack, &tag, &target, &current_user())?;
+            println!("Tagged '{}' -> {}", t.name, t.short_id);
+            Ok(())
+        }
+        HistoryCmd::TagDelete { pack, tag, data } => {
+            let conn = versioning::open_versioning_db(&data)?;
+            if versioning::delete_tag(&conn, &pack, &tag)? {
+                println!("Deleted tag '{tag}' on '{pack}'");
+                Ok(())
+            } else {
+                Err(format!("tag '{tag}' not found on '{pack}'"))
+            }
+        }
+        HistoryCmd::Pin {
+            pack,
+            rev,
+            unpin,
+            data,
+        } => {
+            let conn = versioning::open_versioning_db(&data)?;
+            let c = versioning::set_commit_pinned(&conn, &data, &pack, &rev, !unpin)?;
+            println!(
+                "{} commit {} on '{pack}'",
+                if c.pinned { "Pinned" } else { "Unpinned" },
+                c.short_id
+            );
+            Ok(())
+        }
+        HistoryCmd::CommitDraft {
+            pack,
+            branch,
+            message,
+            create_branch,
+            data,
+            insecure_dev,
+        } => {
+            let conn = versioning::open_versioning_db(&data)?;
+            init_drafts_table(&conn)?;
+            let draft = get_draft(&conn, &pack)?
+                .ok_or_else(|| format!("no saved draft found for pack '{pack}'"))?;
+            let c = versioning::commit_draft_to_branch(
+                &conn,
+                &data,
+                &pack,
+                &branch,
+                &draft,
+                &current_user(),
+                &message,
+                create_branch,
+                insecure_dev,
+            )?;
+            println!("Committed {} on {pack}/{branch}: {}", c.short_id, c.message);
+            Ok(())
+        }
+        HistoryCmd::RestoreBranch {
+            pack,
+            branch,
+            target,
+            message,
+            allow_partial,
+            data,
+        } => {
+            let conn = versioning::open_versioning_db(&data)?;
+            let (c, warns) = versioning::restore_branch(
+                &conn,
+                &data,
+                &pack,
+                &branch,
+                &target,
+                &current_user(),
+                message.as_deref(),
+                allow_partial,
+            )?;
+            for w in warns {
+                eprintln!("warning: {w}");
+            }
+            println!("Restored branch '{branch}' -> new commit {} ({})", c.short_id, c.message);
+            Ok(())
+        }
+        HistoryCmd::Merge {
+            pack,
+            source,
+            into,
+            message,
+            strategy,
+            data,
+        } => {
+            let conn = versioning::open_versioning_db(&data)?;
+            let strat = versioning::MergeStrategy::parse(Some(&strategy))?;
+            let res = versioning::merge_into_branch(
+                &conn,
+                &data,
+                &pack,
+                &source,
+                &into,
+                &current_user(),
+                message.as_deref(),
+                strat,
+            )?;
+            if !res.merged {
+                for c in &res.conflicts {
+                    eprintln!(
+                        "CONFLICT [{}] {}: ours={:?} theirs={:?}",
+                        c.kind, c.target, c.ours, c.theirs
+                    );
+                }
+                return Err(format!("merge failed with {} conflict(s); re-run with --strategy ours|theirs", res.conflicts.len()));
+            }
+            if let Some(c) = res.new_commit {
+                println!("Merged '{source}' into '{into}' -> {}", c.short_id);
+            } else {
+                println!("Branch '{into}' is already up to date with '{source}'.");
+            }
+            Ok(())
+        }
+        HistoryCmd::ExportRestore {
+            pack,
+            target,
+            data,
+            base_url,
+            message,
+            out,
+            insecure_dev,
+        } => {
+            let conn = versioning::open_versioning_db(&data)?;
+            let exp = versioning::export_unsigned_restore(
+                &conn,
+                &data,
+                &pack,
+                &target,
+                &base_url,
+                &current_user(),
+                insecure_dev,
+                message.as_deref(),
+            )?;
+            let dest = out.unwrap_or_else(|| PathBuf::from(&exp.filename));
+            atomic_write_json(&dest, &exp.proposal)?;
+            println!("Wrote unsigned restore proposal to {}", dest.display());
+            Ok(())
+        }
+        HistoryCmd::ExportVariant {
+            pack,
+            source,
+            variant,
+            source_variant,
+            data,
+            base_url,
+            message,
+            out,
+            insecure_dev,
+        } => {
+            let conn = versioning::open_versioning_db(&data)?;
+            let exp = versioning::export_unsigned_branch_as_variant(
+                &conn,
+                &data,
+                &pack,
+                &source,
+                source_variant.as_deref(),
+                &variant,
+                &base_url,
+                &current_user(),
+                insecure_dev,
+                message.as_deref(),
+            )?;
+            let dest = out.unwrap_or_else(|| PathBuf::from(&exp.filename));
+            atomic_write_json(&dest, &exp.proposal)?;
+            println!(
+                "Wrote unsigned branch-as-variant proposal ({pack}/{variant}) to {}",
+                dest.display()
+            );
+            Ok(())
+        }
+        HistoryCmd::ExportMerge {
+            pack,
+            source,
+            data,
+            base_url,
+            message,
+            strategy,
+            no_three_way,
+            out,
+            insecure_dev,
+        } => {
+            let conn = versioning::open_versioning_db(&data)?;
+            let strat = versioning::MergeStrategy::parse(Some(&strategy))?;
+            let (exp_opt, conflicts) = versioning::export_unsigned_publish_branch_to_main(
+                &conn,
+                &data,
+                &pack,
+                &source,
+                &base_url,
+                &current_user(),
+                insecure_dev,
+                message.as_deref(),
+                !no_three_way,
+                strat,
+            )?;
+            if !conflicts.is_empty() {
+                for c in &conflicts {
+                    eprintln!(
+                        "CONFLICT [{}] {}: ours={:?} theirs={:?}",
+                        c.kind, c.target, c.ours, c.theirs
+                    );
+                }
+                return Err(format!("3-way merge into main has {} conflict(s); re-run with --strategy ours|theirs", conflicts.len()));
+            }
+            let exp = exp_opt.ok_or_else(|| "no proposal generated".to_string())?;
+            let dest = out.unwrap_or_else(|| PathBuf::from(&exp.filename));
+            atomic_write_json(&dest, &exp.proposal)?;
+            println!("Wrote unsigned branch merge proposal to {}", dest.display());
+            Ok(())
+        }
     }
 }

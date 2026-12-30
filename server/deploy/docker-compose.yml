@@ -43,6 +43,9 @@ services:
       # Bounded staging & temporary upload disk quotas (2 GiB each)
       PACKSYNC_MAX_DRAFT_BLOB_BYTES: "2147483648"
       PACKSYNC_MAX_TMP_BYTES: "2147483648"
+      # Version history blob GC retention (branch HEADs, tags, and pinned commits are always kept)
+      PACKSYNC_HISTORY_KEEP_LAST: "20"
+      PACKSYNC_HISTORY_KEEP_DAYS: "30"
       # Honor X-Real-IP / rightmost X-Forwarded-For ONLY from Heimdall, Pyra, and loopback
       # (do NOT include broad 172.16.0.0/12 on multi-tenant Docker hosts like Pomni!)
       PACKSYNC_TRUST_PROXY: "true"

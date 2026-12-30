@@ -50,6 +50,7 @@ cd ..
 python3 server/tests/run_acceptance.py
 python3 server/tests/run_oidc_admin_tests.py
 python3 server/tests/run_self_update_acceptance.py
+python3 server/tests/run_versioning_tests.py
 ```
 
 ---

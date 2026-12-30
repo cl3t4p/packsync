@@ -205,7 +205,7 @@ packsync-srv apply release.psbundle --data ./data --root-keys ./packsync-root.js
 packsync-srv resign --data ./data --key ~/keys/op.key [--extra-key ~/keys/new.key] [--expires-days 90]
 packsync-srv unpublish <pack> --data ./data --key ~/keys/op.key [--root-keys ./packsync-root.json]
 packsync-srv verify --data ./data --root-keys ./packsync-root.json
-packsync-srv gc --data ./data --grace-secs 86400 [--dry-run]
+packsync-srv gc --data ./data --grace-secs 86400 [--history-keep-last 20] [--history-keep-days 30] [--dry-run]
 packsync-srv example ./packs-src
 ```
 
@@ -220,4 +220,17 @@ packsync-srv versions minecraft|loader ...
 packsync-srv tokens list|revoke --data ./data
 packsync-srv sessions list|revoke [--user <name> | --sub <sub_id>] [--with-tokens] --data ./data
 packsync-srv audit --data ./data [--limit 30] [--json]
+packsync-srv history seed|packs|refs|log|show|diff|branch-create|branch-delete|tag-create|tag-delete|pin|commit-draft|restore-branch|merge|export-restore|export-variant|export-merge ...
 ```
+
+---
+
+## 6. Pack Versioning, Branches & GC Retention (Server-Only)
+
+`packsync-srv` maintains a native Git-like commit DAG per pack inside `data/.packsync.db` (`pack_commits`, `pack_refs`, `pack_commit_blobs`), reusing the existing content-addressed `data/blobs/<sha256>` store and requiring **zero client changes**:
+
+- **Automatic `main` tracking & seeding:** On startup, any currently live pack with no history yet is automatically seeded into `main` from its live manifests. Every subsequent verified publish or unpublish advances `main` automatically.
+- **Restore & Undo-Restore:** Because clients enforce strictly monotonic `revision` numbers and offline signatures, restoring an earlier commit onto live `main` exports an offline-signable `.psunsigned` proposal at `revision = current + 1` (with `restored_from` metadata). Undoing a restore simply restores the pre-restore parent commit at `revision = current + 2`. On non-`main` branches, restores and undo-restores happen instantaneously server-side.
+- **Branches, 3-Way Merges & Publish-as-Variant:** Maintainers can branch from any commit, commit snapshots from Pack Builder (keeping unpublished local blobs private in `data/draft-blobs/`), run mod-aware diffs and 3-way merges (with conflict detection and `ours`/`theirs` resolution), merge back onto `main` (`.psunsigned`), or **publish a branch as a live variant** (e.g. `/packs/<pack>/beta/manifest.json`) so existing unmodified `packsync.jar` clients can sync it directly.
+- **GC Retention Policy:** Commit metadata is retained indefinitely. Local blobs in `data/blobs/` and `data/draft-blobs/` are protected from GC whenever referenced by any live manifest, `/client/release.json`, saved draft, branch `HEAD`, tag, pinned commit, or any commit within the retention window (`PACKSYNC_HISTORY_KEEP_LAST`, default `20`; `PACKSYNC_HISTORY_KEEP_DAYS`, default `30`). Older unpinned commits whose exclusive local blobs are reaped become archived (metadata and Modrinth CDN mods remain browsable and recoverable via Pack Builder), and `verify` distinguishes intentional GC pruning from unexpected missing/corrupt blobs.
+

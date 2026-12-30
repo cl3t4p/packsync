@@ -11,7 +11,8 @@ use crate::remote::{
     PublishCommitRequest, TrustPolicy, apply_commit_request_with_policy,
     apply_psbundle_file_with_policy, preview_psbundle_file_with_policy,
 };
-use crate::storage::{AuditLogEntry, DRAFT_BLOBS_DIR, append_audit_log, decode_envelope_payload, dir_total_bytes, fsync_dir, gc_data_report};
+use crate::storage::{AuditLogEntry, DRAFT_BLOBS_DIR, append_audit_log, decode_envelope_payload, dir_total_bytes, fsync_dir, gc_data_report_with_retention};
+use crate::versioning::{self, HistoryRetentionPolicy, MergeStrategy};
 use crate::validate::{SHA256_RE, is_valid_pack_name, is_valid_variant_name};
 use axum::{
     Extension, Json, Router,
@@ -1504,8 +1505,11 @@ async fn api_status(
         let mut val = build_status_json(&data_dir, &keys, &HashMap::new());
         if let Some(obj) = val.as_object_mut() {
             obj.insert("key_bindings".into(), bindings_json);
+            let ret = HistoryRetentionPolicy::from_env();
             obj.insert("dynamic_keys_active".into(), json!(dynamic_keys_active));
             obj.insert("signed_principals_active".into(), json!(signed_principals_active));
+            obj.insert("history_keep_last".into(), json!(ret.keep_last));
+            obj.insert("history_keep_days".into(), json!(ret.keep_days));
         }
         val
     })
@@ -2239,6 +2243,10 @@ async fn api_verify(State(st): State<Arc<AppState>>) -> Response {
 struct GcReq {
     grace_secs: u64,
     dry_run: bool,
+    #[serde(default)]
+    history_keep_last: Option<usize>,
+    #[serde(default)]
+    history_keep_days: Option<u64>,
 }
 
 async fn api_gc(
@@ -2250,9 +2258,15 @@ async fn api_gc(
 ) -> Response {
     let client_ip = st.client_ip(&headers, Some(peer.ip())).to_string();
     let data_dir = st.data_dir.clone();
-    let res =
-        tokio::task::spawn_blocking(move || gc_data_report(&data_dir, req.grace_secs, req.dry_run))
-            .await;
+    let defaults = HistoryRetentionPolicy::from_env();
+    let retention = HistoryRetentionPolicy {
+        keep_last: req.history_keep_last.unwrap_or(defaults.keep_last),
+        keep_days: req.history_keep_days.unwrap_or(defaults.keep_days),
+    };
+    let res = tokio::task::spawn_blocking(move || {
+        gc_data_report_with_retention(&data_dir, req.grace_secs, req.dry_run, retention)
+    })
+    .await;
     match res {
         Ok(Ok(rep)) => {
             let actor = ident.user.clone();
@@ -3415,6 +3429,797 @@ async fn fallback_handler() -> Response {
     text_status(StatusCode::NOT_FOUND, "Not Found\n")
 }
 
+// =============================================================================
+// Pack Version History & Branches Admin API (Server-Only Git-like DAG)
+// =============================================================================
+
+async fn api_history_packs(
+    State(st): State<Arc<AppState>>,
+    Extension((auth, _)): Extension<(Arc<AuthManager>, AuthIdentity)>,
+) -> Response {
+    let data_dir = st.data_dir.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        auth.with_db(|c| versioning::list_versioned_packs(c, &data_dir))
+    })
+    .await;
+    match res {
+        Ok(Ok(packs)) => Json(json!({ "packs": packs })).into_response(),
+        Ok(Err(e)) => json_error(StatusCode::INTERNAL_SERVER_ERROR, e),
+        Err(_) => json_error(StatusCode::INTERNAL_SERVER_ERROR, "history query failed"),
+    }
+}
+
+async fn api_history_refs(
+    State(st): State<Arc<AppState>>,
+    Extension((auth, _)): Extension<(Arc<AuthManager>, AuthIdentity)>,
+    AxumPath(pack): AxumPath<String>,
+) -> Response {
+    let data_dir = st.data_dir.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        auth.with_db(|c| versioning::list_pack_refs(c, &data_dir, &pack))
+    })
+    .await;
+    match res {
+        Ok(Ok(refs)) => Json(refs).into_response(),
+        Ok(Err(e)) => json_error(StatusCode::BAD_REQUEST, e),
+        Err(_) => json_error(StatusCode::INTERNAL_SERVER_ERROR, "refs query failed"),
+    }
+}
+
+#[derive(Deserialize)]
+struct HistoryLogQuery {
+    #[serde(rename = "ref", default)]
+    rev_ref: Option<String>,
+    #[serde(default = "default_history_log_limit")]
+    limit: usize,
+    #[serde(default)]
+    offset: usize,
+}
+fn default_history_log_limit() -> usize {
+    40
+}
+
+async fn api_history_log(
+    State(st): State<Arc<AppState>>,
+    Extension((auth, _)): Extension<(Arc<AuthManager>, AuthIdentity)>,
+    AxumPath(pack): AxumPath<String>,
+    Query(q): Query<HistoryLogQuery>,
+) -> Response {
+    let data_dir = st.data_dir.clone();
+    let retention = HistoryRetentionPolicy::from_env();
+    let res = tokio::task::spawn_blocking(move || {
+        auth.with_db(|c| {
+            versioning::get_commit_log(
+                c,
+                &data_dir,
+                &pack,
+                q.rev_ref.as_deref(),
+                q.limit,
+                q.offset,
+                retention,
+            )
+        })
+    })
+    .await;
+    match res {
+        Ok(Ok(log)) => Json(log).into_response(),
+        Ok(Err(e)) => json_error(StatusCode::BAD_REQUEST, e),
+        Err(_) => json_error(StatusCode::INTERNAL_SERVER_ERROR, "log query failed"),
+    }
+}
+
+async fn api_history_commit_detail(
+    State(st): State<Arc<AppState>>,
+    Extension((auth, _)): Extension<(Arc<AuthManager>, AuthIdentity)>,
+    AxumPath((pack, rev)): AxumPath<(String, String)>,
+) -> Response {
+    let data_dir = st.data_dir.clone();
+    let retention = HistoryRetentionPolicy::from_env();
+    let res = tokio::task::spawn_blocking(move || {
+        auth.with_db(|c| versioning::get_commit_detail(c, &data_dir, &pack, &rev, retention))
+    })
+    .await;
+    match res {
+        Ok(Ok(detail)) => Json(detail).into_response(),
+        Ok(Err(e)) => json_error(StatusCode::NOT_FOUND, e),
+        Err(_) => json_error(StatusCode::INTERNAL_SERVER_ERROR, "commit query failed"),
+    }
+}
+
+#[derive(Deserialize)]
+struct HistoryDiffQuery {
+    from: String,
+    to: String,
+}
+
+async fn api_history_diff(
+    State(st): State<Arc<AppState>>,
+    Extension((auth, _)): Extension<(Arc<AuthManager>, AuthIdentity)>,
+    AxumPath(pack): AxumPath<String>,
+    Query(q): Query<HistoryDiffQuery>,
+) -> Response {
+    let data_dir = st.data_dir.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        auth.with_db(|c| versioning::diff_commits(c, &data_dir, &pack, &q.from, &q.to))
+    })
+    .await;
+    match res {
+        Ok(Ok(diff)) => Json(diff).into_response(),
+        Ok(Err(e)) => json_error(StatusCode::BAD_REQUEST, e),
+        Err(_) => json_error(StatusCode::INTERNAL_SERVER_ERROR, "diff failed"),
+    }
+}
+
+#[derive(Deserialize)]
+struct CreateBranchReq {
+    name: String,
+    #[serde(default)]
+    from: Option<String>,
+}
+
+async fn api_history_branch_create(
+    State(st): State<Arc<AppState>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Extension((auth, ident)): Extension<(Arc<AuthManager>, AuthIdentity)>,
+    AxumPath(pack): AxumPath<String>,
+    Json(req): Json<CreateBranchReq>,
+) -> Response {
+    let client_ip = st.client_ip(&headers, Some(peer.ip())).to_string();
+    let data_dir = st.data_dir.clone();
+    let user = ident.user.clone();
+    let pack_ev = pack.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        auth.with_db(|c| {
+            versioning::create_branch(c, &data_dir, &pack, &req.name, req.from.as_deref(), &user)
+        })
+    })
+    .await;
+    match res {
+        Ok(Ok(branch)) => {
+            log_security_audit(
+                &st,
+                ident.user.clone(),
+                "history-branch-create",
+                Vec::new(),
+                json!({ "ip": client_ip, "pack": pack_ev, "branch": branch.name, "commit": branch.commit_id }),
+            );
+            st.emit_event(
+                "history",
+                "branch-create",
+                ident.user,
+                Some(pack_ev),
+                Some(format!("Created branch '{}'", branch.name)),
+            );
+            Json(branch).into_response()
+        }
+        Ok(Err(e)) => json_error(StatusCode::BAD_REQUEST, e),
+        Err(_) => json_error(StatusCode::INTERNAL_SERVER_ERROR, "create branch failed"),
+    }
+}
+
+async fn api_history_branch_delete(
+    State(st): State<Arc<AppState>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Extension((auth, ident)): Extension<(Arc<AuthManager>, AuthIdentity)>,
+    AxumPath((pack, branch)): AxumPath<(String, String)>,
+) -> Response {
+    let client_ip = st.client_ip(&headers, Some(peer.ip())).to_string();
+    let pack_ev = pack.clone();
+    let br_ev = branch.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        auth.with_db(|c| versioning::delete_branch(c, &pack, &branch))
+    })
+    .await;
+    match res {
+        Ok(Ok(true)) => {
+            log_security_audit(
+                &st,
+                ident.user.clone(),
+                "history-branch-delete",
+                Vec::new(),
+                json!({ "ip": client_ip, "pack": pack_ev, "branch": br_ev }),
+            );
+            st.emit_event(
+                "history",
+                "branch-delete",
+                ident.user,
+                Some(pack_ev),
+                Some(format!("Deleted branch '{br_ev}'")),
+            );
+            Json(json!({ "deleted": true })).into_response()
+        }
+        Ok(Ok(false)) => json_error(StatusCode::NOT_FOUND, "Branch not found"),
+        Ok(Err(e)) => json_error(StatusCode::BAD_REQUEST, e),
+        Err(_) => json_error(StatusCode::INTERNAL_SERVER_ERROR, "delete branch failed"),
+    }
+}
+
+#[derive(Deserialize)]
+struct CreateTagReq {
+    name: String,
+    target: String,
+}
+
+async fn api_history_tag_create(
+    State(st): State<Arc<AppState>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Extension((auth, ident)): Extension<(Arc<AuthManager>, AuthIdentity)>,
+    AxumPath(pack): AxumPath<String>,
+    Json(req): Json<CreateTagReq>,
+) -> Response {
+    let client_ip = st.client_ip(&headers, Some(peer.ip())).to_string();
+    let data_dir = st.data_dir.clone();
+    let user = ident.user.clone();
+    let pack_ev = pack.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        auth.with_db(|c| versioning::create_tag(c, &data_dir, &pack, &req.name, &req.target, &user))
+    })
+    .await;
+    match res {
+        Ok(Ok(tag)) => {
+            log_security_audit(
+                &st,
+                ident.user.clone(),
+                "history-tag-create",
+                Vec::new(),
+                json!({ "ip": client_ip, "pack": pack_ev, "tag": tag.name, "commit": tag.commit_id }),
+            );
+            st.emit_event(
+                "history",
+                "tag-create",
+                ident.user,
+                Some(pack_ev),
+                Some(format!("Tagged '{}' at {}", tag.name, tag.short_id)),
+            );
+            Json(tag).into_response()
+        }
+        Ok(Err(e)) => json_error(StatusCode::BAD_REQUEST, e),
+        Err(_) => json_error(StatusCode::INTERNAL_SERVER_ERROR, "create tag failed"),
+    }
+}
+
+async fn api_history_tag_delete(
+    State(st): State<Arc<AppState>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Extension((auth, ident)): Extension<(Arc<AuthManager>, AuthIdentity)>,
+    AxumPath((pack, tag)): AxumPath<(String, String)>,
+) -> Response {
+    let client_ip = st.client_ip(&headers, Some(peer.ip())).to_string();
+    let pack_ev = pack.clone();
+    let tag_ev = tag.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        auth.with_db(|c| versioning::delete_tag(c, &pack, &tag))
+    })
+    .await;
+    match res {
+        Ok(Ok(true)) => {
+            log_security_audit(
+                &st,
+                ident.user.clone(),
+                "history-tag-delete",
+                Vec::new(),
+                json!({ "ip": client_ip, "pack": pack_ev, "tag": tag_ev }),
+            );
+            st.emit_event(
+                "history",
+                "tag-delete",
+                ident.user,
+                Some(pack_ev),
+                Some(format!("Deleted tag '{tag_ev}'")),
+            );
+            Json(json!({ "deleted": true })).into_response()
+        }
+        Ok(Ok(false)) => json_error(StatusCode::NOT_FOUND, "Tag not found"),
+        Ok(Err(e)) => json_error(StatusCode::BAD_REQUEST, e),
+        Err(_) => json_error(StatusCode::INTERNAL_SERVER_ERROR, "delete tag failed"),
+    }
+}
+
+#[derive(Deserialize)]
+struct PinCommitReq {
+    pinned: bool,
+}
+
+async fn api_history_commit_pin(
+    State(st): State<Arc<AppState>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Extension((auth, ident)): Extension<(Arc<AuthManager>, AuthIdentity)>,
+    AxumPath((pack, rev)): AxumPath<(String, String)>,
+    Json(req): Json<PinCommitReq>,
+) -> Response {
+    let client_ip = st.client_ip(&headers, Some(peer.ip())).to_string();
+    let data_dir = st.data_dir.clone();
+    let pack_ev = pack.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        auth.with_db(|c| versioning::set_commit_pinned(c, &data_dir, &pack, &rev, req.pinned))
+    })
+    .await;
+    match res {
+        Ok(Ok(commit)) => {
+            log_security_audit(
+                &st,
+                ident.user.clone(),
+                if commit.pinned { "history-pin" } else { "history-unpin" },
+                Vec::new(),
+                json!({ "ip": client_ip, "pack": pack_ev, "commit": commit.commit_id, "pinned": commit.pinned }),
+            );
+            st.emit_event(
+                "history",
+                "pin",
+                ident.user,
+                Some(pack_ev),
+                Some(format!(
+                    "{} commit {}",
+                    if commit.pinned { "Pinned" } else { "Unpinned" },
+                    commit.short_id
+                )),
+            );
+            Json(commit).into_response()
+        }
+        Ok(Err(e)) => json_error(StatusCode::BAD_REQUEST, e),
+        Err(_) => json_error(StatusCode::INTERNAL_SERVER_ERROR, "pin update failed"),
+    }
+}
+
+#[derive(Deserialize)]
+struct CommitDraftReq {
+    branch: String,
+    message: String,
+    #[serde(default)]
+    draft: Option<DraftPack>,
+    #[serde(default)]
+    create_if_missing: bool,
+}
+
+async fn api_history_commit(
+    State(st): State<Arc<AppState>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Extension((auth, ident)): Extension<(Arc<AuthManager>, AuthIdentity)>,
+    AxumPath(pack): AxumPath<String>,
+    Json(req): Json<CommitDraftReq>,
+) -> Response {
+    let client_ip = st.client_ip(&headers, Some(peer.ip())).to_string();
+    let data_dir = st.data_dir.clone();
+    let user = ident.user.clone();
+    let pack_ev = pack.clone();
+    let br_ev = req.branch.clone();
+    let insecure_dev = st.insecure_dev;
+    let res = tokio::task::spawn_blocking(move || {
+        auth.with_db(|c| {
+            let draft = match req.draft {
+                Some(d) => d,
+                None => builder::get_draft(c, &pack)?
+                    .ok_or_else(|| format!("No saved draft found for pack '{pack}'"))?,
+            };
+            versioning::commit_draft_to_branch(
+                c,
+                &data_dir,
+                &pack,
+                &req.branch,
+                &draft,
+                &user,
+                &req.message,
+                req.create_if_missing,
+                insecure_dev,
+            )
+        })
+    })
+    .await;
+    match res {
+        Ok(Ok(commit)) => {
+            log_security_audit(
+                &st,
+                ident.user.clone(),
+                "history-commit",
+                Vec::new(),
+                json!({
+                    "ip": client_ip,
+                    "pack": pack_ev,
+                    "branch": br_ev,
+                    "commit": commit.commit_id,
+                    "message": commit.message,
+                }),
+            );
+            st.emit_event(
+                "history",
+                "commit",
+                ident.user,
+                Some(pack_ev),
+                Some(format!("Committed {} on '{br_ev}'", commit.short_id)),
+            );
+            Json(commit).into_response()
+        }
+        Ok(Err(e)) => json_error(StatusCode::BAD_REQUEST, e),
+        Err(_) => json_error(StatusCode::INTERNAL_SERVER_ERROR, "commit failed"),
+    }
+}
+
+#[derive(Deserialize)]
+struct RestoreBranchReq {
+    branch: String,
+    target: String,
+    #[serde(default)]
+    message: Option<String>,
+    #[serde(default)]
+    allow_partial: bool,
+}
+
+async fn api_history_restore_branch(
+    State(st): State<Arc<AppState>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Extension((auth, ident)): Extension<(Arc<AuthManager>, AuthIdentity)>,
+    AxumPath(pack): AxumPath<String>,
+    Json(req): Json<RestoreBranchReq>,
+) -> Response {
+    let client_ip = st.client_ip(&headers, Some(peer.ip())).to_string();
+    let data_dir = st.data_dir.clone();
+    let user = ident.user.clone();
+    let pack_ev = pack.clone();
+    let br_ev = req.branch.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        auth.with_db(|c| {
+            versioning::restore_branch(
+                c,
+                &data_dir,
+                &pack,
+                &req.branch,
+                &req.target,
+                &user,
+                req.message.as_deref(),
+                req.allow_partial,
+            )
+        })
+    })
+    .await;
+    match res {
+        Ok(Ok((commit, warnings))) => {
+            log_security_audit(
+                &st,
+                ident.user.clone(),
+                "history-restore-branch",
+                Vec::new(),
+                json!({
+                    "ip": client_ip,
+                    "pack": pack_ev,
+                    "branch": br_ev,
+                    "commit": commit.commit_id,
+                    "restored_from": commit.restored_from,
+                }),
+            );
+            st.emit_event(
+                "history",
+                "restore-branch",
+                ident.user,
+                Some(pack_ev),
+                Some(format!("Restored branch '{br_ev}' -> {}", commit.short_id)),
+            );
+            Json(json!({ "commit": commit, "warnings": warnings })).into_response()
+        }
+        Ok(Err(e)) => json_error(StatusCode::BAD_REQUEST, e),
+        Err(_) => json_error(StatusCode::INTERNAL_SERVER_ERROR, "restore failed"),
+    }
+}
+
+#[derive(Deserialize)]
+struct MergeBranchReq {
+    source: String,
+    target_branch: String,
+    #[serde(default)]
+    message: Option<String>,
+    #[serde(default)]
+    strategy: Option<String>,
+}
+
+async fn api_history_merge_branch(
+    State(st): State<Arc<AppState>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Extension((auth, ident)): Extension<(Arc<AuthManager>, AuthIdentity)>,
+    AxumPath(pack): AxumPath<String>,
+    Json(req): Json<MergeBranchReq>,
+) -> Response {
+    let strat = match MergeStrategy::parse(req.strategy.as_deref()) {
+        Ok(s) => s,
+        Err(e) => return json_error(StatusCode::BAD_REQUEST, e),
+    };
+    let client_ip = st.client_ip(&headers, Some(peer.ip())).to_string();
+    let data_dir = st.data_dir.clone();
+    let user = ident.user.clone();
+    let pack_ev = pack.clone();
+    let src_ev = req.source.clone();
+    let dst_ev = req.target_branch.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        auth.with_db(|c| {
+            versioning::merge_into_branch(
+                c,
+                &data_dir,
+                &pack,
+                &req.source,
+                &req.target_branch,
+                &user,
+                req.message.as_deref(),
+                strat,
+            )
+        })
+    })
+    .await;
+    match res {
+        Ok(Ok(mres)) => {
+            if !mres.merged {
+                return (StatusCode::CONFLICT, Json(mres)).into_response();
+            }
+            if let Some(ref c) = mres.new_commit {
+                log_security_audit(
+                    &st,
+                    ident.user.clone(),
+                    "history-merge",
+                    Vec::new(),
+                    json!({
+                        "ip": client_ip,
+                        "pack": pack_ev,
+                        "source": src_ev,
+                        "target_branch": dst_ev,
+                        "commit": c.commit_id,
+                    }),
+                );
+                st.emit_event(
+                    "history",
+                    "merge",
+                    ident.user,
+                    Some(pack_ev),
+                    Some(format!("Merged '{src_ev}' into '{dst_ev}'")),
+                );
+            }
+            Json(mres).into_response()
+        }
+        Ok(Err(e)) => json_error(StatusCode::BAD_REQUEST, e),
+        Err(_) => json_error(StatusCode::INTERNAL_SERVER_ERROR, "merge failed"),
+    }
+}
+
+#[derive(Deserialize)]
+struct CheckoutDraftReq {
+    target: String,
+    #[serde(default = "default_true_bool")]
+    save_draft: bool,
+}
+fn default_true_bool() -> bool {
+    true
+}
+
+async fn api_history_checkout_draft(
+    State(st): State<Arc<AppState>>,
+    Extension((auth, ident)): Extension<(Arc<AuthManager>, AuthIdentity)>,
+    AxumPath(pack): AxumPath<String>,
+    Json(req): Json<CheckoutDraftReq>,
+) -> Response {
+    let data_dir = st.data_dir.clone();
+    let user = ident.user.clone();
+    let insecure_dev = st.insecure_dev;
+    let pack_ev = pack.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        auth.with_db(|c| {
+            let det = versioning::get_commit_detail(
+                c,
+                &data_dir,
+                &pack,
+                &req.target,
+                HistoryRetentionPolicy::from_env(),
+            )?;
+            if det.snapshot.unpublished {
+                return Err("Cannot load an unpublish tombstone commit into Pack Builder".into());
+            }
+            let draft = det.snapshot.draft;
+            if req.save_draft {
+                builder::save_draft_with_mode(c, &draft, &user, insecure_dev)?;
+            }
+            Ok((draft, det.commit, det.missing_blobs))
+        })
+    })
+    .await;
+    match res {
+        Ok(Ok((draft, commit, missing_blobs))) => {
+            if req.save_draft {
+                st.emit_event(
+                    "drafts",
+                    "checkout-commit",
+                    ident.user,
+                    Some(pack_ev),
+                    Some(format!("Loaded commit {} into Pack Builder", commit.short_id)),
+                );
+            }
+            Json(json!({
+                "draft": draft,
+                "commit": commit,
+                "missing_blobs": missing_blobs,
+            }))
+            .into_response()
+        }
+        Ok(Err(e)) => json_error(StatusCode::BAD_REQUEST, e),
+        Err(_) => json_error(StatusCode::INTERNAL_SERVER_ERROR, "checkout failed"),
+    }
+}
+
+#[derive(Deserialize)]
+struct ExportRestoreReq {
+    target: String,
+    #[serde(default)]
+    message: Option<String>,
+}
+
+async fn api_history_export_restore(
+    State(st): State<Arc<AppState>>,
+    Extension((auth, ident)): Extension<(Arc<AuthManager>, AuthIdentity)>,
+    AxumPath(pack): AxumPath<String>,
+    Json(req): Json<ExportRestoreReq>,
+) -> Response {
+    let data_dir = st.data_dir.clone();
+    let base_url = auth.cfg.public_base_url.clone();
+    let user = ident.user;
+    let insecure_dev = st.insecure_dev;
+    let res = tokio::task::spawn_blocking(move || {
+        auth.with_db(|c| {
+            versioning::export_unsigned_restore(
+                c,
+                &data_dir,
+                &pack,
+                &req.target,
+                &base_url,
+                &user,
+                insecure_dev,
+                req.message.as_deref(),
+            )
+        })
+    })
+    .await;
+    match res {
+        Ok(Ok(exp)) => Json(exp).into_response(),
+        Ok(Err(e)) => json_error(StatusCode::BAD_REQUEST, e),
+        Err(_) => json_error(StatusCode::INTERNAL_SERVER_ERROR, "export restore failed"),
+    }
+}
+
+#[derive(Deserialize)]
+struct ExportMergeReq {
+    source: String,
+    #[serde(default)]
+    message: Option<String>,
+    #[serde(default = "default_true_bool")]
+    three_way: bool,
+    #[serde(default)]
+    strategy: Option<String>,
+}
+
+async fn api_history_export_merge(
+    State(st): State<Arc<AppState>>,
+    Extension((auth, ident)): Extension<(Arc<AuthManager>, AuthIdentity)>,
+    AxumPath(pack): AxumPath<String>,
+    Json(req): Json<ExportMergeReq>,
+) -> Response {
+    let strat = match MergeStrategy::parse(req.strategy.as_deref()) {
+        Ok(s) => s,
+        Err(e) => return json_error(StatusCode::BAD_REQUEST, e),
+    };
+    let data_dir = st.data_dir.clone();
+    let base_url = auth.cfg.public_base_url.clone();
+    let user = ident.user;
+    let insecure_dev = st.insecure_dev;
+    let res = tokio::task::spawn_blocking(move || {
+        auth.with_db(|c| {
+            versioning::export_unsigned_publish_branch_to_main(
+                c,
+                &data_dir,
+                &pack,
+                &req.source,
+                &base_url,
+                &user,
+                insecure_dev,
+                req.message.as_deref(),
+                req.three_way,
+                strat,
+            )
+        })
+    })
+    .await;
+    match res {
+        Ok(Ok((Some(exp), _))) => Json(exp).into_response(),
+        Ok(Ok((None, conflicts))) => (
+            StatusCode::CONFLICT,
+            Json(json!({
+                "error": format!("3-way merge into main has {} conflict(s)", conflicts.len()),
+                "conflicts": conflicts,
+            })),
+        )
+            .into_response(),
+        Ok(Err(e)) => json_error(StatusCode::BAD_REQUEST, e),
+        Err(_) => json_error(StatusCode::INTERNAL_SERVER_ERROR, "export merge failed"),
+    }
+}
+
+#[derive(Deserialize)]
+struct ExportVariantReq {
+    source: String,
+    #[serde(default)]
+    source_variant: Option<String>,
+    target_variant: String,
+    #[serde(default)]
+    message: Option<String>,
+}
+
+async fn api_history_export_variant(
+    State(st): State<Arc<AppState>>,
+    Extension((auth, ident)): Extension<(Arc<AuthManager>, AuthIdentity)>,
+    AxumPath(pack): AxumPath<String>,
+    Json(req): Json<ExportVariantReq>,
+) -> Response {
+    let data_dir = st.data_dir.clone();
+    let base_url = auth.cfg.public_base_url.clone();
+    let user = ident.user;
+    let insecure_dev = st.insecure_dev;
+    let res = tokio::task::spawn_blocking(move || {
+        auth.with_db(|c| {
+            versioning::export_unsigned_branch_as_variant(
+                c,
+                &data_dir,
+                &pack,
+                &req.source,
+                req.source_variant.as_deref(),
+                &req.target_variant,
+                &base_url,
+                &user,
+                insecure_dev,
+                req.message.as_deref(),
+            )
+        })
+    })
+    .await;
+    match res {
+        Ok(Ok(exp)) => Json(exp).into_response(),
+        Ok(Err(e)) => json_error(StatusCode::BAD_REQUEST, e),
+        Err(_) => json_error(StatusCode::INTERNAL_SERVER_ERROR, "export variant failed"),
+    }
+}
+
+#[derive(Deserialize)]
+struct ExportRemoveVariantReq {
+    variant: String,
+}
+
+async fn api_history_export_remove_variant(
+    State(st): State<Arc<AppState>>,
+    Extension((auth, ident)): Extension<(Arc<AuthManager>, AuthIdentity)>,
+    AxumPath(pack): AxumPath<String>,
+    Json(req): Json<ExportRemoveVariantReq>,
+) -> Response {
+    let data_dir = st.data_dir.clone();
+    let base_url = auth.cfg.public_base_url.clone();
+    let user = ident.user;
+    let insecure_dev = st.insecure_dev;
+    let res = tokio::task::spawn_blocking(move || {
+        versioning::export_unsigned_remove_variant(
+            &data_dir,
+            &pack,
+            &req.variant,
+            &base_url,
+            &user,
+            insecure_dev,
+        )
+    })
+    .await;
+    match res {
+        Ok(Ok(exp)) => Json(exp).into_response(),
+        Ok(Err(e)) => json_error(StatusCode::BAD_REQUEST, e),
+        Err(_) => json_error(StatusCode::INTERNAL_SERVER_ERROR, "export remove variant failed"),
+    }
+}
+
 pub fn run_serve(cfg: ServeConfig) -> Result<(), String> {
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -3472,6 +4277,16 @@ pub fn run_serve(cfg: ServeConfig) -> Result<(), String> {
         if let Some(ref auth) = state.auth {
             let (rev, rows) = search::collect_fts_snapshot(&state.data_dir, &state.snapshot_keys());
             let _ = auth.with_db(|c| search::write_fts_snapshot(c, rev.as_deref(), &rows));
+            let seed_dir = state.data_dir.clone();
+            if let Ok(n) = auth.with_db(|c| versioning::ensure_live_packs_seeded_with_conn(c, &seed_dir))
+                && n > 0
+            {
+                println!("Seeded {n} live pack(s) into version history");
+            }
+        } else if let Ok(n) = versioning::ensure_live_packs_seeded(&state.data_dir)
+            && n > 0
+        {
+            println!("Seeded {n} live pack(s) into version history");
         }
 
         // Streaming upload routes (authenticated BEFORE reading body via outer admin_auth_middleware)
@@ -3522,6 +4337,25 @@ pub fn run_serve(cfg: ServeConfig) -> Result<(), String> {
             .route("/api/admin/drafts/{name}", get(api_draft_get).put(api_draft_put).delete(api_draft_delete))
             .route("/api/admin/drafts/{name}/files/search", get(api_draft_files_search))
             .route("/api/admin/drafts/{name}/export-unsigned", post(api_draft_export_unsigned))
+            // Pack Version History & Branches (server-only Git-like DAG)
+            .route("/api/admin/history", get(api_history_packs))
+            .route("/api/admin/history/{pack}/refs", get(api_history_refs))
+            .route("/api/admin/history/{pack}/log", get(api_history_log))
+            .route("/api/admin/history/{pack}/commits/{rev}", get(api_history_commit_detail))
+            .route("/api/admin/history/{pack}/commits/{rev}/pin", post(api_history_commit_pin))
+            .route("/api/admin/history/{pack}/diff", get(api_history_diff))
+            .route("/api/admin/history/{pack}/branches", post(api_history_branch_create))
+            .route("/api/admin/history/{pack}/branches/{*branch}", delete(api_history_branch_delete))
+            .route("/api/admin/history/{pack}/tags", post(api_history_tag_create))
+            .route("/api/admin/history/{pack}/tags/{*tag}", delete(api_history_tag_delete))
+            .route("/api/admin/history/{pack}/commit", post(api_history_commit))
+            .route("/api/admin/history/{pack}/restore", post(api_history_restore_branch))
+            .route("/api/admin/history/{pack}/merge", post(api_history_merge_branch))
+            .route("/api/admin/history/{pack}/checkout-draft", post(api_history_checkout_draft))
+            .route("/api/admin/history/{pack}/export-restore", post(api_history_export_restore))
+            .route("/api/admin/history/{pack}/export-merge", post(api_history_export_merge))
+            .route("/api/admin/history/{pack}/export-variant", post(api_history_export_variant))
+            .route("/api/admin/history/{pack}/export-remove-variant", post(api_history_export_remove_variant))
             .merge(upload_routes)
             .merge(proposal_routes)
             .route_layer(middleware::from_fn_with_state(

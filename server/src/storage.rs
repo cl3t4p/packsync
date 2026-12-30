@@ -522,6 +522,8 @@ pub struct VerifyReport {
     pub blobs_verified: usize,
     pub manifests_verified: usize,
     pub signatures_checked: bool,
+    pub protected_commits_verified: usize,
+    pub archived_commits: usize,
     pub errors: Vec<String>,
 }
 
@@ -533,30 +535,73 @@ pub struct GcReport {
     pub freed_bytes: u64,
     pub newly_marked: usize,
     pub waiting_in_grace: usize,
+    pub live_blob_count: usize,
+    pub live_blob_bytes: u64,
+    pub draft_blob_count: usize,
+    pub draft_blob_bytes: u64,
+    pub history_only_blob_count: usize,
+    pub history_only_blob_bytes: u64,
+    pub protected_commits: usize,
+    pub archived_commits: usize,
+    pub history_keep_last: usize,
+    pub history_keep_days: u64,
 }
 
-/// Garbage-collects blobs unreferenced by any manifest or saved draft for at least `grace_secs` (minimum 3600s).
+/// Garbage-collects blobs unreferenced by live manifests, saved drafts, or retained version history for at least `grace_secs` (minimum 3600s).
+#[allow(dead_code)]
 pub fn run_gc(data_dir: &Path, grace_secs: u64, dry_run: bool) -> Result<(), String> {
-    let rep = gc_data_report(data_dir, grace_secs, dry_run)?;
+    run_gc_with_retention(
+        data_dir,
+        grace_secs,
+        dry_run,
+        crate::versioning::HistoryRetentionPolicy::from_env(),
+    )
+}
+
+pub fn run_gc_with_retention(
+    data_dir: &Path,
+    grace_secs: u64,
+    dry_run: bool,
+    retention: crate::versioning::HistoryRetentionPolicy,
+) -> Result<(), String> {
+    let rep = gc_data_report_with_retention(data_dir, grace_secs, dry_run, retention)?;
     if dry_run {
         println!(
-            "GC dry-run: {} blob(s) eligible for deletion ({} bytes), {} newly unreferenced, {} within grace period",
+            "GC dry-run: {} blob(s) eligible for deletion ({} bytes), {} newly unreferenced, {} within grace period | retained: {} live ({} B), {} draft ({} B), {} history-only ({} B; {} protected / {} archived commits, keep_last={}, keep_days={})",
             rep.deleted_blobs.len(),
             rep.freed_bytes,
             rep.newly_marked,
-            rep.waiting_in_grace
+            rep.waiting_in_grace,
+            rep.live_blob_count,
+            rep.live_blob_bytes,
+            rep.draft_blob_count,
+            rep.draft_blob_bytes,
+            rep.history_only_blob_count,
+            rep.history_only_blob_bytes,
+            rep.protected_commits,
+            rep.archived_commits,
+            rep.history_keep_last,
+            rep.history_keep_days,
         );
         for sha in &rep.deleted_blobs {
             println!("  would delete {sha}");
         }
     } else {
         println!(
-            "GC complete: deleted {} blob(s) ({} bytes), {} newly unreferenced (grace {}s), {} still within grace period",
+            "GC complete: deleted {} blob(s) ({} bytes), {} newly unreferenced (grace {}s), {} still within grace period | retained: {} live ({} B), {} draft ({} B), {} history-only ({} B; {} protected / {} archived commits)",
             rep.deleted_blobs.len(),
             rep.freed_bytes,
             rep.newly_marked,
             rep.grace_secs,
-            rep.waiting_in_grace
+            rep.waiting_in_grace,
+            rep.live_blob_count,
+            rep.live_blob_bytes,
+            rep.draft_blob_count,
+            rep.draft_blob_bytes,
+            rep.history_only_blob_count,
+            rep.history_only_blob_bytes,
+            rep.protected_commits,
+            rep.archived_commits,
         );
     }
     Ok(())
@@ -627,6 +672,7 @@ pub fn verify_data_report_with_root(
     }
 
     // Also verify integrity of private staged draft blobs if present
+    let mut verified_draft_blobs = HashSet::new();
     let draft_blobs_dir = data_dir.join(DRAFT_BLOBS_DIR);
     if draft_blobs_dir.is_dir() {
         for entry in fs::read_dir(&draft_blobs_dir)
@@ -646,6 +692,8 @@ pub fn verify_data_report_with_root(
                 Ok((got, _)) => {
                     if got != name {
                         errors.push(format!("CORRUPT DRAFT BLOB {name}: actual sha256 is {got}"));
+                    } else {
+                        verified_draft_blobs.insert(name);
                     }
                 }
                 Err(e) => errors.push(format!("cannot hash draft blob {name}: {e}")),
@@ -839,20 +887,49 @@ pub fn verify_data_report_with_root(
     );
     errors.extend(client_errs);
 
+    // Verify all local blobs referenced by GC-protected pack history commits
+    let (protected_commits_verified, archived_commits, hist_errs) =
+        crate::versioning::verify_protected_commits(
+            data_dir,
+            &verified_blobs,
+            &verified_draft_blobs,
+            crate::versioning::HistoryRetentionPolicy::from_env(),
+        );
+    errors.extend(hist_errs);
+
     Ok(VerifyReport {
         ok: errors.is_empty(),
         blobs_verified: blob_count,
         manifests_verified: manifests.len(),
         signatures_checked: dynamic_keyset.is_some(),
+        protected_commits_verified,
+        archived_commits,
         errors,
     })
 }
 
+#[allow(dead_code)]
 pub fn gc_data_report(data_dir: &Path, grace_secs: u64, dry_run: bool) -> Result<GcReport, String> {
+    gc_data_report_with_retention(
+        data_dir,
+        grace_secs,
+        dry_run,
+        crate::versioning::HistoryRetentionPolicy::from_env(),
+    )
+}
+
+pub fn gc_data_report_with_retention(
+    data_dir: &Path,
+    grace_secs: u64,
+    dry_run: bool,
+    retention: crate::versioning::HistoryRetentionPolicy,
+) -> Result<GcReport, String> {
     let grace = parse_gc_grace(grace_secs)?;
     let _lock = PublishLock::acquire(data_dir)?;
     let blobs_dir = data_dir.join("blobs");
     let draft_blobs_dir = data_dir.join(DRAFT_BLOBS_DIR);
+    let history_gc = crate::versioning::collect_protected_history_blobs(data_dir, retention);
+
     if !blobs_dir.is_dir() && !draft_blobs_dir.is_dir() {
         return Ok(GcReport {
             dry_run,
@@ -861,10 +938,20 @@ pub fn gc_data_report(data_dir: &Path, grace_secs: u64, dry_run: bool) -> Result
             freed_bytes: 0,
             newly_marked: 0,
             waiting_in_grace: 0,
+            live_blob_count: 0,
+            live_blob_bytes: 0,
+            draft_blob_count: 0,
+            draft_blob_bytes: 0,
+            history_only_blob_count: 0,
+            history_only_blob_bytes: 0,
+            protected_commits: history_gc.protected_commit_ids.len(),
+            archived_commits: history_gc.archived_commit_ids.len(),
+            history_keep_last: retention.keep_last,
+            history_keep_days: retention.keep_days,
         });
     }
 
-    // Blobs referenced by published manifests OR active Pack Builder drafts must be retained.
+    // Blobs referenced by published manifests, active Pack Builder drafts, or GC-protected history commits must be retained.
     let mut manifest_refs: HashSet<String> = HashSet::new();
     for (_, _, mf) in list_manifests(data_dir)? {
         let (_, val) = decode_envelope_payload(&mf)?;
@@ -879,6 +966,7 @@ pub fn gc_data_report(data_dir: &Path, grace_secs: u64, dry_run: bool) -> Result
     let draft_refs = collect_draft_referenced_blobs(data_dir);
     let client_refs = crate::client_trust::collect_client_release_blobs(data_dir);
     manifest_refs.extend(client_refs);
+    let history_refs = &history_gc.protected_local_blobs;
 
     let state_path = data_dir.join(".gc-state.json");
     let mut state: GcState = if state_path.is_file() {
@@ -894,6 +982,12 @@ pub fn gc_data_report(data_dir: &Path, grace_secs: u64, dry_run: bool) -> Result
     let mut to_delete_pub: Vec<(String, PathBuf, u64)> = Vec::new();
     let mut newly_marked = 0usize;
     let mut waiting = 0usize;
+    let mut live_blob_count = 0usize;
+    let mut live_blob_bytes = 0u64;
+    let mut draft_blob_count = 0usize;
+    let mut draft_blob_bytes = 0u64;
+    let mut history_only_blob_count = 0usize;
+    let mut history_only_blob_bytes = 0u64;
 
     if blobs_dir.is_dir() {
         for entry in fs::read_dir(&blobs_dir).map_err(|e| format!("read {}: {e}", blobs_dir.display()))? {
@@ -903,16 +997,29 @@ pub fn gc_data_report(data_dir: &Path, grace_secs: u64, dry_run: bool) -> Result
             if !path.is_file() || !SHA256_RE.is_match(&name) {
                 continue;
             }
+            let sz = entry.metadata().map(|m| m.len()).unwrap_or(0);
             present_blobs.insert(name.clone());
-            if manifest_refs.contains(&name) || draft_refs.contains(&name) {
+            let in_live = manifest_refs.contains(&name);
+            let in_draft = draft_refs.contains(&name);
+            let in_hist = history_refs.contains(&name);
+            if in_live || in_draft || in_hist {
                 state.first_unreferenced_at.remove(&name);
+                if in_live {
+                    live_blob_count += 1;
+                    live_blob_bytes = live_blob_bytes.saturating_add(sz);
+                } else if in_draft {
+                    draft_blob_count += 1;
+                    draft_blob_bytes = draft_blob_bytes.saturating_add(sz);
+                } else {
+                    history_only_blob_count += 1;
+                    history_only_blob_bytes = history_only_blob_bytes.saturating_add(sz);
+                }
                 continue;
             }
             if let Some(ts_str) = state.first_unreferenced_at.get(&name)
                 && let Ok(first_seen) = DateTime::parse_from_rfc3339(ts_str)
             {
                 if now.signed_duration_since(first_seen.with_timezone(&Utc)) >= grace {
-                    let sz = entry.metadata().map(|m| m.len()).unwrap_or(0);
                     to_delete_pub.push((name, path, sz));
                 } else {
                     waiting += 1;
@@ -927,7 +1034,8 @@ pub fn gc_data_report(data_dir: &Path, grace_secs: u64, dry_run: bool) -> Result
         .first_unreferenced_at
         .retain(|k, _| present_blobs.contains(k));
 
-    // Also GC unreferenced private draft/staged blobs after the grace period
+    // Also GC unreferenced private draft/staged blobs after the grace period.
+    // Blobs referenced by active drafts OR unpublished protected branch commits stay private here until published.
     let mut present_drafts: HashSet<String> = HashSet::new();
     let mut to_delete_draft: Vec<(String, PathBuf, u64)> = Vec::new();
     if draft_blobs_dir.is_dir() {
@@ -940,17 +1048,25 @@ pub fn gc_data_report(data_dir: &Path, grace_secs: u64, dry_run: bool) -> Result
             if !path.is_file() || !SHA256_RE.is_match(&name) {
                 continue;
             }
+            let sz = entry.metadata().map(|m| m.len()).unwrap_or(0);
             present_drafts.insert(name.clone());
-            // If already duplicated in public blobs/, it's redundant and safe to collect after grace (or immediately if unused)
-            if draft_refs.contains(&name) && !present_blobs.contains(&name) {
+            let in_draft = draft_refs.contains(&name);
+            let in_hist = history_refs.contains(&name);
+            if (in_draft || in_hist) && !present_blobs.contains(&name) {
                 state.first_unreferenced_draft_blobs.remove(&name);
+                if in_draft {
+                    draft_blob_count += 1;
+                    draft_blob_bytes = draft_blob_bytes.saturating_add(sz);
+                } else {
+                    history_only_blob_count += 1;
+                    history_only_blob_bytes = history_only_blob_bytes.saturating_add(sz);
+                }
                 continue;
             }
             if let Some(ts_str) = state.first_unreferenced_draft_blobs.get(&name)
                 && let Ok(first_seen) = DateTime::parse_from_rfc3339(ts_str)
             {
                 if now.signed_duration_since(first_seen.with_timezone(&Utc)) >= grace {
-                    let sz = entry.metadata().map(|m| m.len()).unwrap_or(0);
                     to_delete_draft.push((name, path, sz));
                 } else {
                     waiting += 1;
@@ -992,6 +1108,9 @@ pub fn gc_data_report(data_dir: &Path, grace_secs: u64, dry_run: bool) -> Result
         }
         atomic_write_json_private(&state_path, &state)?;
         let _ = cleanup_stale_tmp(data_dir, MIN_GC_GRACE_SECS);
+        if !deleted_blobs.is_empty() {
+            crate::versioning::mark_commits_pruned_for_blobs(data_dir, &deleted_blobs);
+        }
     }
 
     Ok(GcReport {
@@ -1001,6 +1120,16 @@ pub fn gc_data_report(data_dir: &Path, grace_secs: u64, dry_run: bool) -> Result
         freed_bytes,
         newly_marked,
         waiting_in_grace: waiting,
+        live_blob_count,
+        live_blob_bytes,
+        draft_blob_count,
+        draft_blob_bytes,
+        history_only_blob_count,
+        history_only_blob_bytes,
+        protected_commits: history_gc.protected_commit_ids.len(),
+        archived_commits: history_gc.archived_commit_ids.len(),
+        history_keep_last: retention.keep_last,
+        history_keep_days: retention.keep_days,
     })
 }
 

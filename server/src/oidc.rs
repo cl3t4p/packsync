@@ -315,6 +315,7 @@ impl AuthManager {
         )
         .map_err(|e| format!("init sub indexes: {e}"))?;
         crate::builder::init_drafts_table(&conn)?;
+        crate::versioning::init_versioning_tables(&conn)?;
         crate::search::init_fts_tables(&conn)?;
 
         Ok(Arc::new(Self {

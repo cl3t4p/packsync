@@ -647,8 +647,15 @@ def main():
         print("[16] GC grace period tracking...")
         r_gc_short = run([str(SRV), "gc", "--data", str(data), "--grace-secs", "60"], check=False)
         assert r_gc_short.returncode != 0 and "3600" in r_gc_short.stderr
-        # First GC run marks unreferenced blobs (old sodium-0.6.5, lithium, worldedit) without deleting
-        r_gc1 = run([str(SRV), "gc", "--data", str(data), "--grace-secs", "3600"])
+        # Default retention (keep_last=20, keep_days=30) protects recent version history blobs from GC
+        r_gc_retained = run([str(SRV), "gc", "--data", str(data), "--grace-secs", "3600"])
+        assert "deleted 0 blob(s)" in r_gc_retained.stdout, r_gc_retained.stdout
+        assert "history-only" in r_gc_retained.stdout, r_gc_retained.stdout
+        # With history retention disabled (--history-keep-last 0 --history-keep-days 0), old unreferenced blobs enter grace period
+        r_gc1 = run([
+            str(SRV), "gc", "--data", str(data), "--grace-secs", "3600",
+            "--history-keep-last", "0", "--history-keep-days", "0",
+        ])
         assert "deleted 0 blob(s)" in r_gc1.stdout, r_gc1.stdout
         gc_state_path = data / ".gc-state.json"
         gc_state = json.loads(gc_state_path.read_text())
@@ -657,7 +664,10 @@ def main():
         for k in list(gc_state["first_unreferenced_at"]):
             gc_state["first_unreferenced_at"][k] = "2020-01-01T00:00:00+00:00"
         gc_state_path.write_text(json.dumps(gc_state))
-        r_gc2 = run([str(SRV), "gc", "--data", str(data), "--grace-secs", "3600"])
+        r_gc2 = run([
+            str(SRV), "gc", "--data", str(data), "--grace-secs", "3600",
+            "--history-keep-last", "0", "--history-keep-days", "0",
+        ])
         assert "deleted 0 blob(s)" not in r_gc2.stdout, r_gc2.stdout
         run([str(SRV), "verify", "--data", str(data), "--root-keys", str(pinned_root), "--insecure-dev"])
 

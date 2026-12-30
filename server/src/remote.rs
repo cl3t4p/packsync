@@ -46,6 +46,8 @@ pub struct BundleMeta {
     pub removed_variants: Vec<(String, String)>,
     #[serde(default)]
     pub removed_packs: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version_meta: Option<crate::versioning::VersionCommitMeta>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -65,6 +67,8 @@ pub struct PublishCommitRequest {
     pub removed_variants: Vec<(String, String)>,
     #[serde(default)]
     pub removed_packs: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version_meta: Option<crate::versioning::VersionCommitMeta>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1348,10 +1352,61 @@ fn apply_bundle_reader<R: Read + Seek>(
             timestamp: Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true),
             user: actor_user.to_string(),
             action: format!("remote-{}", verified.meta.action),
-            key_ids: key_id_vec,
+            key_ids: key_id_vec.clone(),
             details: Value::Object(details_map),
         },
     )?;
+
+    // Record version history commits on `main` for every affected pack
+    {
+        let mut touched_packs: BTreeSet<String> = verified
+            .preview
+            .variants
+            .iter()
+            .map(|v| v.pack.clone())
+            .collect();
+        for (p, _) in &verified.meta.removed_variants {
+            touched_packs.insert(p.clone());
+        }
+        let removed_set: HashSet<&str> = verified
+            .meta
+            .removed_packs
+            .iter()
+            .map(String::as_str)
+            .collect();
+        let primary_kid = key_id_vec.first().map(String::as_str);
+        for p in &touched_packs {
+            if !removed_set.contains(p.as_str()) {
+                let pack_kid = verified
+                    .preview
+                    .variants
+                    .iter()
+                    .find(|v| &v.pack == p)
+                    .map(|v| v.signer_key_id.as_str())
+                    .or(primary_kid);
+                let _ = crate::versioning::record_live_publish_commit(
+                    data_dir,
+                    p,
+                    actor_user,
+                    pack_kid,
+                    verified.meta.version_meta.as_ref(),
+                );
+            }
+        }
+        for p in &verified.meta.removed_packs {
+            let _ = crate::versioning::record_live_unpublish_commit(
+                data_dir,
+                p,
+                actor_user,
+                primary_kid,
+                verified
+                    .meta
+                    .version_meta
+                    .as_ref()
+                    .and_then(|m| m.message.as_deref()),
+            );
+        }
+    }
 
     Ok(verified.preview)
 }
@@ -1726,7 +1781,7 @@ pub fn apply_commit_request_with_policy(
             timestamp: Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true),
             user: actor_user.to_string(),
             action: format!("push-{}", req.action),
-            key_ids: key_id_vec,
+            key_ids: key_id_vec.clone(),
             details: json!({
                 "auth_via": auth_via,
                 "index_revision": index_payload.revision,
@@ -1736,6 +1791,48 @@ pub fn apply_commit_request_with_policy(
             }),
         },
     )?;
+
+    // Record version history commits on `main` for every affected pack
+    {
+        let mut touched_packs: BTreeSet<String> = preview
+            .variants
+            .iter()
+            .map(|v| v.pack.clone())
+            .collect();
+        for (p, _) in &req.removed_variants {
+            touched_packs.insert(p.clone());
+        }
+        let removed_set: HashSet<&str> = req.removed_packs.iter().map(String::as_str).collect();
+        let primary_kid = key_id_vec.first().map(String::as_str);
+        for p in &touched_packs {
+            if !removed_set.contains(p.as_str()) {
+                let pack_kid = preview
+                    .variants
+                    .iter()
+                    .find(|v| &v.pack == p)
+                    .map(|v| v.signer_key_id.as_str())
+                    .or(primary_kid);
+                let _ = crate::versioning::record_live_publish_commit(
+                    data_dir,
+                    p,
+                    actor_user,
+                    pack_kid,
+                    req.version_meta.as_ref(),
+                );
+            }
+        }
+        for p in &req.removed_packs {
+            let _ = crate::versioning::record_live_unpublish_commit(
+                data_dir,
+                p,
+                actor_user,
+                primary_kid,
+                req.version_meta
+                    .as_ref()
+                    .and_then(|m| m.message.as_deref()),
+            );
+        }
+    }
 
     Ok(preview)
 }
@@ -2264,6 +2361,7 @@ pub fn run_bundle(opts: BundleOptions<'_>) -> Result<(), String> {
         created_at: Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true),
         removed_variants: prep.removed_variants,
         removed_packs: Vec::new(),
+        version_meta: None,
     };
 
     let mut zw = ZipWriter::new(
@@ -2364,6 +2462,7 @@ pub fn run_bundle_unpublish(
         created_at: Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true),
         removed_variants: Vec::new(),
         removed_packs: vec![pack_name.to_string()],
+        version_meta: None,
     };
 
     let mut zw = ZipWriter::new(
@@ -2477,6 +2576,7 @@ pub fn run_push(opts: PushOptions<'_>) -> Result<(), String> {
             .collect(),
         removed_variants: prep.removed_variants,
         removed_packs: Vec::new(),
+        version_meta: None,
     };
 
     let commit_url = format!("{}/api/admin/publish", server_url.trim_end_matches('/'));
@@ -2526,6 +2626,7 @@ pub fn run_push_unpublish(
         manifests: Vec::new(),
         removed_variants: Vec::new(),
         removed_packs: vec![pack_name.to_string()],
+        version_meta: None,
     };
     let commit_url = format!("{srv}/api/admin/publish");
     let mut resp = agent
@@ -2629,6 +2730,7 @@ mod tests {
             created_at: now,
             removed_variants: vec![],
             removed_packs,
+            version_meta: None,
         };
 
         let mut cur = Cursor::new(Vec::new());
@@ -2756,6 +2858,7 @@ mod tests {
             created_at: now,
             removed_variants: vec![],
             removed_packs: vec![],
+            version_meta: None,
         };
         let mut cur = Cursor::new(Vec::new());
         {
@@ -2798,6 +2901,7 @@ mod tests {
             manifests: vec![],
             removed_variants: vec![],
             removed_packs: vec![],
+            version_meta: None,
         };
         apply_commit_request(req, dir.path(), &[pk], None, "alice", "test", false).unwrap();
         assert!(
@@ -2885,6 +2989,7 @@ mod tests {
             }],
             removed_variants: vec![],
             removed_packs: vec![],
+            version_meta: None,
         };
         apply_commit_request(req, dir.path(), &[pk], None, "alice", "test", false).unwrap();
         assert!(!mr.exists(), "stale pack.mrpack should be pruned");

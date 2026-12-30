@@ -330,6 +330,7 @@
   <nav>
     <button class="tab active" data-tab="packs">Packs</button>
     <button class="tab" data-tab="builder">Pack Builder</button>
+    <button class="tab" data-tab="history">History &amp; Branches</button>
     <button class="tab" data-tab="publish">Publish Release</button>
     <button class="tab" data-tab="tokens">CLI Push Tokens</button>
     <button class="tab" data-tab="keys">Client &amp; Keys</button>
@@ -370,6 +371,7 @@
         </div>
         <div class="row-inline">
           <button class="btn" data-action="save-draft">Save Draft</button>
+          <button class="btn" data-action="open-commit-branch-modal" title="Save an immutable snapshot commit onto a pack branch">Commit to Branch…</button>
           <button class="btn danger" data-action="delete-draft">Delete</button>
           <button class="btn primary" data-action="export-unsigned">Export Unsigned (.psunsigned)</button>
         </div>
@@ -461,6 +463,50 @@
         </div>
       </div>
       <div id="bVariantsBox"></div>
+    </div>
+  </section>
+
+  <!-- HISTORY & BRANCHES -->
+  <section id="tab-history" class="panel">
+    <div class="card">
+      <div class="card-head" style="margin-bottom:0.5rem">
+        <div class="row-inline">
+          <h2 style="margin:0">Pack History &amp; Branches</h2>
+          <select id="histPackSelect" style="min-width:190px">
+            <option value="">— Select pack —</option>
+          </select>
+          <select id="histRefSelect" style="min-width:170px">
+            <option value="main">branch: main</option>
+            <option value="--all">All commits</option>
+          </select>
+          <button class="btn sm" data-action="refresh-history">Refresh</button>
+        </div>
+        <div class="row-inline">
+          <button class="btn sm" data-action="open-create-branch-modal">+ New Branch</button>
+          <button class="btn sm" data-action="open-diff-modal">Compare / Diff…</button>
+        </div>
+      </div>
+      <div class="muted" style="font-size:0.82rem">
+        Server-side Git-like snapshots. <code>main</code> tracks verified offline-signed live releases; non-<code>main</code> branches can be committed, restored, merged, or published as live variants with zero client changes.
+      </div>
+      <div id="historyExportBox"></div>
+    </div>
+
+    <div class="card">
+      <div class="card-head">
+        <h3 style="margin:0">Branches &amp; Tags</h3>
+        <span id="histPackLiveMeta" class="muted"></span>
+      </div>
+      <div id="histBranchesBox" class="fade-swap"><span class="muted">Select a pack to view branches and tags.</span></div>
+      <div id="histTagsBox" style="margin-top:0.85rem"></div>
+    </div>
+
+    <div class="card">
+      <div class="card-head">
+        <h3 style="margin:0">Commit History <span id="histLogSubtitle" class="muted" style="font-weight:400"></span></h3>
+        <div id="histLogPager" class="row-inline"></div>
+      </div>
+      <div id="histLogBox" class="fade-swap"><span class="muted">Select a pack to view commit history.</span></div>
     </div>
   </section>
 
@@ -605,11 +651,20 @@ packsync-srv trust init --server https://packs.example.com --root-keys ./packsyn
       <div id="verifyOut"></div>
       <hr style="border:none;border-top:1px solid var(--border);margin:1rem 0">
       <div class="row-inline">
-        <label class="muted">GC Grace Period (seconds, min 3600):
-          <input id="gcGrace" type="number" min="3600" value="86400" style="width:110px;margin-left:0.35rem">
+        <label class="muted">GC Grace (secs, min 3600):
+          <input id="gcGrace" type="number" min="3600" value="86400" style="width:100px;margin-left:0.3rem">
+        </label>
+        <label class="muted" title="Keep local blobs for at least the last N commits per pack">Keep Last Commits:
+          <input id="gcKeepLast" type="number" min="0" value="20" style="width:74px;margin-left:0.3rem">
+        </label>
+        <label class="muted" title="Keep local blobs for commits newer than D days (0 = disabled)">Keep Days:
+          <input id="gcKeepDays" type="number" min="0" value="30" style="width:74px;margin-left:0.3rem">
         </label>
         <button class="btn" data-action="run-gc" data-dry-run="true">GC Dry Run</button>
         <button class="btn danger" data-action="run-gc" data-dry-run="false">Run GC</button>
+      </div>
+      <div class="muted" style="font-size:0.78rem;margin-top:0.35rem">
+        Branch HEADs, tags, and pinned commits always protect their local blobs from GC. Commit metadata is never deleted; older unpinned commits become archived once pruned.
       </div>
       <div id="gcOut"></div>
     </div>
@@ -655,6 +710,16 @@ packsync-srv trust init --server https://packs.example.com --root-keys ./packsyn
       </div>
     </div>
     <div id="auditModalBody"></div>
+  </div>
+</div>
+
+<div id="historyModal" class="modal-bg" data-modal-bg="historyModal">
+  <div class="modal" style="max-width:860px">
+    <div class="card-head">
+      <h2 id="historyModalTitle" style="margin:0">History</h2>
+      <button type="button" class="btn sm" data-action="close-modal" data-modal="historyModal">Close</button>
+    </div>
+    <div id="historyModalBody"></div>
   </div>
 </div>
 
