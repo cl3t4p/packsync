@@ -323,11 +323,9 @@ pub fn check_mods(
 
         // 2. Check missing dependencies among enabled mods in this variant
         let mut present_ids: HashSet<String> = HashSet::new();
+        let mut disabled_ids: HashSet<String> = HashSet::new();
         let mut variant_meta: HashMap<&str, ModMeta> = HashMap::new();
         for (k, bf) in files {
-            if bf.disabled {
-                continue;
-            }
             if bf.path.to_ascii_lowercase().ends_with(".jar") {
                 let m = if full_like
                     .get(k)
@@ -339,12 +337,18 @@ pub fn check_mods(
                     read_mod_metadata(&bf.disk_path)
                 };
                 if let Some(meta) = m {
-                    present_ids.extend(meta.ids.iter().cloned());
-                    variant_meta.insert(k.as_str(), meta);
+                    if bf.disabled {
+                        disabled_ids.extend(meta.ids.iter().cloned());
+                    } else {
+                        present_ids.extend(meta.ids.iter().cloned());
+                        variant_meta.insert(k.as_str(), meta);
+                    }
                 }
             }
         }
         let has_fabric_api = present_ids.contains("fabric-api") || present_ids.contains("fabric");
+        let has_disabled_fabric_api =
+            disabled_ids.contains("fabric-api") || disabled_ids.contains("fabric");
         for (k, bf) in files {
             if bf.disabled {
                 continue;
@@ -364,12 +368,86 @@ pub fn check_mods(
                 .collect();
             missing.sort();
             for dep in missing {
-                warnings.push(format!(
-                    "[{vname}] {p} depends on '{dep}', which is not in this variant"
-                ));
+                let is_disabled_dep = disabled_ids.contains(dep.as_str())
+                    || (has_disabled_fabric_api && dep.starts_with("fabric-"));
+                if is_disabled_dep {
+                    warnings.push(format!(
+                        "[{vname}] {p} depends on '{dep}', which is disabled by default in this variant"
+                    ));
+                } else {
+                    warnings.push(format!(
+                        "[{vname}] {p} depends on '{dep}', which is not in this variant"
+                    ));
+                }
             }
         }
     }
 
     warnings
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::validate::BuiltFile;
+    use std::io::Write;
+    use zip::write::SimpleFileOptions;
+
+    fn write_fabric_jar(path: &Path, id: &str, env: &str, depends: &[&str]) {
+        let f = File::create(path).unwrap();
+        let mut zw = zip::ZipWriter::new(f);
+        zw.start_file("fabric.mod.json", SimpleFileOptions::default())
+            .unwrap();
+        let deps_obj: serde_json::Map<String, Value> = depends
+            .iter()
+            .map(|d| ((*d).to_string(), Value::String("*".into())))
+            .collect();
+        let meta = serde_json::json!({
+            "schemaVersion": 1,
+            "id": id,
+            "environment": env,
+            "depends": deps_obj,
+        });
+        zw.write_all(meta.to_string().as_bytes()).unwrap();
+        zw.finish().unwrap();
+    }
+
+    #[test]
+    fn check_mods_distinguishes_disabled_and_missing_dependencies() {
+        let dir = tempfile::tempdir().unwrap();
+        let iris = dir.path().join("iris.jar");
+        let sodium = dir.path().join("sodium.jar");
+        write_fabric_jar(&iris, "iris", "client", &["sodium", "missinglib"]);
+        write_fabric_jar(&sodium, "sodium", "client", &[]);
+
+        let mut lite = BTreeMap::new();
+        lite.insert(
+            "mods/iris.jar".into(),
+            BuiltFile {
+                path: "mods/iris.jar".into(),
+                disk_path: iris,
+                disabled: false,
+            },
+        );
+        lite.insert(
+            "mods/sodium.jar".into(),
+            BuiltFile {
+                path: "mods/sodium.jar".into(),
+                disk_path: sodium,
+                disabled: true,
+            },
+        );
+        let mut all = BTreeMap::new();
+        all.insert("lite".into(), lite);
+
+        let warns = check_mods(&all);
+        assert!(
+            warns.iter().any(|w| w.contains("depends on 'sodium', which is disabled by default in this variant")),
+            "expected disabled-by-default dependency warning, got: {warns:?}"
+        );
+        assert!(
+            warns.iter().any(|w| w.contains("depends on 'missinglib', which is not in this variant")),
+            "expected missing dependency warning, got: {warns:?}"
+        );
+    }
 }

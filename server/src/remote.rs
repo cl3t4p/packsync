@@ -81,6 +81,49 @@ pub struct VariantPreview {
     pub added: Vec<String>,
     pub updated: Vec<String>,
     pub removed: Vec<String>,
+    /// Optional default-state annotations keyed by manifest file path:
+    /// `"disabled"`, `"enabled->disabled"`, `"disabled->enabled"`, or `"was-disabled"`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub disabled_states: BTreeMap<String, String>,
+}
+
+fn compute_preview_disabled_states(
+    old: Option<&ManifestPayload>,
+    new_files: &[ManifestFileEntry],
+    added: &[String],
+    updated: &[String],
+    removed: &[String],
+) -> BTreeMap<String, String> {
+    let old_dis: HashMap<&str, bool> = old
+        .map(|m| m.files.iter().map(|e| (e.path.as_str(), e.disabled)).collect())
+        .unwrap_or_default();
+    let new_dis: HashMap<&str, bool> = new_files
+        .iter()
+        .map(|e| (e.path.as_str(), e.disabled))
+        .collect();
+    let mut out = BTreeMap::new();
+    for p in added {
+        if new_dis.get(p.as_str()).copied().unwrap_or(false) {
+            out.insert(p.clone(), "disabled".to_string());
+        }
+    }
+    for p in updated {
+        let was = old_dis.get(p.as_str()).copied().unwrap_or(false);
+        let now = new_dis.get(p.as_str()).copied().unwrap_or(false);
+        if !was && now {
+            out.insert(p.clone(), "enabled->disabled".to_string());
+        } else if was && !now {
+            out.insert(p.clone(), "disabled->enabled".to_string());
+        } else if now {
+            out.insert(p.clone(), "disabled".to_string());
+        }
+    }
+    for p in removed {
+        if old_dis.get(p.as_str()).copied().unwrap_or(false) {
+            out.insert(p.clone(), "was-disabled".to_string());
+        }
+    }
+    out
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -885,6 +928,8 @@ fn verify_bundle_reader<R: Read + Seek>(
         }
 
         let (added, updated, removed) = diff_files(old.as_ref(), &payload.files);
+        let disabled_states =
+            compute_preview_disabled_states(old.as_ref(), &payload.files, &added, &updated, &removed);
         let total_bytes: u64 = payload.files.iter().map(|e| e.size).sum();
         variant_previews.push(VariantPreview {
             pack: pack.clone(),
@@ -899,6 +944,7 @@ fn verify_bundle_reader<R: Read + Seek>(
             added,
             updated,
             removed,
+            disabled_states,
         });
         signed_variants.insert((pack.clone(), variant.clone()));
         manifests.push((pack, variant, env, payload, kid));
@@ -1623,6 +1669,8 @@ pub fn apply_commit_request_with_policy(
         }
 
         let (added, updated, removed) = diff_files(old.as_ref(), &payload.files);
+        let disabled_states =
+            compute_preview_disabled_states(old.as_ref(), &payload.files, &added, &updated, &removed);
         let total_bytes: u64 = payload.files.iter().map(|e| e.size).sum();
         key_ids.insert(kid.clone());
         variant_previews.push(VariantPreview {
@@ -1638,6 +1686,7 @@ pub fn apply_commit_request_with_policy(
             added,
             updated,
             removed,
+            disabled_states,
         });
         verified_manifests.push((m.pack, m.variant, m.envelope));
     }
@@ -3077,5 +3126,48 @@ mod tests {
         assert_eq!(aux.len(), 1);
         assert_eq!(aux[0]["path"].as_str(), Some("packsync-installer.jar"));
         assert_eq!(aux[0]["sha256"].as_str(), Some(jar_sha.as_str()));
+    }
+
+    #[test]
+    fn preview_disabled_states_tracks_add_toggle_update_and_remove() {
+        let sha_a = "a".repeat(64);
+        let sha_b = "b".repeat(64);
+        let mk = |path: &str, sha: &str, disabled: bool| ManifestFileEntry {
+            path: path.into(),
+            sha256: sha.into(),
+            size: 10,
+            url: format!("https://packs.example.com/files/{sha}"),
+            disabled,
+        };
+        let old = ManifestPayload {
+            schema: 2,
+            pack: "demo".into(),
+            variant: "lite".into(),
+            revision: 1,
+            generated: "2026-01-01T00:00:00Z".into(),
+            expires: None,
+            files: vec![
+                mk("mods/demote.jar", &sha_a, false),
+                mk("mods/promote.jar", &sha_a, true),
+                mk("mods/stay-dis.jar", &sha_a, true),
+                mk("mods/old-dis.jar", &sha_a, true),
+            ],
+            clean: vec!["mods".into()],
+            min_keys_revision: None,
+            min_client_revision: None,
+        };
+        let new_files = vec![
+            mk("mods/demote.jar", &sha_a, true),
+            mk("mods/promote.jar", &sha_a, false),
+            mk("mods/stay-dis.jar", &sha_b, true),
+            mk("mods/new-dis.jar", &sha_a, true),
+        ];
+        let (added, updated, removed) = diff_files(Some(&old), &new_files);
+        let states = compute_preview_disabled_states(Some(&old), &new_files, &added, &updated, &removed);
+        assert_eq!(states.get("mods/demote.jar").map(String::as_str), Some("enabled->disabled"));
+        assert_eq!(states.get("mods/promote.jar").map(String::as_str), Some("disabled->enabled"));
+        assert_eq!(states.get("mods/stay-dis.jar").map(String::as_str), Some("disabled"));
+        assert_eq!(states.get("mods/new-dis.jar").map(String::as_str), Some("disabled"));
+        assert_eq!(states.get("mods/old-dis.jar").map(String::as_str), Some("was-disabled"));
     }
 }

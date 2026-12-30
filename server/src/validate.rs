@@ -223,15 +223,24 @@ pub fn check_clean_dir(d: &str) -> Result<(), String> {
     check_path(d)
 }
 
-/// Case-insensitive whole-path glob: `*` stays in one segment, `**` crosses segments, `?` one char.
+/// Case-insensitive whole-path glob with standard globstar semantics:
+/// `*` stays within one path segment, `?` matches one non-`/` char,
+/// `**/` (at start or after `/`) matches zero or more directory segments,
+/// and `**` elsewhere matches across segments.
 pub fn glob_to_regex(glob: &str) -> Result<Regex, String> {
     let chars: Vec<char> = glob.chars().collect();
     let mut out = String::from("(?i)^");
     let mut i = 0;
     while i < chars.len() {
         if i + 1 < chars.len() && chars[i] == '*' && chars[i + 1] == '*' {
-            out.push_str(".*");
-            i += 2;
+            let at_seg_start = i == 0 || chars[i - 1] == '/';
+            if at_seg_start && i + 2 < chars.len() && chars[i + 2] == '/' {
+                out.push_str("(?:[^/]+/)*");
+                i += 3;
+            } else {
+                out.push_str(".*");
+                i += 2;
+            }
         } else if chars[i] == '*' {
             out.push_str("[^/]*");
             i += 1;
@@ -644,6 +653,27 @@ mod tests {
 
         let rx2 = glob_to_regex("shaderpacks/**").unwrap();
         assert!(rx2.is_match("shaderpacks/a/b/c.zip"));
+        assert!(!rx2.is_match("shaderpacks2/a.zip"));
+
+        // Standard globstar semantics: `**/` matches zero or more directory segments
+        let rx3 = glob_to_regex("mods/**/*.jar").unwrap();
+        assert!(rx3.is_match("mods/iris.jar"));
+        assert!(rx3.is_match("mods/1.21.1/iris.jar"));
+        assert!(rx3.is_match("mods/a/b/iris.jar"));
+        assert!(!rx3.is_match("mods-extra/iris.jar"));
+        assert!(!rx3.is_match("mods/iris.zip"));
+
+        let rx4 = glob_to_regex("**/iris-*.jar").unwrap();
+        assert!(rx4.is_match("iris-1.8.jar"));
+        assert!(rx4.is_match("mods/iris-1.8.jar"));
+        assert!(rx4.is_match("a/b/iris-1.8.jar"));
+        assert!(!rx4.is_match("myiris-1.8.jar"));
+
+        let rx5 = glob_to_regex("foo**/bar.jar").unwrap();
+        assert!(rx5.is_match("foo/bar.jar"));
+        assert!(rx5.is_match("foobar/bar.jar"));
+        assert!(rx5.is_match("foo/sub/bar.jar"));
+        assert!(!rx5.is_match("fooxbar.jar"));
     }
 
     #[test]

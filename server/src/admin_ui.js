@@ -642,7 +642,7 @@ async function handleBundleFile(file) {
             <b>${esc(v.pack)} / ${esc(v.variant)}</b>
             <span>rev ${v.old_revision} &rarr; <b>rev ${v.new_revision}</b> · ${v.file_count} files (${fmtBytes(v.total_bytes)})</span>
           </div>
-          ${renderDiffFileList(classifyVariantDiff(v.added, v.updated, v.removed), 'No file changes (metadata/revision bump only)')}
+          ${renderDiffFileList(classifyVariantDiff(v.added, v.updated, v.removed), 'No file changes (metadata/revision bump only)', v.disabled_states)}
         </div>
       `).join('')}
       ${p.removed_variants.length ? `<div class="alert err">Will remove variants: ${p.removed_variants.map(x => esc(x[0]+'/'+x[1])).join(', ')}</div>` : ''}
@@ -1051,20 +1051,44 @@ function renderDiffSummaryBadges(diff) {
   return bits.length ? bits.join(' ') : '<span class="muted">no file changes</span>';
 }
 
-function formatReplacedLineHtml(pair) {
-  const f = splitFilePath(pair.from);
-  const t = splitFilePath(pair.to);
-  if (f.dir && f.dir === t.dir) {
-    return `<div class="diff-rep">&#8644; <span class="muted">${esc(f.dir)}</span><span class="diff-old">${esc(f.name)}</span><span class="diff-arrow">&rarr;</span><span class="diff-new">${esc(t.name)}</span></div>`;
-  }
-  return `<div class="diff-rep">&#8644; <span class="diff-old">${esc(pair.from)}</span><span class="diff-arrow">&rarr;</span><span class="diff-new">${esc(pair.to)}</span></div>`;
+function formatDisabledStateBadge(tag) {
+  if (tag === 'enabled->disabled') return ' <span class="pill warn">enabled &rarr; disabled by default</span>';
+  if (tag === 'disabled->enabled') return ' <span class="pill warn">disabled &rarr; enabled by default</span>';
+  if (tag === 'disabled') return ' <span class="pill warn">disabled by default</span>';
+  return '';
 }
 
-function renderDiffFileList(diff, emptyMsg = 'No file changes') {
+function formatReplacedLineHtml(pair, disabledStates = null) {
+  const f = splitFilePath(pair.from);
+  const t = splitFilePath(pair.to);
+  let stateBadge = '';
+  if (disabledStates && typeof disabledStates === 'object') {
+    const oldDis = disabledStates[pair.from] === 'was-disabled';
+    const newDis = disabledStates[pair.to] === 'disabled';
+    if (oldDis !== newDis) {
+      stateBadge = formatDisabledStateBadge(newDis ? 'enabled->disabled' : 'disabled->enabled');
+    } else if (newDis) {
+      stateBadge = formatDisabledStateBadge('disabled');
+    }
+  }
+  if (f.dir && f.dir === t.dir) {
+    return `<div class="diff-rep">&#8644; <span class="muted">${esc(f.dir)}</span><span class="diff-old">${esc(f.name)}</span><span class="diff-arrow">&rarr;</span><span class="diff-new">${esc(t.name)}</span>${stateBadge}</div>`;
+  }
+  return `<div class="diff-rep">&#8644; <span class="diff-old">${esc(pair.from)}</span><span class="diff-arrow">&rarr;</span><span class="diff-new">${esc(pair.to)}</span>${stateBadge}</div>`;
+}
+
+function renderDiffFileList(diff, emptyMsg = 'No file changes', disabledStates = null) {
+  const states = (disabledStates && typeof disabledStates === 'object') ? disabledStates : null;
   const items = [];
-  for (const r of diff.replaced) items.push(formatReplacedLineHtml(r));
-  for (const x of diff.added) items.push(`<div class="diff-add">+ ${esc(x)}</div>`);
-  for (const x of diff.updated) items.push(`<div class="diff-upd">~ ${esc(x)}</div>`);
+  for (const r of diff.replaced) items.push(formatReplacedLineHtml(r, states));
+  for (const x of diff.added) {
+    const badge = states ? formatDisabledStateBadge(states[x]) : '';
+    items.push(`<div class="diff-add">+ ${esc(x)}${badge}</div>`);
+  }
+  for (const x of diff.updated) {
+    const badge = states ? formatDisabledStateBadge(states[x]) : '';
+    items.push(`<div class="diff-upd">~ ${esc(x)}${badge}</div>`);
+  }
   for (const x of diff.removed) items.push(`<div class="diff-rem">- ${esc(x)}</div>`);
   if (!items.length) return `<div class="muted">${esc(emptyMsg)}</div>`;
   return `<div class="diff-list">${items.join('')}</div>`;
@@ -1589,14 +1613,17 @@ function globToRegExp(glob) {
   let re = '^';
   for (let i = 0; i < norm.length; i++) {
     const ch = norm[i];
-    if (ch === '*') {
-      if (norm[i + 1] === '*') {
-        re += '.*';
-        i++;
-        if (norm[i + 1] === '/') i++;
+    if (ch === '*' && norm[i + 1] === '*') {
+      const atSegStart = i === 0 || norm[i - 1] === '/';
+      if (atSegStart && norm[i + 2] === '/') {
+        re += '(?:[^/]+/)*';
+        i += 2;
       } else {
-        re += '[^/]*';
+        re += '.*';
+        i += 1;
       }
+    } else if (ch === '*') {
+      re += '[^/]*';
     } else if (ch === '?') {
       re += '[^/]';
     } else if (/[.+^${}()|[\]\\]/.test(ch)) {
@@ -1678,6 +1705,7 @@ function computeFileListDiff(oldFiles, newFiles) {
         path: nf.path,
         oldSize: of.size || 0,
         newSize: nf.size || 0,
+        shaChanged: (of.sha256 || '') !== (nf.sha256 || ''),
         oldDisabled: Boolean(of.disabled),
         newDisabled: Boolean(nf.disabled),
         file: nf,
@@ -1795,7 +1823,7 @@ function activeDiffBaseline() {
 }
 
 function computeDraftDiff(baseline, current) {
-  const base = baseline || { name: '', minecraft: null, loader: null, description: null, clean: [], expires_days: null, files: [], variants: {} };
+  const base = baseline || { name: '', minecraft: null, loader: null, description: null, clean: [], expires_days: null, min_client_revision: null, files: [], variants: {} };
   const metaChanges = [];
   const checkMeta = (label, a, b) => {
     const sa = a == null ? '' : String(a);
@@ -1809,6 +1837,7 @@ function computeDraftDiff(baseline, current) {
     checkMeta('Description', base.description || '', current.description || '');
     checkMeta('Clean Folders', (base.clean || []).join(', '), (current.clean || []).join(', '));
     checkMeta('Expiry Days', base.expires_days != null ? base.expires_days : '', current.expires_days != null ? current.expires_days : '');
+    checkMeta('Min Client Rev', base.min_client_revision != null ? base.min_client_revision : '', current.min_client_revision != null ? current.min_client_revision : '');
   }
 
   const baseFiles = computeFileListDiff(base.files || [], current.files || []);
@@ -1869,8 +1898,8 @@ function renderRichFileDiffList(diff, emptyMsg = 'No file changes') {
   for (const x of diff.updated) {
     const stateNote = x.oldDisabled !== x.newDisabled
       ? ` <span class="pill warn">${x.newDisabled ? 'enabled &rarr; disabled by default' : 'disabled &rarr; enabled by default'}</span>`
-      : '';
-    const sizeNote = x.oldSize !== x.newSize || !stateNote
+      : (x.newDisabled ? ' <span class="pill warn">disabled by default</span>' : '');
+    const sizeNote = x.shaChanged || x.oldSize !== x.newSize || !stateNote
       ? ` <span class="muted">(${fmtBytes(x.oldSize)} &rarr; ${fmtBytes(x.newSize)})</span>`
       : '';
     items.push(`<div class="diff-upd">~ ${esc(x.path)}${sizeNote}${stateNote}</div>`);
@@ -2023,6 +2052,7 @@ function emptyDraft(name = 'new-pack') {
     description: '',
     clean: ['mods'],
     expires_days: null,
+    min_client_revision: null,
     files: [],
     variants: { full: { extends: null, exclude: [], overlays: [], clean: null, disable_excluded_mods: false } },
   };
@@ -2383,6 +2413,8 @@ function syncDraftFromInputs() {
   DRAFT.clean = document.getElementById('bClean').value.split(',').map(s => s.trim()).filter(Boolean);
   const exp = document.getElementById('bExpDays').value.trim();
   DRAFT.expires_days = exp ? parseInt(exp, 10) : null;
+  const mcr = document.getElementById('bMinClientRev').value.trim();
+  DRAFT.min_client_revision = mcr ? parseInt(mcr, 10) : null;
 }
 
 async function saveCurrentDraft(silent = false) {
@@ -2537,6 +2569,7 @@ function renderDraft() {
   document.getElementById('bDesc').value = DRAFT.description || '';
   document.getElementById('bClean').value = (DRAFT.clean || []).join(', ');
   document.getElementById('bExpDays').value = DRAFT.expires_days != null ? DRAFT.expires_days : '';
+  document.getElementById('bMinClientRev').value = DRAFT.min_client_revision != null ? DRAFT.min_client_revision : '';
 
   renderDraftDiff();
   renderDraftFilesTable();
@@ -2610,20 +2643,72 @@ function renderVariantChips(vn) {
 
   box.innerHTML = filtered.map(f => {
     const pl = f.path.toLowerCase();
-    const isDirectEx = exSet.has(pl);
+    const ctrl = describeVariantBaseFileControl(DRAFT, vn, f.path);
     const status = effStatus(pl);
     const asDisabled = status === 'disabled';
     const isOmitted = status === 'omitted';
     const cls = asDisabled ? 'disabled-default' : (isOmitted ? 'excluded' : '');
-    const title = asDisabled
-      ? (isDirectEx
+    let title;
+    if (ctrl.ownOvIdx >= 0) {
+      const ov = (v.overlays || [])[ctrl.ownOvIdx];
+      const sameAsBase = ov && ov.sha256 === f.sha256;
+      title = asDisabled
+        ? (sameAsBase && !ctrl.parentOv && !ctrl.ownGlob && !ctrl.parentEx
+          ? 'Disabled by default via variant overlay — click to re-enable'
+          : 'Disabled by default via variant overlay — edit or remove the overlay below')
+        : 'Re-enabled/replaced by a variant overlay — remove the overlay below to revert';
+    } else if (ctrl.parentOv) {
+      title = asDisabled
+        ? `Disabled by default via overlay on parent variant "${ctrl.parentOv.vn}"`
+        : `Overridden by an overlay on parent variant "${ctrl.parentOv.vn}"`;
+    } else if (asDisabled) {
+      title = ctrl.directExIdx >= 0
         ? 'Excluded mod — downloaded as .disabled so players can enable it'
-        : 'Disabled by default via exclude glob, parent variant, or disabled overlay')
-      : (isOmitted
-        ? (isDirectEx ? 'Excluded from this variant' : 'Excluded via glob or parent variant')
-        : (isDirectEx ? 'Excluded, but re-enabled by a variant overlay' : 'Included and enabled in this variant'));
+        : (ctrl.ownGlob
+          ? `Disabled by default via exclude glob "${ctrl.ownGlob}"`
+          : `Disabled by default via parent variant "${ctrl.parentEx ? ctrl.parentEx.vn : ''}"`);
+    } else if (isOmitted) {
+      title = ctrl.directExIdx >= 0
+        ? 'Excluded from this variant'
+        : (ctrl.ownGlob
+          ? `Excluded via glob "${ctrl.ownGlob}"`
+          : `Excluded via parent variant "${ctrl.parentEx ? ctrl.parentEx.vn : ''}"`);
+    } else {
+      title = 'Included and enabled in this variant';
+    }
     return `<button type="button" class="mod-toggle ${cls}" title="${esc(title)}" data-action="toggle-variant-exclude" data-variant="${esc(vn)}" data-path="${esc(f.path)}">${esc(f.path)}${asDisabled ? '.disabled' : ''}</button>`;
   }).join('');
+}
+
+function describeVariantBaseFileControl(draft, vn, filePath) {
+  const pl = String(filePath || '').toLowerCase();
+  const vars = (draft && draft.variants) || {};
+  const v = vars[vn];
+  if (!v) return { ownOvIdx: -1, parentOv: null, directExIdx: -1, ownGlob: null, parentEx: null };
+  const ownEx = v.exclude || [];
+  const directExIdx = ownEx.findIndex(x => x.toLowerCase() === pl);
+  const ownGlob = ownEx.find(x => x.toLowerCase() !== pl && globMatchesPath(x, filePath)) || null;
+  const ownOvIdx = (v.overlays || []).findIndex(ov => ov.path.toLowerCase() === pl);
+
+  // Walk ancestor chain (closest ancestor wins for parentOv)
+  let parentOv = null;
+  let parentEx = null;
+  const seen = new Set([vn]);
+  let cur = v.extends || null;
+  while (cur && vars[cur] && !seen.has(cur)) {
+    seen.add(cur);
+    const pv = vars[cur];
+    if (!parentOv) {
+      const ov = (pv.overlays || []).find(o => o.path.toLowerCase() === pl);
+      if (ov) parentOv = { vn: cur, ov };
+    }
+    if (!parentEx) {
+      const pat = (pv.exclude || []).find(p => globMatchesPath(p, filePath));
+      if (pat) parentEx = { vn: cur, pat };
+    }
+    cur = pv.extends || null;
+  }
+  return { ownOvIdx, parentOv, directExIdx, ownGlob, parentEx };
 }
 
 function onVariantSearchInput(vn, value) {
@@ -2755,10 +2840,46 @@ function setVariantDisableExcluded(vn, checked) {
 }
 
 function toggleVariantExclude(vn, path) {
-  const ex = DRAFT.variants[vn].exclude || (DRAFT.variants[vn].exclude = []);
-  const i = ex.findIndex(x => x.toLowerCase() === path.toLowerCase());
-  if (i >= 0) ex.splice(i, 1);
-  else ex.push(path);
+  const v = DRAFT.variants[vn];
+  if (!v) return;
+  const ex = v.exclude || (v.exclude = []);
+  const pl = path.toLowerCase();
+  const ctrl = describeVariantBaseFileControl(DRAFT, vn, path);
+
+  if (ctrl.ownOvIdx >= 0) {
+    const ownOv = v.overlays[ctrl.ownOvIdx];
+    const baseFile = (DRAFT.files || []).find(f => f.path.toLowerCase() === pl);
+    if (ownOv && ownOv.disabled && baseFile && ownOv.sha256 === baseFile.sha256
+        && !ctrl.parentOv && !ctrl.ownGlob && !ctrl.parentEx) {
+      v.overlays.splice(ctrl.ownOvIdx, 1);
+      if (ctrl.directExIdx >= 0) ex.splice(ctrl.directExIdx, 1);
+      renderDraftVariants();
+      renderDraftDiff();
+      return;
+    }
+    toast(`"${path}" is controlled by a variant overlay on ${vn} — remove or replace the overlay below`, 'info');
+    return;
+  }
+  if (ctrl.parentOv) {
+    toast(`"${path}" is controlled by an overlay on parent variant "${ctrl.parentOv.vn}"`, 'info');
+    return;
+  }
+  if (ctrl.directExIdx >= 0) {
+    ex.splice(ctrl.directExIdx, 1);
+    if (ctrl.ownGlob) {
+      toast(`Removed direct exclude, but "${path}" is still matched by glob "${ctrl.ownGlob}"`, 'info');
+    } else if (ctrl.parentEx) {
+      toast(`Removed direct exclude, but "${path}" is still excluded by parent variant "${ctrl.parentEx.vn}"`, 'info');
+    }
+  } else if (ctrl.ownGlob) {
+    toast(`"${path}" is matched by exclude glob "${ctrl.ownGlob}" — remove that glob to include it`, 'info');
+    return;
+  } else if (ctrl.parentEx) {
+    toast(`"${path}" is inherited as excluded from parent variant "${ctrl.parentEx.vn}"`, 'info');
+    return;
+  } else {
+    ex.push(path);
+  }
   for (const k of Object.keys(DRAFT.variants || {})) renderVariantChips(k);
   renderDraftDiff();
 }
@@ -3956,7 +4077,7 @@ document.addEventListener('input', (e) => {
     onVariantSearchInput(el.dataset.variantSearch, el.value);
     return;
   }
-  if (['bName', 'bClean', 'bExpDays', 'bDesc'].includes(el.id) && DRAFT) {
+  if (['bName', 'bClean', 'bExpDays', 'bMinClientRev', 'bDesc'].includes(el.id) && DRAFT) {
     syncDraftFromInputs();
     renderDraftDiff();
     if (el.id === 'bName') {

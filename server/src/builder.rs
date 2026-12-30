@@ -90,6 +90,9 @@ pub struct DraftPack {
     pub clean: Vec<String>,
     #[serde(default)]
     pub expires_days: Option<u64>,
+    /// Optional freeze-defense pin: minimum verified client core release revision required.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_client_revision: Option<u64>,
     #[serde(default)]
     pub files: Vec<DraftFile>,
     #[serde(default)]
@@ -264,6 +267,7 @@ fn validate_draft_basic(draft: &DraftPack, insecure_dev: bool) -> Result<(), Str
         return Err(format!("Invalid pack name '{}'", draft.name));
     }
     crate::publish::validate_expires_days(draft.expires_days)?;
+    crate::publish::validate_min_revisions(None, draft.min_client_revision)?;
     if let Some(ref ld) = draft.loader
         && !ld.trim().is_empty()
     {
@@ -280,6 +284,12 @@ fn validate_draft_basic(draft: &DraftPack, insecure_dev: bool) -> Result<(), Str
     let mut seen = HashSet::new();
     for f in &draft.files {
         check_path(&f.path).map_err(|e| format!("Invalid file path '{}': {e}", f.path))?;
+        if f.disabled {
+            return Err(format!(
+                "Base file '{}' cannot be marked disabled; use variant excludes or overlays instead",
+                f.path
+            ));
+        }
         if !SHA256_RE.is_match(&f.sha256) {
             return Err(format!("Invalid sha256 for '{}'", f.path));
         }
@@ -300,12 +310,6 @@ fn validate_draft_basic(draft: &DraftPack, insecure_dev: bool) -> Result<(), Str
         }
         for ov in &v.overlays {
             check_path(&ov.path).map_err(|e| format!("[{vn}] invalid overlay path '{}': {e}", ov.path))?;
-            if ov.disabled && ov.path.to_ascii_lowercase().ends_with(".disabled") {
-                return Err(format!(
-                    "[{vn}] disabled overlay '{}' must not already end with '.disabled'",
-                    ov.path
-                ));
-            }
             if !SHA256_RE.is_match(&ov.sha256) {
                 return Err(format!("[{vn}] invalid overlay sha256 for '{}'", ov.path));
             }
@@ -316,9 +320,23 @@ fn validate_draft_basic(draft: &DraftPack, insecure_dev: bool) -> Result<(), Str
                     .map_err(|e| format!("[{vn}] invalid overlay url for '{}': {e}", ov.path))?;
             }
         }
+        crate::validate::check_manifest_entry_paths(
+            v.overlays.iter().map(|o| (o.path.as_str(), o.disabled)),
+        )
+        .map_err(|e| format!("[{vn}] invalid overlay: {e}"))?;
+        let disabled_ov_paths: Vec<String> = v
+            .overlays
+            .iter()
+            .filter(|o| o.disabled)
+            .map(|o| format!("{}.disabled", o.path))
+            .collect();
         crate::validate::check_path_prefix_collisions(
-            draft.files.iter().map(|f| f.path.as_str())
-                .chain(v.overlays.iter().map(|o| o.path.as_str())),
+            draft
+                .files
+                .iter()
+                .map(|f| f.path.as_str())
+                .chain(v.overlays.iter().map(|o| o.path.as_str()))
+                .chain(disabled_ov_paths.iter().map(String::as_str)),
         )
         .map_err(|e| format!("[{vn}] {e}"))?;
         if let Some(ref vc) = v.clean {
@@ -447,6 +465,16 @@ pub fn import_live_pack_to_draft(data_dir: &Path, pack_name: &str) -> Result<Dra
         );
     }
 
+    let min_client_revision = manifests[&base_vn]
+        .min_client_revision
+        .filter(|&v| v >= 1)
+        .or_else(|| {
+            manifests
+                .values()
+                .filter_map(|m| m.min_client_revision.filter(|&v| v >= 1))
+                .max()
+        });
+
     Ok(DraftPack {
         name: pinfo.name.clone(),
         minecraft: pinfo.minecraft.clone(),
@@ -454,6 +482,7 @@ pub fn import_live_pack_to_draft(data_dir: &Path, pack_name: &str) -> Result<Dra
         description: pinfo.description.clone(),
         clean,
         expires_days: None,
+        min_client_revision,
         files: base_files_map.into_values().collect(),
         variants,
     })
@@ -1035,6 +1064,7 @@ where
         description,
         clean: vec!["mods".to_string()],
         expires_days: None,
+        min_client_revision: None,
         files: files_map.into_values().collect(),
         variants,
     };
@@ -1718,30 +1748,56 @@ pub fn export_unsigned_from_draft_with_mode(
                 }
             }
             for k in hits {
-                let affected_f = if rv.disable_excluded_mods
+                if rv.disable_excluded_mods
                     && let Some((f, dis)) = files_map.get_mut(&k)
                     && crate::validate::is_mod_jar(&f.path)
                 {
                     *dis = true;
-                    Some(f.clone())
                 } else {
-                    files_map.remove(&k).map(|(f, _)| f)
-                };
-                if let Some(removed_f) = affected_f
-                    && removed_f.path.to_ascii_lowercase().ends_with(".jar")
-                    && let Some(ref env) = removed_f.environment
-                    && !env.eq_ignore_ascii_case("client")
-                {
-                    warnings.push(format!(
-                        "[{vn}] {} is not client-only (environment=\"{env}\"): {vn} players may be unable to join the server",
-                        removed_f.path
-                    ));
+                    files_map.remove(&k);
                 }
             }
         }
 
         for ov in &rv.overlays {
             files_map.insert(ov.path.to_ascii_lowercase(), (ov.clone(), ov.disabled));
+        }
+
+        // Check excluded or disabled-by-default non-client-only JARs after overlays have been applied
+        let mut base_keys: HashSet<String> = HashSet::with_capacity(draft.files.len());
+        for bf in &draft.files {
+            let k = bf.path.to_ascii_lowercase();
+            base_keys.insert(k.clone());
+            if !k.ends_with(".jar") {
+                continue;
+            }
+            let (is_inactive, eff_env) = match files_map.get(&k) {
+                None => (true, bf.environment.as_deref()),
+                Some((f, true)) => (true, f.environment.as_deref().or(bf.environment.as_deref())),
+                Some((_, false)) => (false, None),
+            };
+            if is_inactive
+                && let Some(env) = eff_env
+                && !env.eq_ignore_ascii_case("client")
+            {
+                warnings.push(format!(
+                    "[{vn}] {} is not client-only (environment=\"{env}\"): {vn} players may be unable to join the server",
+                    bf.path
+                ));
+            }
+        }
+        for (k, (f, dis)) in &files_map {
+            if *dis
+                && !base_keys.contains(k)
+                && k.ends_with(".jar")
+                && let Some(ref env) = f.environment
+                && !env.eq_ignore_ascii_case("client")
+            {
+                warnings.push(format!(
+                    "[{vn}] {} is not client-only (environment=\"{env}\"): {vn} players may be unable to join the server",
+                    f.path
+                ));
+            }
         }
 
         if files_map.is_empty() && !rv.clean.is_empty() {
@@ -1800,10 +1856,7 @@ pub fn export_unsigned_from_draft_with_mode(
         let next_rev = old_mf.as_ref().map(|m| m.revision + 1).unwrap_or(1);
         let total_bytes: u64 = entries.iter().map(|e| e.size).sum();
 
-        let min_client_revision = old_mf
-            .as_ref()
-            .and_then(|m| m.min_client_revision)
-            .filter(|&v| v >= 1);
+        let min_client_revision = draft.min_client_revision.filter(|&v| v >= 1);
         if entries.iter().any(|e| e.disabled) && min_client_revision.is_none() {
             warnings.push(format!(
                 "[{vn}] variant contains disabled-by-default mods (requires packsync-core v2.3.0+); older clients will install them enabled unless min_client_revision is set or clients self-update first"
@@ -2749,6 +2802,12 @@ pub fn run_sign_proposal(opts: SignProposalOptions<'_>) -> Result<(), String> {
                 clean_display.join(", ")
             );
         }
+        if m.payload.files.iter().any(|f| f.disabled) && m.payload.min_client_revision.is_none() {
+            mf_warnings.push(
+                "manifest contains disabled-by-default mods (requires packsync-core v2.3.0+); older clients will install them enabled unless min_client_revision is set or clients self-update first"
+                    .to_string(),
+            );
+        }
         for w in &mf_warnings {
             eprintln!("    WARNING: {w}");
         }
@@ -3581,6 +3640,7 @@ mod tests {
             description: None,
             clean: vec!["mods".into()],
             expires_days: None,
+            min_client_revision: None,
             files: vec![
                 DraftFile {
                     path: "config/foo".into(),
@@ -3654,6 +3714,7 @@ mod tests {
             description: None,
             clean: vec!["mods".into()],
             expires_days: None,
+            min_client_revision: None,
             files: vec![
                 DraftFile {
                     path: "mods/core.jar".into(),
@@ -4052,5 +4113,182 @@ mod tests {
                 "case '{label}': expected error containing '{expected_substr}', got: {err}"
             );
         }
+    }
+
+    #[test]
+    fn validate_draft_basic_rejects_disabled_base_files_and_overlay_collisions() {
+        let sha_a = "a".repeat(64);
+        let sha_b = "b".repeat(64);
+        let mk_file = |path: &str, sha: &str, disabled: bool| DraftFile {
+            path: path.into(),
+            sha256: sha.into(),
+            size: 10,
+            url: None,
+            source: "blob".into(),
+            title: None,
+            modrinth_project_id: None,
+            modrinth_version_id: None,
+            environment: None,
+            disabled,
+        };
+
+        // 1. Base file marked disabled is rejected
+        let mut variants = BTreeMap::new();
+        variants.insert("full".into(), DraftVariant::default());
+        let bad_base = DraftPack {
+            name: "demo".into(),
+            minecraft: Some("1.21.1".into()),
+            loader: Some("fabric 0.16.10".into()),
+            description: None,
+            clean: vec!["mods".into()],
+            expires_days: None,
+            min_client_revision: None,
+            files: vec![mk_file("mods/iris.jar", &sha_a, true)],
+            variants: variants.clone(),
+        };
+        let err = validate_draft_basic(&bad_base, false).unwrap_err();
+        assert!(err.contains("Base file") && err.contains("disabled"), "got: {err}");
+
+        // 2. min_client_revision = Some(0) is rejected
+        let bad_min = DraftPack {
+            min_client_revision: Some(0),
+            files: vec![mk_file("mods/iris.jar", &sha_a, false)],
+            ..bad_base.clone()
+        };
+        let err_min = validate_draft_basic(&bad_min, false).unwrap_err();
+        assert!(err_min.contains("min_client_revision"), "got: {err_min}");
+
+        // 3. Disabled overlay colliding with sibling overlay is rejected
+        let mut v_sib = BTreeMap::new();
+        v_sib.insert(
+            "lite".into(),
+            DraftVariant {
+                overlays: vec![
+                    mk_file("mods/iris.jar", &sha_a, true),
+                    mk_file("mods/iris.jar.disabled", &sha_b, false),
+                ],
+                ..Default::default()
+            },
+        );
+        let bad_sib = DraftPack {
+            files: vec![mk_file("mods/core.jar", &sha_a, false)],
+            variants: v_sib,
+            ..bad_base.clone()
+        };
+        let err_sib = validate_draft_basic(&bad_sib, false).unwrap_err();
+        assert!(err_sib.contains("duplicate") || err_sib.contains("collides"), "got: {err_sib}");
+
+        // 4. Disabled overlay prefix-colliding with a base file is rejected
+        let mut v_pref = BTreeMap::new();
+        v_pref.insert(
+            "lite".into(),
+            DraftVariant {
+                overlays: vec![mk_file("mods/iris.jar", &sha_a, true)],
+                ..Default::default()
+            },
+        );
+        let bad_pref = DraftPack {
+            files: vec![mk_file("mods/iris.jar.disabled/nested.txt", &sha_b, false)],
+            variants: v_pref,
+            ..bad_base
+        };
+        let err_pref = validate_draft_basic(&bad_pref, false).unwrap_err();
+        assert!(err_pref.contains("both a file and a parent folder"), "got: {err_pref}");
+    }
+
+    #[test]
+    fn draft_export_checks_non_client_only_warnings_after_overlays_and_honors_min_client_revision() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path();
+        let blobs_dir = data_dir.join("blobs");
+        fs::create_dir_all(&blobs_dir).unwrap();
+
+        let mk_blob = |content: &[u8]| -> (String, u64) {
+            let sha = hex::encode(Sha256::digest(content));
+            fs::write(blobs_dir.join(&sha), content).unwrap();
+            (sha, content.len() as u64)
+        };
+        let (sha_core, sz_core) = mk_blob(b"core");
+        let (sha_srv_a, sz_srv_a) = mk_blob(b"srv-a");
+        let (sha_srv_b, sz_srv_b) = mk_blob(b"srv-b");
+        let (sha_srv_dis, sz_srv_dis) = mk_blob(b"srv-dis");
+
+        let mk_file = |path: &str, sha: &str, size: u64, env: Option<&str>, disabled: bool| DraftFile {
+            path: path.into(),
+            sha256: sha.into(),
+            size,
+            url: None,
+            source: "blob".into(),
+            title: None,
+            modrinth_project_id: None,
+            modrinth_version_id: None,
+            environment: env.map(ToString::to_string),
+            disabled,
+        };
+
+        let mut variants = BTreeMap::new();
+        variants.insert("full".into(), DraftVariant::default());
+        variants.insert(
+            "lite".into(),
+            DraftVariant {
+                extends: None,
+                exclude: vec!["mods/replaced-srv.jar".into()],
+                overlays: vec![
+                    // Re-enables excluded non-client-only mod with an enabled lite replacement
+                    mk_file("mods/replaced-srv.jar", &sha_srv_b, sz_srv_b, Some("*"), false),
+                    // Disables a non-client-only base mod via disabled overlay (mixed-variant style)
+                    mk_file("mods/overlay-dis-srv.jar", &sha_srv_dis, sz_srv_dis, None, true),
+                ],
+                clean: None,
+                disable_excluded_mods: true,
+            },
+        );
+        let draft = DraftPack {
+            name: "demo".into(),
+            minecraft: Some("1.21.1".into()),
+            loader: Some("fabric 0.16.10".into()),
+            description: None,
+            clean: vec!["mods".into()],
+            expires_days: None,
+            min_client_revision: Some(2),
+            files: vec![
+                mk_file("mods/core.jar", &sha_core, sz_core, Some("*"), false),
+                mk_file("mods/replaced-srv.jar", &sha_srv_a, sz_srv_a, Some("*"), false),
+                mk_file("mods/overlay-dis-srv.jar", &sha_srv_dis, sz_srv_dis, Some("*"), false),
+            ],
+            variants,
+        };
+
+        let res = export_unsigned_from_draft_with_mode(
+            &draft,
+            data_dir,
+            "https://packs.example.com",
+            "alice",
+            false,
+        )
+        .unwrap();
+
+        assert!(
+            !res.warnings.iter().any(|w| w.contains("mods/replaced-srv.jar")),
+            "overlay-re-enabled mod should not emit non-client-only warning: {:?}",
+            res.warnings
+        );
+        assert!(
+            res.warnings.iter().any(|w| w.contains("mods/overlay-dis-srv.jar") && w.contains("not client-only")),
+            "disabled-overlay non-client-only mod should emit warning: {:?}",
+            res.warnings
+        );
+        assert!(
+            !res.warnings.iter().any(|w| w.contains("min_client_revision")),
+            "setting draft.min_client_revision should suppress pre-v2.3.0 warning: {:?}",
+            res.warnings
+        );
+        let lite = res
+            .proposal
+            .manifests
+            .iter()
+            .find(|m| m.variant == "lite")
+            .unwrap();
+        assert_eq!(lite.payload.min_client_revision, Some(2));
     }
 }
