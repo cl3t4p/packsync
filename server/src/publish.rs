@@ -437,10 +437,13 @@ pub fn run_publish(opts: PublishOptions<'_>) -> Result<(), String> {
 
             let mf_path = pdir.join(vn).join("manifest.json");
             let old = read_verified_existing_manifest(&mf_path, name, vn, &verify_keys)?;
-            let next_rev = match old.as_ref() {
-                Some(m) => m.revision + 1,
-                None => hist_revs.get(vn).copied().unwrap_or(0) + 1,
-            };
+            let hist_rev = hist_revs.get(vn).copied().unwrap_or(0);
+            let next_rev = old
+                .as_ref()
+                .map(|m| m.revision)
+                .unwrap_or(0)
+                .max(hist_rev)
+                + 1;
             let (added, updated, removed) = diff_files(old.as_ref(), &entries);
 
             let payload = ManifestPayload {

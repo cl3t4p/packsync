@@ -8,8 +8,8 @@ use crate::remote::{
 };
 use crate::storage::{
     DRAFT_BLOBS_DIR, check_known_index_revision, check_known_manifest_revision, ensure_private_dir,
-    fsync_dir, known_index_revision, known_manifest_revision, record_known_index_state,
-    record_known_manifest_revision,
+    fsync_dir, known_historical_manifest_revision, known_index_revision, known_manifest_revision,
+    record_known_index_state, record_known_manifest_revision,
 };
 use crate::validate::{
     SHA256_RE, check_path, glob_to_regex, is_modrinth_cdn_url, is_valid_pack_name,
@@ -1580,6 +1580,7 @@ pub fn export_unsigned_from_draft_with_mode(
         actor_user,
         insecure_dev,
         None,
+        None,
     )
 }
 
@@ -1590,6 +1591,7 @@ pub(crate) fn export_unsigned_from_draft_with_history(
     actor_user: &str,
     insecure_dev: bool,
     hist_revs_override: Option<&HashMap<String, u64>>,
+    hist_pins_override: Option<(Option<u64>, Option<u64>)>,
 ) -> Result<ExportUnsignedResponse, String> {
     validate_draft_basic(draft, insecure_dev)?;
     let owned_hist_revs;
@@ -1600,6 +1602,10 @@ pub(crate) fn export_unsigned_from_draft_with_history(
                 crate::versioning::max_historical_variant_revisions_from_dir(data_dir, &draft.name)?;
             &owned_hist_revs
         }
+    };
+    let hist_pins = match hist_pins_override {
+        Some(p) => p,
+        None => crate::versioning::max_historical_freeze_pins_from_dir(data_dir, &draft.name)?,
     };
     let base_url = public_base_url.trim_end_matches('/').to_string();
     let blobs_dir = data_dir.join("blobs");
@@ -1725,32 +1731,39 @@ pub(crate) fn export_unsigned_from_draft_with_history(
 
         let mut entries = Vec::with_capacity(files_map.len());
         for f in files_map.values() {
-            let url = match &f.url {
-                Some(u) if !u.is_empty() => u.clone(),
-                _ => {
-                    let bpath = blobs_dir.join(&f.sha256);
-                    let dpath = draft_blobs_dir.join(&f.sha256);
-                    let meta = fs::metadata(&bpath)
-                        .ok()
-                        .filter(|m| m.is_file())
-                        .or_else(|| fs::metadata(&dpath).ok().filter(|m| m.is_file()))
-                        .ok_or_else(|| {
-                            format!(
-                                "[{vn}] local blob {} for '{}' is missing from server storage; re-upload it",
-                                f.sha256, f.path
-                            )
-                        })?;
-                    if meta.len() != f.size {
-                        return Err(format!(
-                            "[{vn}] local blob {} for '{}' size mismatch on disk ({} != draft {})",
-                            f.sha256,
-                            f.path,
-                            meta.len(),
-                            f.size
-                        ));
-                    }
-                    format!("{base_url}/files/{}", f.sha256)
+            let is_local_url = f
+                .url
+                .as_deref()
+                .map(|u| u.is_empty() || u.ends_with(&format!("/files/{}", f.sha256)))
+                .unwrap_or(true);
+            let url = if is_local_url {
+                let bpath = blobs_dir.join(&f.sha256);
+                let dpath = draft_blobs_dir.join(&f.sha256);
+                let meta = fs::metadata(&bpath)
+                    .ok()
+                    .filter(|m| m.is_file())
+                    .or_else(|| fs::metadata(&dpath).ok().filter(|m| m.is_file()))
+                    .ok_or_else(|| {
+                        format!(
+                            "[{vn}] local blob {} for '{}' is missing from server storage; re-upload it",
+                            f.sha256, f.path
+                        )
+                    })?;
+                if meta.len() != f.size {
+                    return Err(format!(
+                        "[{vn}] local blob {} for '{}' size mismatch on disk ({} != draft {})",
+                        f.sha256,
+                        f.path,
+                        meta.len(),
+                        f.size
+                    ));
                 }
+                match f.url.as_deref().filter(|u| !u.is_empty()) {
+                    Some(u) => u.to_string(),
+                    None => format!("{base_url}/files/{}", f.sha256),
+                }
+            } else {
+                f.url.clone().unwrap()
             };
             entries.push(ManifestFileEntry {
                 path: f.path.clone(),
@@ -1764,17 +1777,19 @@ pub(crate) fn export_unsigned_from_draft_with_history(
         let old_mf = read_existing_manifest(
             &packs_dir.join(&draft.name).join(vn).join("manifest.json"),
         );
-        let next_rev = match old_mf.as_ref() {
-            Some(m) => m.revision + 1,
-            None => hist_revs.get(vn).copied().unwrap_or(0) + 1,
-        };
+        let hist_rev = hist_revs.get(vn).copied().unwrap_or(0);
+        let next_rev = old_mf
+            .as_ref()
+            .map(|m| m.revision)
+            .unwrap_or(0)
+            .max(hist_rev)
+            + 1;
         let total_bytes: u64 = entries.iter().map(|e| e.size).sum();
 
         let (fallback_min_keys, fallback_min_client) = if old_mf.is_some() {
             (None, None)
         } else {
-            let mut mk: Option<u64> = None;
-            let mut mc: Option<u64> = None;
+            let (mut mk, mut mc) = hist_pins;
             if let Some(op) = old_index
                 .as_ref()
                 .and_then(|oi| oi.packs.iter().find(|p| p.name == draft.name))
@@ -2190,6 +2205,13 @@ pub fn run_sign_proposal(opts: SignProposalOptions<'_>) -> Result<(), String> {
                                         .iter()
                                         .flat_map(|p| p.variants.keys().map(move |vn| format!("{}/{vn}", p.name)))
                                         .collect();
+                                    for p in &parsed.packs {
+                                        for (vn, vi) in &p.variants {
+                                            if let Some(mrev) = vi.revision {
+                                                record_known_manifest_revision(srv, &p.name, vn, mrev);
+                                            }
+                                        }
+                                    }
                                     record_known_index_state(srv, parsed.revision, &active_scopes);
                                     Some(parsed)
                                 }
@@ -2691,6 +2713,7 @@ pub fn run_sign_proposal(opts: SignProposalOptions<'_>) -> Result<(), String> {
                 }
                 Ok(r) if r.status().as_u16() == 404 => {
                     let prev_known_mf = known_manifest_revision(srv, &m.pack, &m.variant);
+                    let prev_hist_mf = known_historical_manifest_revision(srv, &m.pack, &m.variant);
                     if live_idx_variant.is_some() {
                         sensitive_index_change = true;
                         mf_warnings.push(format!(
@@ -2701,15 +2724,15 @@ pub fn run_sign_proposal(opts: SignProposalOptions<'_>) -> Result<(), String> {
                         // Verified signed live index.json confirms this pack/variant is not currently live
                         // (e.g. retired variant or unpublished pack being restored). Enforce strict
                         // monotonicity against workstation history while allowing monotonic rev > prev.
-                        if m.payload.revision <= prev_known_mf {
+                        if m.payload.revision <= prev_hist_mf {
                             sensitive_index_change = true;
                             mf_warnings.push(format!(
-                                "MANIFEST ROLLBACK: {}/{} proposes rev {}, but this workstation previously verified rev {prev_known_mf}",
+                                "MANIFEST ROLLBACK: {}/{} proposes rev {}, but this workstation previously verified rev {prev_hist_mf}",
                                 sanitize_terminal_str(&m.pack), sanitize_terminal_str(&m.variant), m.payload.revision
                             ));
-                        } else if prev_known_mf > 0 || m.payload.revision > 1 {
+                        } else if prev_hist_mf > 0 || m.payload.revision > 1 {
                             mf_warnings.push(format!(
-                                "NOTE: {}/{} is not currently live in verified index.json; re-publishing/restoring at monotonic rev {} (previously seen rev {prev_known_mf}) — showing ALL files",
+                                "NOTE: {}/{} is not currently live in verified index.json; re-publishing/restoring at monotonic rev {} (previously seen rev {prev_hist_mf}) — showing ALL files",
                                 sanitize_terminal_str(&m.pack), sanitize_terminal_str(&m.variant), m.payload.revision
                             ));
                         }
@@ -3014,6 +3037,9 @@ pub fn run_sign_proposal(opts: SignProposalOptions<'_>) -> Result<(), String> {
         let body = resp.body_mut().read_to_string().unwrap_or_default();
         if status != 200 {
             return Err(format!("push failed (HTTP {status}): {body}"));
+        }
+        for m in &prop.manifests {
+            record_known_manifest_revision(target_server, &m.pack, &m.variant, m.payload.revision);
         }
         println!("SIGNED & PUBLISHED OK: {body}");
         return Ok(());

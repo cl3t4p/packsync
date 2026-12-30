@@ -2430,6 +2430,14 @@ fn main() {
     }
 }
 
+fn seed_cli_if_needed(conn: &rusqlite::Connection, data: &Path) -> Result<(), String> {
+    if versioning::has_unseeded_live_packs(conn, data) {
+        let _lock = PublishLock::acquire(data)?;
+        let _ = versioning::ensure_live_packs_seeded_with_conn(conn, data)?;
+    }
+    Ok(())
+}
+
 fn run_history_cmd(cmd: HistoryCmd) -> Result<(), String> {
     match cmd {
         HistoryCmd::Seed { data } => {
@@ -2440,7 +2448,7 @@ fn run_history_cmd(cmd: HistoryCmd) -> Result<(), String> {
         }
         HistoryCmd::Packs { data, json } => {
             let conn = versioning::open_versioning_db(&data)?;
-            let _ = versioning::ensure_live_packs_seeded_with_conn(&conn, &data);
+            seed_cli_if_needed(&conn, &data)?;
             let packs = versioning::list_versioned_packs(&conn, &data)?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&packs).unwrap());
@@ -2471,7 +2479,7 @@ fn run_history_cmd(cmd: HistoryCmd) -> Result<(), String> {
         }
         HistoryCmd::Refs { pack, data, json } => {
             let conn = versioning::open_versioning_db(&data)?;
-            let _ = versioning::ensure_live_packs_seeded_with_conn(&conn, &data);
+            seed_cli_if_needed(&conn, &data)?;
             let refs = versioning::list_pack_refs(&conn, &data, &pack)?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&refs).unwrap());
@@ -2508,7 +2516,7 @@ fn run_history_cmd(cmd: HistoryCmd) -> Result<(), String> {
             json,
         } => {
             let conn = versioning::open_versioning_db(&data)?;
-            let _ = versioning::ensure_live_packs_seeded_with_conn(&conn, &data);
+            seed_cli_if_needed(&conn, &data)?;
             let log = versioning::get_commit_log(
                 &conn,
                 &data,
@@ -2565,7 +2573,7 @@ fn run_history_cmd(cmd: HistoryCmd) -> Result<(), String> {
             json,
         } => {
             let conn = versioning::open_versioning_db(&data)?;
-            let _ = versioning::ensure_live_packs_seeded_with_conn(&conn, &data);
+            seed_cli_if_needed(&conn, &data)?;
             let detail = versioning::get_commit_detail(
                 &conn,
                 &data,
@@ -2616,7 +2624,7 @@ fn run_history_cmd(cmd: HistoryCmd) -> Result<(), String> {
             json,
         } => {
             let conn = versioning::open_versioning_db(&data)?;
-            let _ = versioning::ensure_live_packs_seeded_with_conn(&conn, &data);
+            seed_cli_if_needed(&conn, &data)?;
             let diff = versioning::diff_commits(&conn, &data, &pack, &from, &to)?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&diff).unwrap());
@@ -2805,6 +2813,7 @@ fn run_history_cmd(cmd: HistoryCmd) -> Result<(), String> {
             insecure_dev,
         } => {
             let conn = versioning::open_versioning_db(&data)?;
+            seed_cli_if_needed(&conn, &data)?;
             let exp = versioning::export_unsigned_restore(
                 &conn,
                 &data,
@@ -2832,6 +2841,7 @@ fn run_history_cmd(cmd: HistoryCmd) -> Result<(), String> {
             insecure_dev,
         } => {
             let conn = versioning::open_versioning_db(&data)?;
+            seed_cli_if_needed(&conn, &data)?;
             let exp = versioning::export_unsigned_branch_as_variant(
                 &conn,
                 &data,
@@ -2864,6 +2874,7 @@ fn run_history_cmd(cmd: HistoryCmd) -> Result<(), String> {
             insecure_dev,
         } => {
             let conn = versioning::open_versioning_db(&data)?;
+            seed_cli_if_needed(&conn, &data)?;
             let strat = versioning::MergeStrategy::parse(Some(&strategy))?;
             let (exp_opt, conflicts) = versioning::export_unsigned_publish_branch_to_main(
                 &conn,

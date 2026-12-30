@@ -421,9 +421,8 @@ pub fn collect_draft_referenced_blobs(data_dir: &Path) -> Result<HashSet<String>
         .map_err(|e| format!("query pack_drafts for GC: {e}"))?;
     for row in rows {
         let raw = row.map_err(|e| format!("read pack_drafts row for GC: {e}"))?;
-        let Ok(val) = serde_json::from_str::<Value>(&raw) else {
-            continue;
-        };
+        let val: Value = serde_json::from_str(&raw)
+            .map_err(|e| format!("parse pack_drafts JSON for GC (failing closed): {e}"))?;
         if let Some(files) = val.get("files").and_then(Value::as_array) {
             for f in files {
                 if let Some(sha) = f.get("sha256").and_then(Value::as_str)
@@ -1124,7 +1123,7 @@ pub fn gc_data_report_with_retention(
         atomic_write_json_private(&state_path, &state)?;
         let _ = cleanup_stale_tmp(data_dir, MIN_GC_GRACE_SECS);
         if !deleted_blobs.is_empty() {
-            crate::versioning::mark_commits_pruned_for_blobs(data_dir, &deleted_blobs);
+            crate::versioning::mark_commits_pruned_for_blobs(data_dir, &deleted_blobs)?;
         }
     }
 
@@ -1159,6 +1158,8 @@ struct KnownServerRevisions {
     index_revision: u64,
     #[serde(default)]
     manifests: BTreeMap<String, u64>,
+    #[serde(default)]
+    historical_manifests: BTreeMap<String, u64>,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -1249,6 +1250,28 @@ pub fn known_manifest_revision(server_url: &str, pack: &str, variant: &str) -> u
         .unwrap_or(0)
 }
 
+/// Returns the highest manifest revision ever verified/pushed by this workstation for `pack/variant`
+/// on `server_url`, including variants later retired or packs later unpublished.
+pub fn known_historical_manifest_revision(server_url: &str, pack: &str, variant: &str) -> u64 {
+    let Some(origin) = canonical_origin_key(server_url) else {
+        return 0;
+    };
+    let Some(path) = known_revisions_path() else {
+        return 0;
+    };
+    let scope = format!("{pack}/{variant}");
+    let known = load_known_revisions(&path);
+    known
+        .servers
+        .get(&origin)
+        .map(|s| {
+            let live = s.manifests.get(&scope).copied().unwrap_or(0);
+            let hist = s.historical_manifests.get(&scope).copied().unwrap_or(0);
+            live.max(hist)
+        })
+        .unwrap_or(0)
+}
+
 pub fn check_known_index_revision(server_url: &str, rev: u64) -> Result<(), String> {
     let Some(origin) = canonical_origin_key(server_url) else {
         return Ok(());
@@ -1287,9 +1310,17 @@ pub fn record_known_index_state(
     if rev < entry.index_revision {
         return;
     }
+    let mut changed = false;
+    for (scope, &mrev) in &entry.manifests {
+        let cur = entry.historical_manifests.get(scope).copied().unwrap_or(0);
+        if mrev > cur {
+            entry.historical_manifests.insert(scope.clone(), mrev);
+            changed = true;
+        }
+    }
     let before_len = entry.manifests.len();
     entry.manifests.retain(|scope, _| active_scopes.contains(scope));
-    if rev > entry.index_revision || entry.manifests.len() != before_len {
+    if rev > entry.index_revision || entry.manifests.len() != before_len || changed {
         entry.index_revision = rev;
         save_known_revisions(&path, &known);
     }
@@ -1331,8 +1362,17 @@ pub fn record_known_manifest_revision(server_url: &str, pack: &str, variant: &st
     let mut known = load_known_revisions(&path);
     let entry = known.servers.entry(origin).or_default();
     let prev = entry.manifests.get(&scope).copied().unwrap_or(0);
+    let prev_hist = entry.historical_manifests.get(&scope).copied().unwrap_or(0);
+    let mut changed = false;
     if rev > prev {
-        entry.manifests.insert(scope, rev);
+        entry.manifests.insert(scope.clone(), rev);
+        changed = true;
+    }
+    if rev > prev_hist {
+        entry.historical_manifests.insert(scope, rev);
+        changed = true;
+    }
+    if changed {
         save_known_revisions(&path, &known);
     }
 }

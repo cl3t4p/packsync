@@ -1394,7 +1394,7 @@ def main():
             "--yes", "--passphrase-env", "PACKSYNC_TEST_PASS",
         ])
         assert "desc: Official SMP?[31m Pack" in r_desc.stdout and "\x1b" not in r_desc.stdout, r_desc.stdout
-        assert "rev 2 -> rev 3" in r_desc.stdout, r_desc.stdout
+        assert "rev 5 -> rev 6" in r_desc.stdout, r_desc.stdout
 
         # Stale/jumped revision proposal MUST be blocked under --yes
         jumped_prop = json.loads(json.dumps(desc_prop))

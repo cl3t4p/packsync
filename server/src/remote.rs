@@ -837,6 +837,7 @@ fn verify_bundle_reader<R: Read + Seek>(
     let mut referenced_local_blobs: HashSet<String> = HashSet::new();
     let mut draft_blobs_to_promote: BTreeSet<String> = BTreeSet::new();
     let mut promoted_sizes: HashMap<String, u64> = HashMap::new();
+    let mut hist_revs_cache: HashMap<String, HashMap<String, u64>> = HashMap::new();
 
     for (pack, variant, raw) in manifest_entries {
         let env: SignedEnvelope = serde_json::from_slice(&raw)
@@ -856,6 +857,20 @@ fn verify_bundle_reader<R: Read + Seek>(
                 .join("manifest.json"),
         );
         validate_manifest_payload(&pack, &variant, &payload, old.as_ref(), insecure_dev)?;
+        if !hist_revs_cache.contains_key(&pack) {
+            let hr = crate::versioning::max_historical_variant_revisions_from_dir(data_dir, &pack)?;
+            hist_revs_cache.insert(pack.clone(), hr);
+        }
+        if let Some(&hist_max) = hist_revs_cache.get(&pack).and_then(|m| m.get(&variant))
+            && payload.revision <= hist_max
+        {
+            return Err(format!(
+                "{pack}/{variant}: non-monotonic revision {} (historical max revision is {}; re-export/re-sign at rev {} or higher to avoid client anti-rollback lockout)",
+                payload.revision,
+                hist_max,
+                hist_max + 1
+            ));
+        }
 
         // Ensure every manifest is listed in signed packs/index.json with matching file count & total bytes
         let idx_v = index_payload
@@ -1703,6 +1718,7 @@ pub fn apply_commit_request_with_policy(
     let mut draft_blobs_to_promote: BTreeSet<String> = BTreeSet::new();
     let mut promoted_bytes: u64 = 0;
     let mut seen_variants: HashSet<(String, String)> = HashSet::new();
+    let mut hist_revs_cache: HashMap<String, HashMap<String, u64>> = HashMap::new();
 
     for m in req.manifests {
         if !is_valid_pack_name(&m.pack) || !is_valid_variant_name(&m.variant) {
@@ -1721,6 +1737,22 @@ pub fn apply_commit_request_with_policy(
             &packs_dir.join(&m.pack).join(&m.variant).join("manifest.json"),
         );
         validate_manifest_payload(&m.pack, &m.variant, &payload, old.as_ref(), insecure_dev)?;
+        if !hist_revs_cache.contains_key(&m.pack) {
+            let hr = crate::versioning::max_historical_variant_revisions_from_dir(data_dir, &m.pack)?;
+            hist_revs_cache.insert(m.pack.clone(), hr);
+        }
+        if let Some(&hist_max) = hist_revs_cache.get(&m.pack).and_then(|hm| hm.get(&m.variant))
+            && payload.revision <= hist_max
+        {
+            return Err(format!(
+                "{}/{}: non-monotonic revision {} (historical max revision is {}; re-export/re-sign at rev {} or higher to avoid client anti-rollback lockout)",
+                m.pack,
+                m.variant,
+                payload.revision,
+                hist_max,
+                hist_max + 1
+            ));
+        }
         let idx_v = index_payload
             .packs
             .iter()
@@ -2097,6 +2129,13 @@ fn fetch_remote_index(
         .iter()
         .flat_map(|p| p.variants.keys().map(move |vn| format!("{}/{vn}", p.name)))
         .collect();
+    for p in &idx.packs {
+        for (vn, vi) in &p.variants {
+            if let Some(mrev) = vi.revision {
+                record_known_manifest_revision(server_url, &p.name, vn, mrev);
+            }
+        }
+    }
     record_known_index_state(server_url, idx.revision, &active_scopes);
     Ok(Some(idx))
 }
@@ -2206,10 +2245,47 @@ fn signer_public_keys(signers: &[&HybridKeyPair]) -> Vec<HybridPublicKey> {
 }
 
 #[allow(clippy::too_many_arguments)]
+fn fetch_remote_historical_revisions(
+    agent: &ureq::Agent,
+    server_url: &str,
+    token: &str,
+) -> HashMap<(String, String), u64> {
+    let url = format!("{}/api/admin/status", server_url.trim_end_matches('/'));
+    let Ok(mut resp) = agent
+        .get(&url)
+        .header("Authorization", &format!("Bearer {token}"))
+        .call()
+    else {
+        return HashMap::new();
+    };
+    if resp.status().as_u16() != 200 {
+        return HashMap::new();
+    }
+    let Ok(val) = resp.body_mut().read_json::<Value>() else {
+        return HashMap::new();
+    };
+    let mut out = HashMap::new();
+    if let Some(packs) = val.get("historical_variant_revisions").and_then(Value::as_object) {
+        for (pack, vars) in packs {
+            if let Some(vmap) = vars.as_object() {
+                for (vn, rev_v) in vmap {
+                    if let Some(rev) = rev_v.as_u64()
+                        && rev < u64::MAX - 1000
+                    {
+                        out.insert((pack.clone(), vn.clone()), rev);
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
 fn prepare_offline_release(
     sources: &[PathBuf],
     public_base_url: &str,
     server_url: Option<&str>,
+    token: Option<&str>,
     signers: &[&HybridKeyPair],
     trusted_policy: Option<&TrustPolicy<'_>>,
     client_jar: Option<&Path>,
@@ -2231,6 +2307,10 @@ fn prepare_offline_release(
         fetch_remote_index(&agent, srv, trusted_policy, &fallback_pks, insecure_dev)?
     } else {
         None
+    };
+    let remote_hist_revs = match (validated_server.as_deref(), token) {
+        (Some(srv), Some(tok)) => fetch_remote_historical_revisions(&agent, srv, tok),
+        _ => HashMap::new(),
     };
 
     let mut seen_names = HashSet::new();
@@ -2360,7 +2440,25 @@ fn prepare_offline_release(
             } else {
                 None
             };
-            let next_rev = old_remote.as_ref().map(|m| m.revision + 1).unwrap_or(1);
+            let known_local = validated_server
+                .as_deref()
+                .map(|srv| crate::storage::known_historical_manifest_revision(srv, name, vn))
+                .unwrap_or(0);
+            let server_hist = if old_remote.is_none() {
+                remote_hist_revs
+                    .get(&(name.clone(), vn.clone()))
+                    .copied()
+                    .unwrap_or(0)
+            } else {
+                0
+            };
+            let next_rev = old_remote
+                .as_ref()
+                .map(|m| m.revision)
+                .unwrap_or(0)
+                .max(known_local)
+                .max(server_hist)
+                + 1;
             let (added, updated, removed) = diff_files(old_remote.as_ref(), &entries);
 
             let payload = ManifestPayload {
@@ -2502,6 +2600,7 @@ pub fn run_bundle(opts: BundleOptions<'_>) -> Result<(), String> {
         &opts.sources,
         &opts.public_base_url,
         opts.server_url.as_deref(),
+        opts.token.as_deref(),
         &opts.signers,
         opts.trusted_policy.as_ref().map(OwnedTrustPolicy::as_policy).as_ref(),
         opts.client_jar.as_deref(),
@@ -2670,6 +2769,7 @@ pub fn run_push(opts: PushOptions<'_>) -> Result<(), String> {
         &opts.sources,
         base,
         Some(&server_url),
+        Some(&opts.token),
         &opts.signers,
         opts.trusted_policy.as_ref().map(OwnedTrustPolicy::as_policy).as_ref(),
         None,
@@ -2731,6 +2831,11 @@ pub fn run_push(opts: PushOptions<'_>) -> Result<(), String> {
     });
     upload_results?;
 
+    let pushed_revs: Vec<(String, String, u64)> = prep
+        .manifests
+        .iter()
+        .map(|(pack, variant, _, payload)| (pack.clone(), variant.clone(), payload.revision))
+        .collect();
     let commit = PublishCommitRequest {
         action: "publish".to_string(),
         index_envelope: prep.index_envelope,
@@ -2758,6 +2863,9 @@ pub fn run_push(opts: PushOptions<'_>) -> Result<(), String> {
     let body = resp.body_mut().read_to_string().unwrap_or_default();
     if status != 200 {
         return Err(format!("commit failed (HTTP {status}): {body}"));
+    }
+    for (pack, variant, rev) in pushed_revs {
+        crate::storage::record_known_manifest_revision(&server_url, &pack, &variant, rev);
     }
     println!("PUSH OK: {body}");
     Ok(())

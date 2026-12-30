@@ -1501,8 +1501,12 @@ async fn api_status(
         json!(auth.cfg.key_bindings)
     };
 
+    let auth_st = Arc::clone(&auth);
     let res = tokio::task::spawn_blocking(move || {
         let mut val = build_status_json(&data_dir, &keys, &HashMap::new());
+        let hist_revs = auth_st
+            .with_read_db(versioning::all_historical_variant_revisions)
+            .unwrap_or_default();
         if let Some(obj) = val.as_object_mut() {
             obj.insert("key_bindings".into(), bindings_json);
             let ret = HistoryRetentionPolicy::from_env();
@@ -1510,6 +1514,7 @@ async fn api_status(
             obj.insert("signed_principals_active".into(), json!(signed_principals_active));
             obj.insert("history_keep_last".into(), json!(ret.keep_last));
             obj.insert("history_keep_days".into(), json!(ret.keep_days));
+            obj.insert("historical_variant_revisions".into(), json!(hist_revs));
         }
         val
     })
@@ -1692,6 +1697,7 @@ async fn api_blobs_check(
 
 async fn api_blob_put(
     State(st): State<Arc<AppState>>,
+    Extension((auth, _)): Extension<(Arc<AuthManager>, AuthIdentity)>,
     AxumPath(sha): AxumPath<String>,
     req: Request<Body>,
 ) -> Response {
@@ -1706,10 +1712,32 @@ async fn api_blob_put(
     let _ = fs::set_permissions(&draft_blobs_dir, std::os::unix::fs::PermissionsExt::from_mode(0o700));
 
     let dest = draft_blobs_dir.join(&sha);
-    if tokio::fs::metadata(&pub_dest).await.map(|m| m.is_file()).unwrap_or(false)
-        || tokio::fs::metadata(&dest).await.map(|m| m.is_file()).unwrap_or(false)
     {
-        return (StatusCode::OK, Json(json!({ "sha256": sha, "status": "exists" }))).into_response();
+        let data_dir_chk = st.data_dir.clone();
+        let pub_chk = pub_dest.clone();
+        let dest_chk = dest.clone();
+        let sha_chk = sha.clone();
+        let auth_chk = Arc::clone(&auth);
+        let already_exists = tokio::task::spawn_blocking(move || -> Result<bool, String> {
+            let _pl = PublishLock::acquire(&data_dir_chk)?;
+            if pub_chk.is_file() || dest_chk.is_file() {
+                let _ = auth_chk.with_db(|c| {
+                    versioning::clear_pruned_flag_for_blobs_with_conn(c, &[sha_chk])
+                });
+                Ok(true)
+            } else {
+                Ok(false)
+            }
+        })
+        .await;
+        match already_exists {
+            Ok(Ok(true)) => {
+                return (StatusCode::OK, Json(json!({ "sha256": sha, "status": "exists" }))).into_response();
+            }
+            Ok(Ok(false)) => {}
+            Ok(Err(e)) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, e),
+            Err(_) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, "blob check failed"),
+        }
     }
 
     // Reject early if staging directory + in-flight uploads are already at/over quota
@@ -1763,6 +1791,8 @@ async fn api_blob_put(
     let sha_clear = sha.clone();
     let res = tokio::task::spawn_blocking(move || -> Result<(), (StatusCode, String)> {
         let _keep = streamed;
+        let _pl = PublishLock::acquire(&data_dir_clear)
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
         let _ql = q_lock
             .lock()
             .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "quota lock poisoned".into()))?;
@@ -1787,7 +1817,9 @@ async fn api_blob_put(
                 }
             }
         }
-        versioning::clear_pruned_flag_for_blobs(&data_dir_clear, &[sha_clear]);
+        let _ = auth.with_db(|c| {
+            versioning::clear_pruned_flag_for_blobs_with_conn(c, &[sha_clear])
+        });
         Ok(())
     })
     .await;
@@ -2283,6 +2315,8 @@ async fn api_gc(
                     "ip": client_ip,
                     "dry_run": rep.dry_run,
                     "grace_secs": rep.grace_secs,
+                    "history_keep_last": rep.history_keep_last,
+                    "history_keep_days": rep.history_keep_days,
                     "deleted_count": deleted_n,
                     "freed_bytes": rep.freed_bytes,
                 }),
@@ -2876,8 +2910,13 @@ async fn api_draft_delete(
     Extension((auth, ident)): Extension<(Arc<AuthManager>, AuthIdentity)>,
     AxumPath(name): AxumPath<String>,
 ) -> Response {
+    let data_dir = st.data_dir.clone();
     let name_ev = name.clone();
-    match tokio::task::spawn_blocking(move || auth.with_db(|c| builder::delete_draft(c, &name))).await {
+    match tokio::task::spawn_blocking(move || {
+        let _lock = PublishLock::acquire(&data_dir)?;
+        auth.with_db(|c| builder::delete_draft(c, &name))
+    })
+    .await {
         Ok(Ok(true)) => {
             st.emit_event(
                 "drafts",
@@ -2936,6 +2975,7 @@ struct DraftUploadQuery {
 
 async fn api_draft_upload_file(
     State(st): State<Arc<AppState>>,
+    Extension((auth, _)): Extension<(Arc<AuthManager>, AuthIdentity)>,
     Query(q): Query<DraftUploadQuery>,
     req: Request<Body>,
 ) -> Response {
@@ -2978,6 +3018,8 @@ async fn api_draft_upload_file(
     let q_lock = Arc::clone(&st.draft_quota_lock);
     let res = tokio::task::spawn_blocking(move || -> Result<builder::DraftFile, (StatusCode, String)> {
         let _keep = &streamed;
+        let _pl = PublishLock::acquire(&data_dir)
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
         let _ql = q_lock
             .lock()
             .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "quota lock poisoned".into()))?;
@@ -2994,7 +3036,9 @@ async fn api_draft_upload_file(
         }
         let df = builder::ingest_custom_draft_file_from_path(&data_dir, &q.path, &streamed.file.0, sha256, size)
             .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
-        versioning::clear_pruned_flag_for_blobs(&data_dir, &[df.sha256.clone()]);
+        let _ = auth.with_db(|c| {
+            versioning::clear_pruned_flag_for_blobs_with_conn(c, &[df.sha256.clone()])
+        });
         Ok(df)
     })
     .await;
@@ -3107,8 +3151,8 @@ async fn api_draft_import_mrpack(
                 .filter(|f| f.url.as_deref().map(str::is_empty).unwrap_or(true))
                 .map(|f| f.sha256.clone())
                 .collect();
-            versioning::clear_pruned_flag_for_blobs(&data_dir, &local_shas);
             if let Err(e) = auth.with_db(|c| {
+                let _ = versioning::clear_pruned_flag_for_blobs_with_conn(c, &local_shas);
                 builder::save_draft_with_mode(c, &imported.draft, &user, insecure_dev)
             }) {
                 send_json(json!({ "type": "error", "error": e }));
@@ -3190,9 +3234,11 @@ async fn api_draft_import_mrpack(
             .filter(|f| f.url.as_deref().map(str::is_empty).unwrap_or(true))
             .map(|f| f.sha256.clone())
             .collect();
-        versioning::clear_pruned_flag_for_blobs(&data_dir, &local_shas);
-        auth.with_db(|c| builder::save_draft_with_mode(c, &imported.draft, &user, insecure_dev))
-            .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+        auth.with_db(|c| {
+            let _ = versioning::clear_pruned_flag_for_blobs_with_conn(c, &local_shas);
+            builder::save_draft_with_mode(c, &imported.draft, &user, insecure_dev)
+        })
+        .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
         Ok(imported)
     })
     .await;
@@ -3471,7 +3517,9 @@ fn ensure_seeded_if_needed(auth: &AuthManager, data_dir: &Path) {
     let needs_seed = auth
         .with_read_db(|c| Ok(versioning::has_unseeded_live_packs(c, data_dir)))
         .unwrap_or(false);
-    if needs_seed {
+    if needs_seed
+        && let Ok(_lock) = PublishLock::acquire(data_dir)
+    {
         let _ = auth.with_db(|c| versioning::ensure_live_packs_seeded_with_conn(c, data_dir));
     }
 }
@@ -4363,12 +4411,14 @@ pub fn run_serve(cfg: ServeConfig) -> Result<(), String> {
             let (rev, rows) = search::collect_fts_snapshot(&state.data_dir, &state.snapshot_keys());
             let _ = auth.with_db(|c| search::write_fts_snapshot(c, rev.as_deref(), &rows));
             let seed_dir = state.data_dir.clone();
-            if let Ok(n) = auth.with_db(|c| versioning::ensure_live_packs_seeded_with_conn(c, &seed_dir))
+            if let Ok(_lock) = PublishLock::acquire(&seed_dir)
+                && let Ok(n) = auth.with_db(|c| versioning::ensure_live_packs_seeded_with_conn(c, &seed_dir))
                 && n > 0
             {
                 println!("Seeded {n} live pack(s) into version history");
             }
-        } else if let Ok(n) = versioning::ensure_live_packs_seeded(&state.data_dir)
+        } else if let Ok(_lock) = PublishLock::acquire(&state.data_dir)
+            && let Ok(n) = versioning::ensure_live_packs_seeded(&state.data_dir)
             && n > 0
         {
             println!("Seeded {n} live pack(s) into version history");
