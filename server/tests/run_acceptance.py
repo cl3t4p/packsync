@@ -22,7 +22,7 @@ REPO = Path(__file__).resolve().parents[2]
 SRV = REPO / "server" / "target" / "release" / "packsync-srv"
 JAR = REPO / "packsync.jar"
 CORE_JAR = REPO / "packsync-core.jar"
-BOOT_API_JAR = REPO / "client" / "boot-api" / "build" / "libs" / "boot-api-2.2.0.jar"
+BOOT_API_JAR = max((REPO / "client" / "boot-api" / "build" / "libs").glob("boot-api-*.jar"), key=lambda x: x.stat().st_mtime)
 JAVA21 = Path("/usr/lib/jvm/java-21-openjdk/bin/java")
 PASS = "test-passphrase-1234"
 
@@ -680,7 +680,127 @@ def main():
         idx_path.write_text(orig_idx)
         assert r_idx_bad.returncode != 0 and "SECURITY CHECK FAILED" in (r_idx_bad.stdout + r_idx_bad.stderr), r_idx_bad.stdout + r_idx_bad.stderr
 
-        print("\nALL 17 ACCEPTANCE & SECURITY TEST SUITES PASSED!")
+        # ------------------------------------------------------------------
+        # 18. Per-variant disable_excluded_mods & client user-choice preservation
+        # ------------------------------------------------------------------
+        print("[18] Per-variant disable_excluded_mods & user-choice preservation...")
+        opt_src = tmp / "opt-pack"
+        (opt_src / "mods").mkdir(parents=True)
+        (opt_src / "config").mkdir(parents=True)
+        make_mod_jar(opt_src / "mods/core-1.0.0.jar", "core", "*")
+        make_mod_jar(opt_src / "mods/iris-1.8.0.jar", "iris", "client")
+        make_mod_jar(opt_src / "mods/distanthorizons-2.3.0.jar", "distanthorizons", "client")
+        make_mod_jar(opt_src / "mods/emf-2.0.0.jar", "emf", "client")
+        (opt_src / "config/keep.json").write_text('{"keep":true}\n')
+        (opt_src / "config/drop-me.json").write_text('{"drop":true}\n')
+
+        def write_opt_pack_json(lite_excludes):
+            (opt_src / "pack.json").write_text(json.dumps({
+                "name": "optional-pack",
+                "minecraft": "1.21.1",
+                "loader": "fabric 0.16.10",
+                "include": ["mods", "config"],
+                "clean": ["mods"],
+                "variants": {
+                    "full": {},
+                    "lite": {
+                        "exclude": lite_excludes,
+                        "disable_excluded_mods": True,
+                    },
+                },
+            }, indent=2))
+
+        def publish_opt():
+            run([
+                str(SRV), "publish", str(opt_src),
+                "--data", str(data),
+                "--base-url", base_url,
+                "--key", str(key_b),
+                "--root-keys", str(pinned_root),
+                "--insecure-dev",
+                "--passphrase-env", "PACKSYNC_TEST_PASS",
+            ])
+
+        write_opt_pack_json(["mods/iris-*.jar", "mods/distanthorizons-*.jar", "config/drop-me.json"])
+        publish_opt()
+
+        opt_lite_url = f"{base_url}/packs/optional-pack/lite/manifest.json"
+        opt_game = tmp / "game_opt_lite"
+
+        # 18a. Fresh sync installs excluded mods as .jar.disabled and omits non-mod excluded files
+        r18a = sync_client(opt_lite_url, opt_game, pinned_root)
+        assert "0 failed" in r18a.stdout, r18a.stdout
+        assert (opt_game / "mods/core-1.0.0.jar").is_file()
+        assert (opt_game / "mods/emf-2.0.0.jar").is_file()
+        assert (opt_game / "mods/iris-1.8.0.jar.disabled").is_file()
+        assert not (opt_game / "mods/iris-1.8.0.jar").exists()
+        assert (opt_game / "mods/distanthorizons-2.3.0.jar.disabled").is_file()
+        assert not (opt_game / "mods/distanthorizons-2.3.0.jar").exists()
+        assert (opt_game / "config/keep.json").is_file()
+        assert not (opt_game / "config/drop-me.json").exists()
+        assert not (opt_game / "config/drop-me.json.disabled").exists()
+
+        # 18b. User enables iris (rename .jar.disabled -> .jar); clean:["mods"] keeps iris but deletes unauthorized jar
+        (opt_game / "mods/iris-1.8.0.jar.disabled").rename(opt_game / "mods/iris-1.8.0.jar")
+        (opt_game / "mods/unauthorized-cheat.jar").write_bytes(b"cheat")
+        r18b = sync_client(opt_lite_url, opt_game, pinned_root)
+        assert "0 failed" in r18b.stdout, r18b.stdout
+        assert (opt_game / "mods/iris-1.8.0.jar").is_file(), "user-enabled optional mod must stay enabled!"
+        assert not (opt_game / "mods/iris-1.8.0.jar.disabled").exists(), "must not re-create .disabled duplicate!"
+        assert (opt_game / "mods/distanthorizons-2.3.0.jar.disabled").is_file()
+        assert not (opt_game / "mods/unauthorized-cheat.jar").exists(), "clean must still delete unlisted jars!"
+
+        # 18c. Mod updates: iris-1.8.0 -> iris-1.9.0 (versioned filename) stays enabled; DH in-place update stays disabled
+        (opt_src / "mods/iris-1.8.0.jar").unlink()
+        make_mod_jar(opt_src / "mods/iris-1.9.0.jar", "iris", "client", extra_content="v1.9")
+        make_mod_jar(opt_src / "mods/distanthorizons-2.3.0.jar", "distanthorizons", "client", extra_content="v2.3-hotfix")
+        dh_new_sha = sha256(opt_src / "mods/distanthorizons-2.3.0.jar")
+        publish_opt()
+        r18c = sync_client(opt_lite_url, opt_game, pinned_root)
+        assert "0 failed" in r18c.stdout, r18c.stdout
+        assert not (opt_game / "mods/iris-1.8.0.jar").exists(), "old iris version must be removed!"
+        assert (opt_game / "mods/iris-1.9.0.jar").is_file(), "updated optional mod must inherit user's enabled choice!"
+        assert not (opt_game / "mods/iris-1.9.0.jar.disabled").exists()
+        assert (opt_game / "mods/distanthorizons-2.3.0.jar.disabled").is_file()
+        assert sha256(opt_game / "mods/distanthorizons-2.3.0.jar.disabled") == dh_new_sha
+        assert not (opt_game / "mods/distanthorizons-2.3.0.jar").exists()
+
+        # 18d. User disables iris again -> stays disabled
+        (opt_game / "mods/iris-1.9.0.jar").rename(opt_game / "mods/iris-1.9.0.jar.disabled")
+        r18d = sync_client(opt_lite_url, opt_game, pinned_root)
+        assert "0 failed" in r18d.stdout, r18d.stdout
+        assert (opt_game / "mods/iris-1.9.0.jar.disabled").is_file()
+        assert not (opt_game / "mods/iris-1.9.0.jar").exists()
+
+        # 18e. Admin promotes iris to enabled-by-default & demotes emf to disabled-by-default
+        write_opt_pack_json(["mods/distanthorizons-*.jar", "mods/emf-*.jar", "config/drop-me.json"])
+        publish_opt()
+        r18e = sync_client(opt_lite_url, opt_game, pinned_root)
+        assert "0 failed" in r18e.stdout, r18e.stdout
+        assert (opt_game / "mods/iris-1.9.0.jar").is_file(), "promoted mod must become enabled!"
+        assert not (opt_game / "mods/iris-1.9.0.jar.disabled").exists()
+        assert (opt_game / "mods/emf-2.0.0.jar.disabled").is_file(), "newly excluded mod must become disabled!"
+        assert not (opt_game / "mods/emf-2.0.0.jar").exists()
+
+        # 18f. User enables emf, then admin deletes emf from pack -> removed cleanly
+        (opt_game / "mods/emf-2.0.0.jar.disabled").rename(opt_game / "mods/emf-2.0.0.jar")
+        (opt_src / "mods/emf-2.0.0.jar").unlink()
+        write_opt_pack_json(["mods/distanthorizons-*.jar", "config/drop-me.json"])
+        publish_opt()
+        r18f = sync_client(opt_lite_url, opt_game, pinned_root)
+        assert "0 failed" in r18f.stdout, r18f.stdout
+        assert not (opt_game / "mods/emf-2.0.0.jar").exists()
+        assert not (opt_game / "mods/emf-2.0.0.jar.disabled").exists()
+
+        # 18g. Symlink on enabled sibling of a disabled mod must fail closed
+        outside_file = tmp / "outside_secret.jar"
+        outside_file.write_bytes(b"secret")
+        os.symlink(outside_file, opt_game / "mods/distanthorizons-2.3.0.jar")
+        r18g = sync_client(opt_lite_url, opt_game, pinned_root, check=False)
+        (opt_game / "mods/distanthorizons-2.3.0.jar").unlink()
+        assert r18g.returncode != 0 and "SECURITY CHECK FAILED" in (r18g.stdout + r18g.stderr), r18g.stdout + r18g.stderr
+
+        print("\nALL 18 ACCEPTANCE & SECURITY TEST SUITES PASSED!")
     finally:
         if srv_proc is not None:
             srv_proc.terminate()

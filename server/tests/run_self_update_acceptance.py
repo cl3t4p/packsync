@@ -27,7 +27,7 @@ SRV = max([p for p in (SRV_DEBUG, SRV_RELEASE) if p.is_file()], key=lambda x: x.
 BOOT_JAR = REPO / "build" / "libs" / "packsync.jar"
 CORE_JAR = REPO / "build" / "libs" / "packsync-core.jar"
 MIGRATOR_JAR = REPO / "build" / "libs" / "packsync-migrator.jar"
-BOOT_API_JAR = REPO / "client" / "boot-api" / "build" / "libs" / "boot-api-2.2.0.jar"
+BOOT_API_JAR = max((REPO / "client" / "boot-api" / "build" / "libs").glob("boot-api-*.jar"), key=lambda x: x.stat().st_mtime)
 JAVA = shutil.which("java") or "java"
 JAVAC = shutil.which("javac") or "javac"
 PASS = "test-passphrase-selfupdate"

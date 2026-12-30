@@ -516,7 +516,7 @@ async function inspectVariant(pack, variant) {
       <tbody>
         ${data.manifest.files.map(f => `
           <tr>
-            <td><code>${esc(f.path)}</code></td>
+            <td><code>${esc(f.path)}</code>${f.disabled ? ' <span class="pill warn">disabled by default</span>' : ''}</td>
             <td>${fmtBytes(f.size)}</td>
             <td><code>${esc(f.sha256.slice(0, 16))}…</code></td>
           </tr>
@@ -1561,8 +1561,14 @@ function globMatchesPath(pattern, relPath) {
   try { return globToRegExp(p).test(target); } catch { return false; }
 }
 
+function isModJarPath(p) {
+  const l = String(p || '').toLowerCase();
+  return l.startsWith('mods/') && l.endsWith('.jar');
+}
+
 function resolveDraftVariantFiles(draft, vn) {
   if (!draft || !draft.variants || !draft.variants[vn]) return new Map();
+  const disableExcludedMods = Boolean(draft.variants[vn].disable_excluded_mods);
   const chain = [];
   const seen = new Set();
   let cur = vn;
@@ -1573,19 +1579,23 @@ function resolveDraftVariantFiles(draft, vn) {
   }
   const map = new Map();
   for (const f of (draft.files || [])) {
-    map.set(f.path.toLowerCase(), f);
+    map.set(f.path.toLowerCase(), { ...f, disabled: false });
   }
   for (const v of chain) {
     const excludes = v.exclude || [];
     if (excludes.length) {
       for (const [k, f] of Array.from(map.entries())) {
         if (excludes.some(pat => globMatchesPath(pat, f.path))) {
-          map.delete(k);
+          if (disableExcludedMods && isModJarPath(f.path)) {
+            map.set(k, { ...f, disabled: true });
+          } else {
+            map.delete(k);
+          }
         }
       }
     }
     for (const ov of (v.overlays || [])) {
-      map.set(ov.path.toLowerCase(), ov);
+      map.set(ov.path.toLowerCase(), { ...ov, disabled: false });
     }
   }
   return map;
@@ -1605,8 +1615,15 @@ function computeFileListDiff(oldFiles, newFiles) {
     const of = oldMap.get(k);
     if (!of) {
       rawAdded.push(nf);
-    } else if ((of.sha256 || '') !== (nf.sha256 || '')) {
-      updated.push({ path: nf.path, oldSize: of.size || 0, newSize: nf.size || 0, file: nf });
+    } else if ((of.sha256 || '') !== (nf.sha256 || '') || Boolean(of.disabled) !== Boolean(nf.disabled)) {
+      updated.push({
+        path: nf.path,
+        oldSize: of.size || 0,
+        newSize: nf.size || 0,
+        oldDisabled: Boolean(of.disabled),
+        newDisabled: Boolean(nf.disabled),
+        file: nf,
+      });
     }
   }
   for (const [k, of] of oldMap.entries()) {
@@ -1744,13 +1761,16 @@ function computeDraftDiff(baseline, current) {
     const vdiff = computeFileListDiff(Array.from(oldMap.values()), Array.from(newMap.values()));
     const oldExt = hadVar ? (base.variants[vn].extends || '') : '';
     const newExt = hasVar ? (current.variants[vn].extends || '') : '';
-    const changed = !hadVar || !hasVar || oldExt !== newExt ||
+    const oldDisEx = hadVar ? Boolean(base.variants[vn].disable_excluded_mods) : false;
+    const newDisEx = hasVar ? Boolean(current.variants[vn].disable_excluded_mods) : false;
+    const changed = !hadVar || !hasVar || oldExt !== newExt || oldDisEx !== newDisEx ||
       vdiff.added.length || vdiff.replaced.length || vdiff.updated.length || vdiff.removed.length;
     if (changed) {
       variantDiffs.push({
         name: vn,
         status: !hadVar ? 'added' : (!hasVar ? 'removed' : 'modified'),
         extendsChanged: hadVar && hasVar && oldExt !== newExt ? { from: oldExt || '(none)', to: newExt || '(none)' } : null,
+        disableExcludedChanged: hadVar && hasVar && oldDisEx !== newDisEx ? { from: oldDisEx, to: newDisEx } : null,
         diff: vdiff,
       });
     }
@@ -1776,10 +1796,17 @@ function renderRichFileDiffList(diff, emptyMsg = 'No file changes') {
     }
   }
   for (const x of diff.added) {
-    items.push(`<div class="diff-add">+ ${esc(x.path)}${x.size ? ` <span class="muted">(${fmtBytes(x.size)})</span>` : ''}</div>`);
+    const disBadge = x.disabled ? ' <span class="pill warn">disabled by default</span>' : '';
+    items.push(`<div class="diff-add">+ ${esc(x.path)}${x.size ? ` <span class="muted">(${fmtBytes(x.size)})</span>` : ''}${disBadge}</div>`);
   }
   for (const x of diff.updated) {
-    items.push(`<div class="diff-upd">~ ${esc(x.path)} <span class="muted">(${fmtBytes(x.oldSize)} &rarr; ${fmtBytes(x.newSize)})</span></div>`);
+    const stateNote = x.oldDisabled !== x.newDisabled
+      ? ` <span class="pill warn">${x.newDisabled ? 'enabled &rarr; disabled by default' : 'disabled &rarr; enabled by default'}</span>`
+      : '';
+    const sizeNote = x.oldSize !== x.newSize || !stateNote
+      ? ` <span class="muted">(${fmtBytes(x.oldSize)} &rarr; ${fmtBytes(x.newSize)})</span>`
+      : '';
+    items.push(`<div class="diff-upd">~ ${esc(x.path)}${sizeNote}${stateNote}</div>`);
   }
   for (const x of diff.removed) {
     items.push(`<div class="diff-rem">- ${esc(x.path)}${x.size ? ` <span class="muted">(${fmtBytes(x.size)})</span>` : ''}</div>`);
@@ -1889,6 +1916,7 @@ function renderDraftDiff() {
                     <b>${esc(vd.name)}</b>
                     ${vd.status === 'added' ? ' <span class="pill ok">NEW VARIANT</span>' : (vd.status === 'removed' ? ' <span class="pill err">REMOVED VARIANT</span>' : '')}
                     ${vd.extendsChanged ? ` <span class="muted">extends: <span class="diff-old">${esc(vd.extendsChanged.from)}</span> &rarr; <span class="diff-new">${esc(vd.extendsChanged.to)}</span></span>` : ''}
+                    ${vd.disableExcludedChanged ? ` <span class="pill warn">keep excluded as .disabled: ${vd.disableExcludedChanged.to ? 'ON' : 'OFF'}</span>` : ''}
                   </span>
                   <span>${renderRichDiffSummaryBadges(vd.diff)}</span>
                 </div>
@@ -1923,7 +1951,7 @@ function emptyDraft(name = 'new-pack') {
     clean: ['mods'],
     expires_days: null,
     files: [],
-    variants: { full: { extends: null, exclude: [], overlays: [], clean: null } },
+    variants: { full: { extends: null, exclude: [], overlays: [], clean: null, disable_excluded_mods: false } },
   };
 }
 
@@ -1973,7 +2001,7 @@ async function loadDraft(name) {
   try {
     DRAFT = await api('/api/admin/drafts/' + encodeURIComponent(name));
     if (!DRAFT.variants || !Object.keys(DRAFT.variants).length) {
-      DRAFT.variants = { full: { extends: null, exclude: [], overlays: [], clean: null } };
+      DRAFT.variants = { full: { extends: null, exclude: [], overlays: [], clean: null, disable_excluded_mods: false } };
     }
     SAVED_DRAFT_SNAPSHOT = cloneDraft(DRAFT);
     DIFF_COMPARE_MODE = 'auto';
@@ -2168,7 +2196,7 @@ async function importMrpackFile(input) {
     const prevSame = (DRAFT && res.draft && DRAFT.name === res.draft.name) ? cloneDraft(DRAFT) : null;
     DRAFT = res.draft;
     if (!DRAFT.variants || !Object.keys(DRAFT.variants).length) {
-      DRAFT.variants = { full: { extends: null, exclude: [], overlays: [], clean: null } };
+      DRAFT.variants = { full: { extends: null, exclude: [], overlays: [], clean: null, disable_excluded_mods: false } };
     }
     SAVED_DRAFT_SNAPSHOT = prevSame || cloneDraft(DRAFT);
     DIFF_COMPARE_MODE = 'auto';
@@ -2479,11 +2507,17 @@ function renderVariantChips(vn) {
     return true;
   });
 
+  const disEx = Boolean(v.disable_excluded_mods);
   if (meta) {
-    const exCount = baseFiles.filter(f => exSet.has(f.path.toLowerCase())).length;
+    const exFiles = baseFiles.filter(f => exSet.has(f.path.toLowerCase()));
+    const exCount = exFiles.length;
+    const disModCount = disEx ? exFiles.filter(f => isModJarPath(f.path)).length : 0;
+    const suffix = disEx && disModCount
+      ? `${disModCount} disabled by default` + (exCount > disModCount ? `, ${exCount - disModCount} excluded` : '')
+      : `${exCount} excluded`;
     meta.textContent = (st.q || st.excludedOnly || st.clientOnly)
-      ? `Showing ${filtered.length} of ${baseFiles.length} (${exCount} excluded)`
-      : `${baseFiles.length} files (${exCount} excluded)`;
+      ? `Showing ${filtered.length} of ${baseFiles.length} (${suffix})`
+      : `${baseFiles.length} files (${suffix})`;
   }
 
   if (!filtered.length) {
@@ -2493,7 +2527,12 @@ function renderVariantChips(vn) {
 
   box.innerHTML = filtered.map(f => {
     const isEx = exSet.has(f.path.toLowerCase());
-    return `<button type="button" class="mod-toggle ${isEx ? 'excluded' : ''}" data-action="toggle-variant-exclude" data-variant="${esc(vn)}" data-path="${esc(f.path)}">${esc(f.path)}</button>`;
+    const asDisabled = isEx && disEx && isModJarPath(f.path);
+    const cls = asDisabled ? 'disabled-default' : (isEx ? 'excluded' : '');
+    const title = asDisabled
+      ? 'Excluded mod — downloaded as .disabled so players can enable it'
+      : (isEx ? 'Excluded from this variant' : 'Included and enabled in this variant');
+    return `<button type="button" class="mod-toggle ${cls}" title="${esc(title)}" data-action="toggle-variant-exclude" data-variant="${esc(vn)}" data-path="${esc(f.path)}">${esc(f.path)}${asDisabled ? '.disabled' : ''}</button>`;
   }).join('');
 }
 
@@ -2550,6 +2589,10 @@ function renderDraftVariants() {
                 ${otherVars.map(o => `<option value="${esc(o)}" ${v.extends === o ? 'selected' : ''}>${esc(o)}</option>`).join('')}
               </select>
             </label>
+            <label class="variant-opt-check" title="Download excluded mods (mods/*.jar) as .jar.disabled instead of omitting them, so players can enable optional mods individually and packsync preserves their choice">
+              <input type="checkbox" data-change="toggle-variant-disable-excluded" data-variant="${esc(vn)}" ${v.disable_excluded_mods ? 'checked' : ''}>
+              <span>Keep excluded mods as <code>.disabled</code></span>
+            </label>
           </div>
           ${vnames.length > 1 ? `<button class="btn sm danger" data-action="remove-draft-variant" data-variant="${esc(vn)}">Remove Variant</button>` : ''}
         </div>
@@ -2560,7 +2603,9 @@ function renderDraftVariants() {
           <button type="button" class="btn sm filter-pill ${st.clientOnly ? 'active' : ''}" data-action="toggle-variant-filter" data-variant="${esc(vn)}" data-filter="client">Client-only</button>
           <span id="vmeta-${esc(vn)}" class="muted"></span>
         </div>
-        <div class="muted" style="font-size:0.8rem">Click a file below to toggle exclusion from <b>${esc(vn)}</b>:</div>
+        <div class="muted" style="font-size:0.8rem">${v.disable_excluded_mods
+          ? `Click a file below to toggle it for <b>${esc(vn)}</b> (excluded <code>mods/*.jar</code> are downloaded as <code>.disabled</code> and players can re-enable them):`
+          : `Click a file below to toggle exclusion from <b>${esc(vn)}</b>:`}</div>
         <div id="vchips-${esc(vn)}" class="chip-wrap variant-chips"></div>
         <div class="row-inline" style="margin-top:0.5rem">
           <input id="glob-${esc(vn)}" type="text" placeholder="Add exclude glob (e.g. shaderpacks/**)" style="width:270px">
@@ -2595,7 +2640,7 @@ function addDraftVariant() {
     return;
   }
   if (DRAFT.variants[vn]) { toast('Variant already exists', 'err'); return; }
-  DRAFT.variants[vn] = { extends: null, exclude: [], overlays: [], clean: null };
+  DRAFT.variants[vn] = { extends: null, exclude: [], overlays: [], clean: null, disable_excluded_mods: false };
   inp.value = '';
   renderDraftVariants();
   renderDraftDiff();
@@ -2609,6 +2654,12 @@ function removeDraftVariant(vn) {
 
 function setVariantExtends(vn, val) {
   DRAFT.variants[vn].extends = val || null;
+  renderDraftDiff();
+}
+
+function setVariantDisableExcluded(vn, checked) {
+  DRAFT.variants[vn].disable_excluded_mods = Boolean(checked);
+  renderDraftVariants();
   renderDraftDiff();
 }
 
@@ -3793,6 +3844,7 @@ document.addEventListener('change', (e) => {
   if (el.id === 'mrpackImportInput') { importMrpackFile(el); return; }
   const act = el.dataset && el.dataset.change;
   if (act === 'set-variant-extends') setVariantExtends(el.dataset.variant, el.value);
+  else if (act === 'toggle-variant-disable-excluded') setVariantDisableExcluded(el.dataset.variant, el.checked);
   else if (act === 'upload-variant-overlay') uploadVariantOverlay(el.dataset.variant, el);
   else if (act === 'mr-version-preview') updateMrModalVersionPreview();
   else if (act === 'mr-dep-toggle') updateMrAddButtonLabel();

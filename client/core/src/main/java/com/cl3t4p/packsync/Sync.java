@@ -73,7 +73,15 @@ public final class Sync {
         String sha256;
         long size;
         URI url;
+        boolean disabled;
+        Path enabledTarget;
+        Path disabledTarget;
         Path target;
+        boolean targetDisabled;
+
+        String targetRelPath() {
+            return targetDisabled ? path + DISABLED_SUFFIX : path;
+        }
     }
 
     private static final class LocalState {
@@ -85,10 +93,13 @@ public final class Sync {
     private static final int ATTEMPTS = 3;
     private static final int MANIFEST_SECONDS = 120, FILE_SECONDS = 1800;
     private static final String STATE_DIR = ".packsync";
+    private static final String DISABLED_SUFFIX = ".disabled";
+    private static final Pattern MOD_STEM_SUFFIX_RE = Pattern.compile(
+            "(?i)([-_+.\\s]+(fabric|neoforge|forge|quilt|mc\\d[\\d.]*|v?\\d[\\d.+a-z-]*))+$");
     private static final Set<String> MANIFEST_KEYS = Set.of(
             "schema", "pack", "variant", "revision", "generated", "expires", "files", "clean",
             "min_keys_revision", "min_client_revision");
-    private static final Set<String> FILE_KEYS = Set.of("path", "sha256", "size", "url");
+    private static final Set<String> FILE_KEYS = Set.of("path", "sha256", "size", "url", "disabled");
     private static final Pattern PACK_NAME_RE = Pattern.compile("^[a-z0-9]([a-z0-9._-]{0,62}[a-z0-9_-])?$");
     private static final Pattern VARIANT_NAME_RE = Pattern.compile("^[a-z0-9][a-z0-9_-]{0,63}$");
     private static final Pattern MANIFEST_URL_SCOPE_RE =
@@ -260,6 +271,9 @@ public final class Sync {
         Map<String, Map<String, Object>> oldState = state.files;
         Map<String, Map<String, Object>> newState = new ConcurrentHashMap<>();
 
+        // 0. resolve effective enabled/.disabled targets, preserving user choices on optional entries
+        resolveTargets(entries, oldState);
+
         // 1. find what is missing or outdated
         listener.status("Checking files...");
         List<Entry> todo = new ArrayList<>();
@@ -316,25 +330,49 @@ public final class Sync {
         Map<String, Entry> listed = new HashMap<>();
         Set<Path> listedPaths = new HashSet<>();
         for (Entry e : entries) {
-            listed.put(e.path.toLowerCase(Locale.ROOT), e);
+            listed.put(e.targetRelPath().toLowerCase(Locale.ROOT), e);
             listedPaths.add(e.target);
         }
         Set<Path> remove = new LinkedHashSet<>();
-        for (String old : oldState.keySet()) {
+        // remove inactive enabled/.disabled sibling files for current manifest entries
+        for (Entry e : entries) {
+            Path inactive = null;
+            if (e.disabled) {
+                inactive = e.targetDisabled ? e.enabledTarget : e.disabledTarget;
+            } else {
+                Map<String, Object> prev = oldState.get(e.path);
+                if (prev != null && (Boolean.TRUE.equals(prev.get("disabled"))
+                        || Boolean.TRUE.equals(prev.get("manifestDisabled")))) {
+                    inactive = safeDisabledSibling(e.path);
+                }
+            }
+            if (inactive != null) {
+                String inactiveRel = e.targetDisabled ? e.path : (e.path + DISABLED_SUFFIX);
+                maybeQueueRemoval(inactiveRel, inactive, listed, listedPaths, remove);
+            }
+        }
+        for (Map.Entry<String, Map<String, Object>> oldEntry : oldState.entrySet()) {
+            String old = oldEntry.getKey();
+            Map<String, Object> oldMeta = oldEntry.getValue();
             try {
-                Path p = resolveSafe(old);
-                if (listedPaths.contains(p) || !Files.exists(p, LinkOption.NOFOLLOW_LINKS)) continue;
-                assertNotSelfJar(p);
-                assertNoSymlinkUnderRoot(root, p);
-                if (Files.isDirectory(p, LinkOption.NOFOLLOW_LINKS)) continue; // no longer the file we installed
-                // renamed from a.jar to A.jar, where the file system sees both as the same file
-                Entry e = listed.get(old.toLowerCase(Locale.ROOT));
-                if (e != null && Files.exists(e.target, LinkOption.NOFOLLOW_LINKS) && Files.isSameFile(p, e.target)) continue;
-                remove.add(p);
+                maybeQueueRemoval(old, resolveSafe(old), listed, listedPaths, remove);
             } catch (SecurityViolationException ex) {
                 throw ex;
             } catch (IOException | IllegalArgumentException ex) {
                 Log.warn("Could not remove " + old + ": " + ex.getMessage());
+            }
+            if (oldMeta != null && (Boolean.TRUE.equals(oldMeta.get("disabled"))
+                    || Boolean.TRUE.equals(oldMeta.get("manifestDisabled")))) {
+                Path oldDis = safeDisabledSibling(old);
+                if (oldDis != null) {
+                    try {
+                        maybeQueueRemoval(old + DISABLED_SUFFIX, oldDis, listed, listedPaths, remove);
+                    } catch (SecurityViolationException ex) {
+                        throw ex;
+                    } catch (IOException | IllegalArgumentException ex) {
+                        Log.warn("Could not remove " + old + DISABLED_SUFFIX + ": " + ex.getMessage());
+                    }
+                }
             }
         }
         // optional strict folders: drop any jar not in the manifest
@@ -355,7 +393,7 @@ public final class Sync {
                 update.apply(() -> {
                     for (Entry e : todo)
                         newState.put(e.path, stateEntry(e.sha256, Files.size(e.target),
-                                Files.getLastModifiedTime(e.target).toMillis()));
+                                Files.getLastModifiedTime(e.target).toMillis(), e.targetDisabled, e.disabled));
                     saveState(newState, state.revisions);
                 });
             } catch (SecurityViolationException ex) {
@@ -473,14 +511,37 @@ public final class Sync {
             if (!(szObj instanceof Long sn) || sn < 0L)
                 throw new IOException("Invalid manifest: missing or invalid \"size\" for " + e.path);
             e.size = sn;
+            Object disObj = m.get("disabled");
+            if (disObj != null) {
+                if (!(disObj instanceof Boolean b)) {
+                    throw new IOException("Invalid manifest: \"disabled\" for " + e.path + " must be a boolean");
+                }
+                e.disabled = b;
+            }
             try {
-                e.target = resolveSafe(e.path);
+                e.enabledTarget = resolveSafe(e.path);
             } catch (IllegalArgumentException ex) {
                 throw new SecurityViolationException("Invalid manifest: " + ex.getMessage(), ex);
             }
-            assertNotSelfJar(e.target);
+            assertNotSelfJar(e.enabledTarget);
+            e.target = e.enabledTarget;
             if (!seen.add(e.path.toLowerCase(Locale.ROOT)))
                 throw new IOException("Invalid manifest: duplicate path " + e.path);
+            if (e.disabled) {
+                if (e.path.toLowerCase(Locale.ROOT).endsWith(DISABLED_SUFFIX)) {
+                    throw new IOException("Invalid manifest: disabled entry must not already end with .disabled: " + e.path);
+                }
+                String disRel = e.path + DISABLED_SUFFIX;
+                try {
+                    e.disabledTarget = resolveSafe(disRel);
+                } catch (IllegalArgumentException ex) {
+                    throw new SecurityViolationException("Invalid manifest: " + ex.getMessage(), ex);
+                }
+                assertNotSelfJar(e.disabledTarget);
+                if (!seen.add(disRel.toLowerCase(Locale.ROOT))) {
+                    throw new IOException("Invalid manifest: disabled path collides with another entry: " + disRel);
+                }
+            }
             try {
                 String url = m.get("url") != null ? requireString(m, "url", where + " (" + e.path + ")") : null;
                 e.url = url != null
@@ -499,11 +560,8 @@ public final class Sync {
             out.add(e);
         }
         for (Entry e : out) {
-            String p = e.path.toLowerCase(Locale.ROOT);
-            for (int i = p.lastIndexOf('/'); i > 0; i = p.lastIndexOf('/', i - 1)) {
-                if (seen.contains(p.substring(0, i)))
-                    throw new IOException("Invalid manifest: " + e.path.substring(0, i) + " is both a file and a folder");
-            }
+            checkPrefixCollision(e.path, seen);
+            if (e.disabled) checkPrefixCollision(e.path + DISABLED_SUFFIX, seen);
         }
         if (!unknown.isEmpty()) Log.warn("Ignoring unknown manifest keys (misspelled?): " + String.join(", ", unknown));
         return out;
@@ -540,6 +598,137 @@ public final class Sync {
         }
     }
 
+    private static void checkPrefixCollision(String relPath, Set<String> seen) throws IOException {
+        String p = relPath.toLowerCase(Locale.ROOT);
+        for (int i = p.lastIndexOf('/'); i > 0; i = p.lastIndexOf('/', i - 1)) {
+            if (seen.contains(p.substring(0, i))) {
+                throw new IOException("Invalid manifest: " + relPath.substring(0, i) + " is both a file and a folder");
+            }
+        }
+    }
+
+    /** Normalized `(dir, stem, ext)` key for matching versioned mod replacements (e.g. iris-1.7.0.jar -> iris-1.7.5.jar). */
+    static String normalizedStemKey(String relPath) {
+        String s = relPath == null ? "" : relPath;
+        int slash = s.lastIndexOf('/');
+        String dir = slash >= 0 ? s.substring(0, slash + 1).toLowerCase(Locale.ROOT) : "";
+        String name = slash >= 0 ? s.substring(slash + 1) : s;
+        int dot = name.lastIndexOf('.');
+        String base = dot > 0 ? name.substring(0, dot) : name;
+        String ext = dot > 0 ? name.substring(dot).toLowerCase(Locale.ROOT) : "";
+        String stem = MOD_STEM_SUFFIX_RE.matcher(base.toLowerCase(Locale.ROOT)).replaceFirst("");
+        stem = stem.replaceAll("[-_+.\\s]+$", "");
+        if (stem.isEmpty()) stem = base.toLowerCase(Locale.ROOT);
+        return dir + "\0" + stem + "\0" + ext;
+    }
+
+    private Path safeDisabledSibling(String relPath) {
+        if (relPath == null || relPath.toLowerCase(Locale.ROOT).endsWith(DISABLED_SUFFIX)) return null;
+        try {
+            return resolveSafe(relPath + DISABLED_SUFFIX);
+        } catch (IllegalArgumentException ex) {
+            return null;
+        }
+    }
+
+    private void maybeQueueRemoval(String relPath, Path p, Map<String, Entry> listed,
+                                   Set<Path> listedPaths, Set<Path> remove) throws IOException {
+        if (listedPaths.contains(p) || !Files.exists(p, LinkOption.NOFOLLOW_LINKS)) return;
+        assertNotSelfJar(p);
+        assertNoSymlinkUnderRoot(root, p);
+        if (Files.isDirectory(p, LinkOption.NOFOLLOW_LINKS)) return;
+        Entry e = listed.get(relPath.toLowerCase(Locale.ROOT));
+        if (e != null && Files.exists(e.target, LinkOption.NOFOLLOW_LINKS) && Files.isSameFile(p, e.target)) return;
+        remove.add(p);
+    }
+
+    /**
+     * Resolves each entry's effective on-disk target (`<path>` vs `<path>.disabled`), respecting
+     * user toggles on optional (`disabled: true`) entries across launches and mod version updates.
+     */
+    private void resolveTargets(List<Entry> entries, Map<String, Map<String, Object>> oldState) throws IOException {
+        Set<String> newPathsLower = new HashSet<>();
+        Map<String, Integer> addedOptionalStemCount = new HashMap<>();
+        for (Entry e : entries) {
+            newPathsLower.add(e.path.toLowerCase(Locale.ROOT));
+            if (e.disabled && !oldState.containsKey(e.path)) {
+                String sk = normalizedStemKey(e.path);
+                addedOptionalStemCount.merge(sk, 1, Integer::sum);
+            }
+        }
+
+        // Detect live user-enabled optional mods being replaced by a new versioned filename
+        Map<String, Integer> removedOptionalStemCount = new HashMap<>();
+        Map<String, Boolean> removedOptionalUserEnabled = new HashMap<>();
+        for (Map.Entry<String, Map<String, Object>> oe : oldState.entrySet()) {
+            String oldPath = oe.getKey();
+            Map<String, Object> oldMeta = oe.getValue();
+            if (oldMeta == null || !Boolean.TRUE.equals(oldMeta.get("manifestDisabled"))) continue;
+            if (newPathsLower.contains(oldPath.toLowerCase(Locale.ROOT))) continue;
+            Path oldEnabled;
+            Path oldDisabled;
+            try {
+                oldEnabled = resolveSafe(oldPath);
+                oldDisabled = safeDisabledSibling(oldPath);
+            } catch (IllegalArgumentException ex) {
+                continue;
+            }
+            if (oldDisabled == null) continue;
+            assertNoSymlinkUnderRoot(root, oldEnabled);
+            assertNoSymlinkUnderRoot(root, oldDisabled);
+            boolean enExists = Files.isRegularFile(oldEnabled, LinkOption.NOFOLLOW_LINKS);
+            boolean disExists = Files.isRegularFile(oldDisabled, LinkOption.NOFOLLOW_LINKS);
+            boolean wasDis = Boolean.TRUE.equals(oldMeta.get("disabled"));
+            boolean liveEnabled = (enExists && !disExists) || (enExists && disExists && !wasDis);
+            String sk = normalizedStemKey(oldPath);
+            removedOptionalStemCount.merge(sk, 1, Integer::sum);
+            if (liveEnabled) {
+                removedOptionalUserEnabled.put(sk, Boolean.TRUE);
+            }
+        }
+
+        for (Entry e : entries) {
+            if (!e.disabled) {
+                e.targetDisabled = false;
+                e.target = e.enabledTarget;
+                continue;
+            }
+            assertNoSymlinkUnderRoot(root, e.enabledTarget);
+            assertNoSymlinkUnderRoot(root, e.disabledTarget);
+            boolean enExists = Files.isRegularFile(e.enabledTarget, LinkOption.NOFOLLOW_LINKS);
+            boolean disExists = Files.isRegularFile(e.disabledTarget, LinkOption.NOFOLLOW_LINKS);
+            Map<String, Object> oldMeta = oldState.get(e.path);
+            boolean wasOptional = oldMeta != null && Boolean.TRUE.equals(oldMeta.get("manifestDisabled"));
+            boolean wasDis = oldMeta == null || Boolean.TRUE.equals(oldMeta.get("disabled"));
+
+            if (wasOptional) {
+                if (enExists && !disExists) {
+                    e.targetDisabled = false;
+                } else if (disExists && !enExists) {
+                    e.targetDisabled = true;
+                } else if (enExists && disExists) {
+                    e.targetDisabled = wasDis;
+                } else {
+                    e.targetDisabled = true;
+                }
+            } else if (oldMeta == null) {
+                String sk = normalizedStemKey(e.path);
+                if (Boolean.TRUE.equals(removedOptionalUserEnabled.get(sk))
+                        && removedOptionalStemCount.getOrDefault(sk, 0) == 1
+                        && addedOptionalStemCount.getOrDefault(sk, 0) == 1) {
+                    e.targetDisabled = false;
+                    Log.info("Preserving enabled choice for updated optional mod " + e.path);
+                } else {
+                    e.targetDisabled = true;
+                }
+            } else {
+                // Previously installed as a required/enabled entry; now disabled by default in manifest
+                e.targetDisabled = true;
+            }
+            e.target = e.targetDisabled ? e.disabledTarget : e.enabledTarget;
+        }
+    }
+
     private boolean isUpToDate(Entry e, Map<String, Object> cached, Map<String, Map<String, Object>> newState)
             throws SecurityViolationException {
         try {
@@ -550,20 +739,64 @@ public final class Sync {
             long mtime = Files.getLastModifiedTime(e.target).toMillis();
             if (cached != null && e.sha256.equals(cached.get("sha256"))
                     && Long.valueOf(size).equals(cached.get("size"))
-                    && Long.valueOf(mtime).equals(cached.get("mtime"))) {
+                    && Long.valueOf(mtime).equals(cached.get("mtime"))
+                    && e.targetDisabled == Boolean.TRUE.equals(cached.get("disabled"))
+                    && e.disabled == Boolean.TRUE.equals(cached.get("manifestDisabled"))) {
                 newState.put(e.path, cached);
                 return true;
             }
             if (sha256(e.target).equals(e.sha256)) {
-                newState.put(e.path, stateEntry(e.sha256, size, mtime));
+                newState.put(e.path, stateEntry(e.sha256, size, mtime, e.targetDisabled, e.disabled));
                 return true;
             }
         } catch (SecurityViolationException ex) {
             throw ex;
         } catch (IOException ex) {
-            Log.warn("Could not check " + e.path + ": " + ex.getMessage());
+            Log.warn("Could not check " + e.targetRelPath() + ": " + ex.getMessage());
         }
         return false;
+    }
+
+    /** Copies an already-present sibling (`<path>` <-> `<path>.disabled`) into staging if its SHA-256 matches. */
+    private boolean tryStageFromLocalSibling(Entry e, Path staged, Path part) throws IOException {
+        Path sibling = e.targetDisabled
+                ? e.enabledTarget
+                : (e.disabledTarget != null ? e.disabledTarget : safeDisabledSibling(e.path));
+        if (sibling == null) return false;
+        assertNoSymlinkUnderRoot(root, sibling);
+        if (!Files.isRegularFile(sibling, LinkOption.NOFOLLOW_LINKS)) return false;
+        if (Files.size(sibling) != e.size) return false;
+        try {
+            MessageDigest md = MessageDigest.getInstance("SHA-256");
+            long written = 0L;
+            try (InputStream in = Files.newInputStream(sibling);
+                 FileChannel ch = FileChannel.open(part,
+                         StandardOpenOption.CREATE, StandardOpenOption.WRITE, StandardOpenOption.TRUNCATE_EXISTING)) {
+                byte[] buf = new byte[64 * 1024];
+                int n;
+                while ((n = in.read(buf)) > 0) {
+                    written += n;
+                    if (written > e.size) {
+                        Files.deleteIfExists(part);
+                        return false;
+                    }
+                    md.update(buf, 0, n);
+                    ByteBuffer bb = ByteBuffer.wrap(buf, 0, n);
+                    while (bb.hasRemaining()) ch.write(bb);
+                }
+                ch.force(true);
+            }
+            String got = HexFormat.of().formatHex(md.digest());
+            if (written == e.size && got.equals(e.sha256)) {
+                Update.move(part, staged);
+                Log.info("Reused local file for " + e.targetRelPath());
+                return true;
+            }
+            Files.deleteIfExists(part);
+            return false;
+        } catch (NoSuchAlgorithmException ex) {
+            throw new IllegalStateException(ex);
+        }
     }
 
     /** Downloads into staging with strict size enforcement + fsync + SHA-256 verification. */
@@ -581,6 +814,9 @@ public final class Sync {
                 assertNoSymlinkUnderRoot(root, part);
                 if (Files.isRegularFile(staged, LinkOption.NOFOLLOW_LINKS)
                         && Files.size(staged) == e.size && sha256(staged).equals(e.sha256)) {
+                    return null;
+                }
+                if (tryStageFromLocalSibling(e, staged, part)) {
                     return null;
                 }
                 MessageDigest md = MessageDigest.getInstance("SHA-256");
@@ -614,7 +850,7 @@ public final class Sync {
                     throw new IOException("SHA-256 mismatch (expected " + e.sha256 + ", got " + got + ")");
                 }
                 Update.move(part, staged);
-                Log.info("Downloaded " + e.path);
+                Log.info("Downloaded " + e.targetRelPath());
                 return null;
             } catch (SecurityViolationException ex) {
                 try { Files.deleteIfExists(part); } catch (IOException ignored) { }
@@ -797,11 +1033,14 @@ public final class Sync {
         }
     }
 
-    private static Map<String, Object> stateEntry(String sha, long size, long mtime) {
+    private static Map<String, Object> stateEntry(
+            String sha, long size, long mtime, boolean disabled, boolean manifestDisabled) {
         Map<String, Object> m = new LinkedHashMap<>();
         m.put("sha256", sha);
         m.put("size", size);
         m.put("mtime", mtime);
+        if (disabled) m.put("disabled", true);
+        if (manifestDisabled) m.put("manifestDisabled", true);
         return m;
     }
 

@@ -26,6 +26,8 @@ pub struct ManifestFileEntry {
     pub sha256: String,
     pub size: u64,
     pub url: String,
+    #[serde(default, skip_serializing_if = "crate::validate::is_false")]
+    pub disabled: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -185,17 +187,17 @@ pub(crate) fn diff_files(
     old: Option<&ManifestPayload>,
     new_files: &[ManifestFileEntry],
 ) -> (Vec<String>, Vec<String>, Vec<String>) {
-    let old_map: HashMap<&str, &str> = old
+    let old_map: HashMap<&str, (&str, bool)> = old
         .map(|m| {
             m.files
                 .iter()
-                .map(|e| (e.path.as_str(), e.sha256.as_str()))
+                .map(|e| (e.path.as_str(), (e.sha256.as_str(), e.disabled)))
                 .collect()
         })
         .unwrap_or_default();
-    let new_map: HashMap<&str, &str> = new_files
+    let new_map: HashMap<&str, (&str, bool)> = new_files
         .iter()
-        .map(|e| (e.path.as_str(), e.sha256.as_str()))
+        .map(|e| (e.path.as_str(), (e.sha256.as_str(), e.disabled)))
         .collect();
 
     let mut added: Vec<String> = new_map
@@ -267,7 +269,7 @@ pub(crate) fn iso_now_plus_days(days: Option<u64>) -> Result<(String, Option<Str
 struct PackPlan {
     pack: PackConfig,
     variants: BTreeMap<String, ResolvedVariant>,
-    variant_files: BTreeMap<String, BTreeMap<String, (String, PathBuf)>>,
+    variant_files: BTreeMap<String, BTreeMap<String, crate::validate::BuiltFile>>,
     external: HashMap<PathBuf, String>,
 }
 
@@ -349,11 +351,11 @@ pub fn run_publish(opts: PublishOptions<'_>) -> Result<(), String> {
     let mut external_files: BTreeSet<PathBuf> = BTreeSet::new();
     for plan in &plans {
         for vf in plan.variant_files.values() {
-            for (_, f) in vf.values() {
-                if plan.external.contains_key(f) {
-                    external_files.insert(f.clone());
+            for bf in vf.values() {
+                if plan.external.contains_key(&bf.disk_path) {
+                    external_files.insert(bf.disk_path.clone());
                 } else {
-                    local_files.insert(f.clone());
+                    local_files.insert(bf.disk_path.clone());
                 }
             }
         }
@@ -409,18 +411,19 @@ pub fn run_publish(opts: PublishOptions<'_>) -> Result<(), String> {
 
         for (vn, vf) in &plan.variant_files {
             let mut entries = Vec::with_capacity(vf.len());
-            for (rel_path, disk_path) in vf.values() {
-                let (sha, size) = &file_hashes[disk_path];
+            for bf in vf.values() {
+                let (sha, size) = &file_hashes[&bf.disk_path];
                 let url = plan
                     .external
-                    .get(disk_path)
+                    .get(&bf.disk_path)
                     .cloned()
                     .unwrap_or_else(|| format!("{public_url}/files/{sha}"));
                 entries.push(ManifestFileEntry {
-                    path: rel_path.clone(),
+                    path: bf.path.clone(),
                     sha256: sha.clone(),
                     size: *size,
                     url,
+                    disabled: bf.disabled,
                 });
             }
             entries.sort_by(|a, b| a.path.cmp(&b.path));

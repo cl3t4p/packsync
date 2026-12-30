@@ -5,7 +5,7 @@ plugins {
 
 allprojects {
     group = "com.cl3t4p"
-    version = "2.2.0"
+    version = "2.3.0"
 
     repositories {
         mavenCentral()

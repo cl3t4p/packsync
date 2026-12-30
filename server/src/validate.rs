@@ -63,6 +63,16 @@ fn default_include() -> Vec<String> {
     vec!["mods".to_string()]
 }
 
+pub fn is_false(b: &bool) -> bool {
+    !*b
+}
+
+/// Returns true if `path` is a mod JAR under `mods/` (e.g. `mods/iris-1.8.1.jar`).
+pub fn is_mod_jar(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    lower.starts_with("mods/") && lower.ends_with(".jar")
+}
+
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct VariantConfig {
     #[serde(default)]
@@ -75,6 +85,10 @@ pub struct VariantConfig {
     pub include: Option<Vec<String>>,
     #[serde(default)]
     pub clean: Option<Vec<String>>,
+    /// Keep excluded mods (`mods/**/*.jar`) in the manifest with `disabled: true` so the client
+    /// installs them as `.jar.disabled` by default while respecting if players later enable them.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub disable_excluded_mods: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -83,6 +97,14 @@ pub struct ResolvedVariant {
     pub overlays: Vec<String>,
     pub include: Vec<String>,
     pub clean: Vec<String>,
+    pub disable_excluded_mods: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct BuiltFile {
+    pub path: String,
+    pub disk_path: PathBuf,
+    pub disabled: bool,
 }
 
 /// Returns true for ASCII/Unicode control characters (C0, DEL, C1 including 8-bit CSI U+009B)
@@ -159,6 +181,43 @@ where
     Ok(())
 }
 
+/// Validates that `disabled: true` entries do not already end in `.disabled`, that `<path>.disabled`
+/// is a valid relative path, and that neither `<path>` nor `<path>.disabled` collides with any other
+/// entry (as a duplicate or file/folder prefix collision).
+pub fn check_manifest_entry_paths<'a, I>(entries: I) -> Result<(), String>
+where
+    I: IntoIterator<Item = (&'a str, bool)>,
+{
+    let mut seen_ci: HashSet<String> = HashSet::new();
+    let mut effective_paths: Vec<String> = Vec::new();
+    for (p, disabled) in entries {
+        check_path(p).map_err(|e| format!("bad path '{p}': {e}"))?;
+        let lower = p.to_ascii_lowercase();
+        if !seen_ci.insert(lower.clone()) {
+            return Err(format!("duplicate path '{p}'"));
+        }
+        effective_paths.push(p.to_string());
+        if disabled {
+            if lower.ends_with(".disabled") {
+                return Err(format!(
+                    "disabled entry '{p}' must not already end with '.disabled'"
+                ));
+            }
+            let dis_path = format!("{p}.disabled");
+            check_path(&dis_path).map_err(|e| format!("bad disabled path '{dis_path}': {e}"))?;
+            let dis_lower = dis_path.to_ascii_lowercase();
+            if !seen_ci.insert(dis_lower) {
+                return Err(format!(
+                    "disabled path '{dis_path}' collides with another entry"
+                ));
+            }
+            effective_paths.push(dis_path);
+        }
+    }
+    check_path_prefix_collisions(effective_paths.iter().map(String::as_str))?;
+    Ok(())
+}
+
 /// Validates a `clean` folder entry (same relative path rules, must not be empty).
 pub fn check_clean_dir(d: &str) -> Result<(), String> {
     check_path(d)
@@ -229,6 +288,7 @@ pub fn resolve_variants(pack: &PackConfig) -> Result<BTreeMap<String, ResolvedVa
                 overlays: Vec::new(),
                 include: pack.include.clone(),
                 clean: pack.clean.clone().unwrap_or_default(),
+                disable_excluded_mods: false,
             }
         };
         stack.pop();
@@ -251,6 +311,7 @@ pub fn resolve_variants(pack: &PackConfig) -> Result<BTreeMap<String, ResolvedVa
             overlays,
             include,
             clean,
+            disable_excluded_mods: v.disable_excluded_mods,
         };
         resolved.insert(name.to_string(), r.clone());
         Ok(r)
@@ -352,16 +413,16 @@ fn insert_file(
     Ok(())
 }
 
-/// Builds the file map `{ lowercase_path -> (canonical_rel_path, disk_path) }` and returns warnings.
+/// Builds the file map `{ lowercase_path -> BuiltFile }` and returns warnings.
 pub fn build_variant(
     src_dir: &Path,
     variant_name: &str,
     v: &ResolvedVariant,
-) -> Result<(BTreeMap<String, (String, PathBuf)>, Vec<String>), String> {
+) -> Result<(BTreeMap<String, BuiltFile>, Vec<String>), String> {
     let base_canon = fs::canonicalize(src_dir)
         .map_err(|e| format!("canonicalize {}: {e}", src_dir.display()))?;
     let mut warnings = Vec::new();
-    let mut files: BTreeMap<String, (String, PathBuf)> = BTreeMap::new();
+    let mut raw_files: BTreeMap<String, (String, PathBuf)> = BTreeMap::new();
 
     for inc in &v.include {
         check_path(inc).map_err(|e| format!("[{variant_name}] bad include folder '{inc}': {e}"))?;
@@ -381,26 +442,50 @@ pub fn build_variant(
             ));
         }
         let mut visited = HashSet::new();
-        walk_regular_files(&base_canon, &top, src_dir, true, &mut visited, &mut files)?;
+        walk_regular_files(&base_canon, &top, src_dir, true, &mut visited, &mut raw_files)?;
     }
 
-    // Apply excludes
+    let mut files: BTreeMap<String, BuiltFile> = raw_files
+        .into_iter()
+        .map(|(k, (path, disk_path))| {
+            (
+                k,
+                BuiltFile {
+                    path,
+                    disk_path,
+                    disabled: false,
+                },
+            )
+        })
+        .collect();
+
+    // Apply excludes (when disable_excluded_mods is true, excluded mods/*.jar are kept as disabled: true)
     for g in &v.exclude {
         let rx = glob_to_regex(g)?;
         let hits: Vec<String> = files
             .iter()
-            .filter(|(_, (p, _))| rx.is_match(p))
+            .filter(|(_, bf)| !bf.disabled && rx.is_match(&bf.path))
             .map(|(k, _)| k.clone())
             .collect();
         if hits.is_empty() {
-            warnings.push(format!("[{variant_name}] exclude '{g}' matches nothing"));
+            let matched_disabled = files.values().any(|bf| bf.disabled && rx.is_match(&bf.path));
+            if !matched_disabled {
+                warnings.push(format!("[{variant_name}] exclude '{g}' matches nothing"));
+            }
         }
         for k in hits {
-            files.remove(&k);
+            if v.disable_excluded_mods
+                && let Some(bf) = files.get_mut(&k)
+                && is_mod_jar(&bf.path)
+            {
+                bf.disabled = true;
+            } else {
+                files.remove(&k);
+            }
         }
     }
 
-    // Apply overlays in order (overlay files are never excluded and replace same-path case-insensitively)
+    // Apply overlays in order (overlay files are never excluded/disabled and replace same-path case-insensitively)
     for ov in &v.overlays {
         check_path(ov).map_err(|e| format!("[{variant_name}] bad overlay folder '{ov}': {e}"))?;
         let ov_dir = src_dir.join(ov);
@@ -419,20 +504,20 @@ pub fn build_variant(
         let mut ov_files = BTreeMap::new();
         let mut ov_visited = HashSet::new();
         walk_regular_files(&base_canon, &ov_dir, &ov_dir, true, &mut ov_visited, &mut ov_files)?;
-        for (k, val) in ov_files {
-            files.insert(k, val);
+        for (k, (path, disk_path)) in ov_files {
+            files.insert(
+                k,
+                BuiltFile {
+                    path,
+                    disk_path,
+                    disabled: false,
+                },
+            );
         }
     }
 
-    // Validate all final paths and uniqueness
-    let mut seen_ci = HashSet::new();
-    for (k, (p, _)) in &files {
-        check_path(p).map_err(|e| format!("[{variant_name}] bad path '{p}': {e}"))?;
-        if !seen_ci.insert(k.clone()) {
-            return Err(format!("[{variant_name}] duplicate path '{p}'"));
-        }
-    }
-    check_path_prefix_collisions(files.values().map(|(p, _)| p.as_str()))
+    // Validate all final paths, `.disabled` siblings, and prefix collisions
+    check_manifest_entry_paths(files.values().map(|bf| (bf.path.as_str(), bf.disabled)))
         .map_err(|e| format!("[{variant_name}] {e}"))?;
     if files.is_empty() && !v.clean.is_empty() {
         return Err(format!(
@@ -613,6 +698,7 @@ mod tests {
             overlays: vec![],
             include: vec!["mods".into()],
             clean: vec![],
+            disable_excluded_mods: false,
         };
         let err = build_variant(&pack_dir, "full", &rv).unwrap_err();
         assert!(err.contains("escapes"), "expected symlink escape error, got: {err}");
@@ -638,5 +724,95 @@ mod tests {
         assert!(!is_modrinth_cdn_url("https://cdn.modrinth.com.evil.com/mod.jar"));
         assert!(!is_modrinth_cdn_url("https://cdn.modrinth.com:8443/mod.jar"));
         assert!(!is_modrinth_cdn_url("https://user@cdn.modrinth.com/mod.jar"));
+    }
+
+    #[test]
+    fn disable_excluded_mods_keeps_excluded_jars_disabled_and_is_per_variant() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path();
+        fs::create_dir_all(src.join("mods")).unwrap();
+        fs::create_dir_all(src.join("config")).unwrap();
+        fs::create_dir_all(src.join("variants/lite/mods")).unwrap();
+        fs::write(src.join("mods/core.jar"), b"core").unwrap();
+        fs::write(src.join("mods/iris-1.8.jar"), b"iris").unwrap();
+        fs::write(src.join("mods/dh-2.0.jar"), b"dh").unwrap();
+        fs::write(src.join("config/keep.json"), b"{}").unwrap();
+        fs::write(src.join("config/drop.json"), b"{}").unwrap();
+        fs::write(src.join("variants/lite/mods/dh-2.0.jar"), b"dh-lite").unwrap();
+
+        let mut variants = BTreeMap::new();
+        variants.insert("full".into(), VariantConfig::default());
+        variants.insert(
+            "lite".into(),
+            VariantConfig {
+                exclude: vec![
+                    "mods/iris-*.jar".into(),
+                    "mods/dh-*.jar".into(),
+                    "config/drop.json".into(),
+                ],
+                overlay: Some("variants/lite".into()),
+                disable_excluded_mods: true,
+                ..Default::default()
+            },
+        );
+        variants.insert(
+            "potato".into(),
+            VariantConfig {
+                extends: Some("lite".into()),
+                // disable_excluded_mods defaults to false (NOT inherited from lite)
+                ..Default::default()
+            },
+        );
+        let pack = PackConfig {
+            name: "demo".into(),
+            minecraft: None,
+            loader: None,
+            description: None,
+            include: vec!["mods".into(), "config".into()],
+            clean: Some(vec!["mods".into()]),
+            variants: Some(variants),
+            modrinth: false,
+            urls: BTreeMap::new(),
+            expires_days: None,
+            min_keys_revision: None,
+            min_client_revision: None,
+        };
+        let resolved = resolve_variants(&pack).unwrap();
+        assert!(resolved["lite"].disable_excluded_mods);
+        assert!(!resolved["potato"].disable_excluded_mods);
+
+        let (lite_files, _) = build_variant(src, "lite", &resolved["lite"]).unwrap();
+        assert!(!lite_files["mods/core.jar"].disabled);
+        assert!(lite_files["mods/iris-1.8.jar"].disabled);
+        // Overlay overrides excluded mod back to enabled
+        assert!(!lite_files["mods/dh-2.0.jar"].disabled);
+        // Non-mod excluded file is still omitted
+        assert!(!lite_files.contains_key("config/drop.json"));
+        assert!(lite_files.contains_key("config/keep.json"));
+
+        // Potato inherits excludes from lite, but with disable_excluded_mods=false omits iris
+        let (potato_files, _) = build_variant(src, "potato", &resolved["potato"]).unwrap();
+        assert!(!potato_files.contains_key("mods/iris-1.8.jar"));
+        assert!(potato_files.contains_key("mods/dh-2.0.jar"));
+        assert!(!potato_files["mods/dh-2.0.jar"].disabled);
+    }
+
+    #[test]
+    fn disabled_path_collision_and_double_suffix_rejected() {
+        assert!(check_manifest_entry_paths([("mods/iris.jar", true), ("mods/core.jar", false)]).is_ok());
+        let err1 = check_manifest_entry_paths([("mods/iris.jar.disabled", true)]).unwrap_err();
+        assert!(err1.contains(".disabled"), "got: {err1}");
+        let err2 = check_manifest_entry_paths([
+            ("mods/iris.jar", true),
+            ("mods/iris.jar.disabled", false),
+        ])
+        .unwrap_err();
+        assert!(err2.contains("duplicate") || err2.contains("collides"), "got: {err2}");
+        let err3 = check_manifest_entry_paths([
+            ("mods/iris.jar.disabled", false),
+            ("mods/iris.jar", true),
+        ])
+        .unwrap_err();
+        assert!(err3.contains("collides"), "got: {err3}");
     }
 }

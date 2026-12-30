@@ -19,7 +19,7 @@ import java.util.stream.Stream;
 
 /** Command line: sync a folder, verify signed envelopes, or generate a manifest. */
 public final class Main {
-    public static final String VERSION = "2.2.0";
+    public static final String VERSION = "2.3.0";
 
     private Main() {}
 

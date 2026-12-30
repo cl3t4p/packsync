@@ -180,7 +180,7 @@ fn sha256_url(url_str: &str, insecure_dev: bool) -> Result<String, String> {
 
 pub fn resolve_external_urls(
     pack: &PackConfig,
-    variant_files: &BTreeMap<String, BTreeMap<String, (String, PathBuf)>>,
+    variant_files: &BTreeMap<String, BTreeMap<String, crate::validate::BuiltFile>>,
     insecure_dev: bool,
 ) -> Result<(HashMap<PathBuf, String>, Vec<String>), String> {
     let mut out = HashMap::new();
@@ -190,11 +190,11 @@ pub fn resolve_external_urls(
         let mut unique: Vec<PathBuf> = variant_files
             .values()
             .flat_map(|vf| vf.values())
-            .filter(|(p, _)| {
-                let l = p.to_ascii_lowercase();
+            .filter(|bf| {
+                let l = bf.path.to_ascii_lowercase();
                 l.ends_with(".jar") || l.ends_with(".zip")
             })
-            .map(|(_, f)| f.clone())
+            .map(|bf| bf.disk_path.clone())
             .collect::<HashSet<_>>()
             .into_iter()
             .collect();
@@ -213,7 +213,7 @@ pub fn resolve_external_urls(
         let key = path.to_ascii_lowercase();
         let matching_files: HashSet<PathBuf> = variant_files
             .values()
-            .filter_map(|vf| vf.get(&key).map(|(_, f)| f.clone()))
+            .filter_map(|vf| vf.get(&key).map(|bf| bf.disk_path.clone()))
             .collect();
         if matching_files.is_empty() {
             warnings.push(format!("urls: '{path}' is not in any variant"));

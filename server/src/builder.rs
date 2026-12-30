@@ -70,6 +70,8 @@ pub struct DraftVariant {
     pub overlays: Vec<DraftFile>,
     #[serde(default)]
     pub clean: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "crate::validate::is_false")]
+    pub disable_excluded_mods: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -386,18 +388,29 @@ pub fn import_live_pack_to_draft(data_dir: &Path, pack_name: &str) -> Result<Dra
             .iter()
             .map(|e| (e.path.to_ascii_lowercase(), e))
             .collect();
+        let disable_excluded_mods = mf.files.iter().any(|e| e.disabled);
         let mut exclude = Vec::new();
         let mut overlays = Vec::new();
         for (k, bf) in &base_files_map {
             match mf_map.get(k) {
                 None => exclude.push(bf.path.clone()),
+                Some(entry) if entry.disabled => {
+                    exclude.push(bf.path.clone());
+                    if entry.sha256 != bf.sha256 {
+                        overlays.push(to_draft_file(entry));
+                    }
+                }
                 Some(entry) if entry.sha256 != bf.sha256 => overlays.push(to_draft_file(entry)),
                 _ => {}
             }
         }
         for (k, entry) in &mf_map {
             if !base_files_map.contains_key(k) {
-                overlays.push(to_draft_file(entry));
+                if entry.disabled {
+                    exclude.push(entry.path.clone());
+                } else {
+                    overlays.push(to_draft_file(entry));
+                }
             }
         }
         variants.insert(
@@ -407,6 +420,7 @@ pub fn import_live_pack_to_draft(data_dir: &Path, pack_name: &str) -> Result<Dra
                 exclude,
                 overlays,
                 clean: if mf.clean == clean { None } else { Some(mf.clean.clone()) },
+                disable_excluded_mods,
             },
         );
     }
@@ -1588,6 +1602,7 @@ pub fn export_unsigned_from_draft_with_mode(
         exclude: Vec<String>,
         overlays: Vec<DraftFile>,
         clean: Vec<String>,
+        disable_excluded_mods: bool,
     }
     let mut resolved: HashMap<String, ResolvedDraftVariant> = HashMap::new();
     fn resolve_one(
@@ -1615,6 +1630,7 @@ pub fn export_unsigned_from_draft_with_mode(
                 exclude: Vec::new(),
                 overlays: Vec::new(),
                 clean: draft.clean.clone(),
+                disable_excluded_mods: false,
             }
         };
         stack.pop();
@@ -1629,6 +1645,7 @@ pub fn export_unsigned_from_draft_with_mode(
             exclude,
             overlays,
             clean,
+            disable_excluded_mods: v.disable_excluded_mods,
         };
         out.insert(vn.to_string(), r.clone());
         Ok(r)
@@ -1653,24 +1670,38 @@ pub fn export_unsigned_from_draft_with_mode(
     let mut var_infos = BTreeMap::new();
 
     for (vn, rv) in &resolved_variants {
-        let mut files_map: BTreeMap<String, DraftFile> = draft
+        let mut files_map: BTreeMap<String, (DraftFile, bool)> = draft
             .files
             .iter()
-            .map(|f| (f.path.to_ascii_lowercase(), f.clone()))
+            .map(|f| (f.path.to_ascii_lowercase(), (f.clone(), false)))
             .collect();
 
         for g in &rv.exclude {
             let rx = glob_to_regex(g)?;
             let hits: Vec<String> = files_map
                 .iter()
-                .filter(|(_, f)| rx.is_match(&f.path))
+                .filter(|(_, (f, dis))| !*dis && rx.is_match(&f.path))
                 .map(|(k, _)| k.clone())
                 .collect();
             if hits.is_empty() {
-                warnings.push(format!("[{vn}] exclude '{g}' matches nothing"));
+                let matched_disabled = files_map
+                    .values()
+                    .any(|(f, dis)| *dis && rx.is_match(&f.path));
+                if !matched_disabled {
+                    warnings.push(format!("[{vn}] exclude '{g}' matches nothing"));
+                }
             }
             for k in hits {
-                if let Some(removed_f) = files_map.remove(&k)
+                let affected_f = if rv.disable_excluded_mods
+                    && let Some((f, dis)) = files_map.get_mut(&k)
+                    && crate::validate::is_mod_jar(&f.path)
+                {
+                    *dis = true;
+                    Some(f.clone())
+                } else {
+                    files_map.remove(&k).map(|(f, _)| f)
+                };
+                if let Some(removed_f) = affected_f
                     && removed_f.path.to_ascii_lowercase().ends_with(".jar")
                     && let Some(ref env) = removed_f.environment
                     && !env.eq_ignore_ascii_case("client")
@@ -1684,7 +1715,7 @@ pub fn export_unsigned_from_draft_with_mode(
         }
 
         for ov in &rv.overlays {
-            files_map.insert(ov.path.to_ascii_lowercase(), ov.clone());
+            files_map.insert(ov.path.to_ascii_lowercase(), (ov.clone(), false));
         }
 
         if files_map.is_empty() && !rv.clean.is_empty() {
@@ -1693,9 +1724,13 @@ pub fn export_unsigned_from_draft_with_mode(
                 rv.clean
             ));
         }
+        crate::validate::check_manifest_entry_paths(
+            files_map.values().map(|(f, dis)| (f.path.as_str(), *dis)),
+        )
+        .map_err(|e| format!("[{vn}] {e}"))?;
 
         let mut entries = Vec::with_capacity(files_map.len());
-        for f in files_map.values() {
+        for (f, disabled) in files_map.values() {
             let url = match &f.url {
                 Some(u) if !u.is_empty() => u.clone(),
                 _ => {
@@ -1728,6 +1763,7 @@ pub fn export_unsigned_from_draft_with_mode(
                 sha256: f.sha256.clone(),
                 size: f.size,
                 url,
+                disabled: *disabled,
             });
         }
         entries.sort_by(|a, b| a.path.cmp(&b.path));
@@ -2690,11 +2726,13 @@ pub fn run_sign_proposal(opts: SignProposalOptions<'_>) -> Result<(), String> {
                 .ok()
                 .and_then(|u| u.host_str().map(ToString::to_string))
                 .unwrap_or_default();
+            let dis_tag = if f.disabled { " | disabled by default" } else { "" };
             println!(
-                "      + {}  [{} | sha256:{}…]",
+                "      + {}  [{} | sha256:{}…{}]",
                 sanitize_terminal_str(p),
                 sanitize_terminal_str(&host),
-                &f.sha256[..12]
+                &f.sha256[..12],
+                dis_tag
             );
         }
         for p in &updated {
@@ -2703,23 +2741,33 @@ pub fn run_sign_proposal(opts: SignProposalOptions<'_>) -> Result<(), String> {
                 .ok()
                 .and_then(|u| u.host_str().map(ToString::to_string))
                 .unwrap_or_default();
+            let dis_tag = if f.disabled { " | disabled by default" } else { "" };
             println!(
-                "      ~ {}  [{} | sha256:{}…]",
+                "      ~ {}  [{} | sha256:{}…{}]",
                 sanitize_terminal_str(p),
                 sanitize_terminal_str(&host),
-                &f.sha256[..12]
+                &f.sha256[..12],
+                dis_tag
             );
         }
         if let Some(ref prev) = old_mf {
-            let old_meta: HashMap<&str, (&str, &str, u64)> = prev
+            let old_meta: HashMap<&str, (&str, &str, u64, bool)> = prev
                 .files
                 .iter()
-                .map(|f| (f.path.as_str(), (f.sha256.as_str(), f.url.as_str(), f.size)))
+                .map(|f| (f.path.as_str(), (f.sha256.as_str(), f.url.as_str(), f.size, f.disabled)))
                 .collect();
             for f in &m.payload.files {
-                if let Some(&(old_sha, old_url, old_size)) = old_meta.get(f.path.as_str())
+                if let Some(&(old_sha, old_url, old_size, old_dis)) = old_meta.get(f.path.as_str())
                     && old_sha == f.sha256
                 {
+                    if old_dis != f.disabled {
+                        println!(
+                            "      ~ {}  [DEFAULT STATE CHANGED: {} -> {}]",
+                            sanitize_terminal_str(&f.path),
+                            if old_dis { "disabled" } else { "enabled" },
+                            if f.disabled { "disabled" } else { "enabled" },
+                        );
+                    }
                     if old_url != f.url {
                         println!(
                             "      ~ {}  [URL CHANGED: {} -> {}]",
@@ -3506,5 +3554,130 @@ mod tests {
         };
         let err = validate_draft_basic(&draft, false).unwrap_err();
         assert!(err.contains("both a file and a parent folder"), "got: {err}");
+    }
+
+    #[test]
+    fn draft_export_disable_excluded_mods_emits_disabled_entries_and_warns() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path();
+        let blobs_dir = data_dir.join("blobs");
+        fs::create_dir_all(&blobs_dir).unwrap();
+
+        let mk_blob = |name: &str, content: &[u8]| -> (String, u64) {
+            let sha = hex::encode(Sha256::digest(content));
+            fs::write(blobs_dir.join(&sha), content).unwrap();
+            let _ = name;
+            (sha, content.len() as u64)
+        };
+        let (sha_core, sz_core) = mk_blob("core", b"core-mod");
+        let (sha_iris, sz_iris) = mk_blob("iris", b"iris-mod");
+        let (sha_srv, sz_srv) = mk_blob("srv", b"server-mod");
+        let (sha_cfg, sz_cfg) = mk_blob("cfg", b"{}");
+
+        let mut variants = BTreeMap::new();
+        variants.insert("full".into(), DraftVariant::default());
+        variants.insert(
+            "lite".into(),
+            DraftVariant {
+                extends: None,
+                exclude: vec![
+                    "mods/iris-1.8.jar".into(),
+                    "mods/server-mod.jar".into(),
+                    "config/extra.json".into(),
+                ],
+                overlays: vec![],
+                clean: None,
+                disable_excluded_mods: true,
+            },
+        );
+        let draft = DraftPack {
+            name: "demo".into(),
+            minecraft: Some("1.21.1".into()),
+            loader: Some("fabric 0.16.10".into()),
+            description: None,
+            clean: vec!["mods".into()],
+            expires_days: None,
+            files: vec![
+                DraftFile {
+                    path: "mods/core.jar".into(),
+                    sha256: sha_core,
+                    size: sz_core,
+                    url: None,
+                    source: "blob".into(),
+                    title: None,
+                    modrinth_project_id: None,
+                    modrinth_version_id: None,
+                    environment: Some("*".into()),
+                },
+                DraftFile {
+                    path: "mods/iris-1.8.jar".into(),
+                    sha256: sha_iris,
+                    size: sz_iris,
+                    url: None,
+                    source: "blob".into(),
+                    title: None,
+                    modrinth_project_id: None,
+                    modrinth_version_id: None,
+                    environment: Some("client".into()),
+                },
+                DraftFile {
+                    path: "mods/server-mod.jar".into(),
+                    sha256: sha_srv,
+                    size: sz_srv,
+                    url: None,
+                    source: "blob".into(),
+                    title: None,
+                    modrinth_project_id: None,
+                    modrinth_version_id: None,
+                    environment: Some("*".into()),
+                },
+                DraftFile {
+                    path: "config/extra.json".into(),
+                    sha256: sha_cfg,
+                    size: sz_cfg,
+                    url: None,
+                    source: "blob".into(),
+                    title: None,
+                    modrinth_project_id: None,
+                    modrinth_version_id: None,
+                    environment: None,
+                },
+            ],
+            variants,
+        };
+        let res = export_unsigned_from_draft_with_mode(
+            &draft,
+            data_dir,
+            "https://packs.example.com",
+            "alice",
+            false,
+        )
+        .unwrap();
+        assert!(
+            res.warnings.iter().any(|w| w.contains("mods/server-mod.jar") && w.contains("not client-only")),
+            "expected non-client-only warning, got: {:?}",
+            res.warnings
+        );
+        let lite = res
+            .proposal
+            .manifests
+            .iter()
+            .find(|m| m.variant == "lite")
+            .unwrap();
+        let by_path: HashMap<&str, bool> = lite
+            .payload
+            .files
+            .iter()
+            .map(|f| (f.path.as_str(), f.disabled))
+            .collect();
+        assert_eq!(by_path.get("mods/core.jar"), Some(&false));
+        assert_eq!(by_path.get("mods/iris-1.8.jar"), Some(&true));
+        assert_eq!(by_path.get("mods/server-mod.jar"), Some(&true));
+        assert!(!by_path.contains_key("config/extra.json"));
+
+        // Verify disabled:false is omitted from JSON while disabled:true is serialized
+        let raw_json = serde_json::to_string(&lite.payload).unwrap();
+        assert!(raw_json.contains("\"disabled\":true"));
+        assert!(!raw_json.contains("\"disabled\":false"));
     }
 }

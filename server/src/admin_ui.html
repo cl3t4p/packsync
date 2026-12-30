@@ -268,6 +268,16 @@
   .mod-toggle.excluded {
     background: var(--red-dim); border-color: rgba(244,63,94,0.45); color: #fda4af; text-decoration: line-through;
   }
+  .mod-toggle.disabled-default {
+    background: var(--amber-dim); border-color: rgba(245,158,11,0.45); color: var(--amber); border-style: dashed;
+  }
+  .variant-opt-check {
+    display: inline-flex; align-items: center; gap: 0.4rem; font-size: 0.82rem; color: var(--text);
+    cursor: pointer; user-select: none; padding: 0.22rem 0.55rem; border-radius: 7px;
+    border: 1px solid var(--border); background: var(--surface);
+  }
+  .variant-opt-check:hover { border-color: var(--accent); }
+  .variant-opt-check input[type=checkbox] { margin: 0; accent-color: var(--accent); cursor: pointer; }
   .modal-bg {
     position: fixed; inset: 0; background: rgba(0,0,0,0.7); display: flex;
     align-items: center; justify-content: center; padding: 1rem; z-index: 50;

@@ -253,18 +253,14 @@ fn validate_manifest_payload(
     if m.files.is_empty() && !m.clean.is_empty() {
         return Err(format!("{pack}/{variant}: empty files list with non-empty clean"));
     }
-    let mut seen = HashSet::new();
     for f in &m.files {
         check_path(&f.path).map_err(|e| format!("{pack}/{variant}: bad path '{}': {e}", f.path))?;
         if !SHA256_RE.is_match(&f.sha256) {
             return Err(format!("{pack}/{variant}: bad sha256 for '{}'", f.path));
         }
         check_http_url(&f.url, &format!("{pack}/{variant} file '{}'", f.path), insecure_dev)?;
-        if !seen.insert(f.path.to_ascii_lowercase()) {
-            return Err(format!("{pack}/{variant}: duplicate path '{}'", f.path));
-        }
     }
-    crate::validate::check_path_prefix_collisions(m.files.iter().map(|f| f.path.as_str()))
+    crate::validate::check_manifest_entry_paths(m.files.iter().map(|f| (f.path.as_str(), f.disabled)))
         .map_err(|e| format!("{pack}/{variant}: {e}"))?;
     for c in &m.clean {
         check_path(c).map_err(|e| format!("{pack}/{variant}: bad clean folder '{c}': {e}"))?;
@@ -2008,11 +2004,11 @@ fn prepare_offline_release(
             eprintln!("  WARNING: {w}");
         }
         for vf in variant_files.values() {
-            for (_, f) in vf.values() {
-                if external.contains_key(f) {
-                    ext_files_set.insert(f.clone());
+            for bf in vf.values() {
+                if external.contains_key(&bf.disk_path) {
+                    ext_files_set.insert(bf.disk_path.clone());
                 } else {
-                    local_files_set.insert(f.clone());
+                    local_files_set.insert(bf.disk_path.clone());
                 }
             }
         }
@@ -2074,17 +2070,18 @@ fn prepare_offline_release(
         let mut var_infos = BTreeMap::new();
         for (vn, vf) in &variant_files {
             let mut entries = Vec::with_capacity(vf.len());
-            for (rel_path, disk_path) in vf.values() {
-                let (sha, size) = &file_hashes[disk_path];
+            for bf in vf.values() {
+                let (sha, size) = &file_hashes[&bf.disk_path];
                 let url = external
-                    .get(disk_path)
+                    .get(&bf.disk_path)
                     .cloned()
                     .unwrap_or_else(|| format!("{public_url}/files/{sha}"));
                 entries.push(ManifestFileEntry {
-                    path: rel_path.clone(),
+                    path: bf.path.clone(),
                     sha256: sha.clone(),
                     size: *size,
                     url,
+                    disabled: bf.disabled,
                 });
             }
             entries.sort_by(|a, b| a.path.cmp(&b.path));
@@ -2575,6 +2572,7 @@ mod tests {
                     sha256: mod_sha.clone(),
                     size: mod_bytes.len() as u64,
                     url: format!("https://packs.example.com/files/{mod_sha}"),
+                    disabled: false,
                 }],
                 clean: vec!["mods".into()],
                 min_keys_revision: None,
@@ -2837,6 +2835,7 @@ mod tests {
                 sha256: mod_sha.clone(),
                 size: mod_bytes.len() as u64,
                 url: format!("https://packs.example.com/files/{mod_sha}"),
+                disabled: false,
             }],
             clean: vec!["mods".into()],
             min_keys_revision: None,
@@ -2963,12 +2962,14 @@ mod tests {
                     sha256: "a".repeat(64),
                     size: 10,
                     url: format!("https://packs.example.com/files/{}", "a".repeat(64)),
+                    disabled: false,
                 },
                 ManifestFileEntry {
                     path: "CONFIG/FOO/bar.json".into(),
                     sha256: "b".repeat(64),
                     size: 12,
                     url: format!("https://packs.example.com/files/{}", "b".repeat(64)),
+                    disabled: false,
                 },
             ],
             ..mf2

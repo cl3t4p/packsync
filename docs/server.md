@@ -72,6 +72,13 @@ Every published manifest, `packs/index.json`, and `/client/*` document is wrappe
       "sha256": "<64 lowercase hex>",
       "size": 1048576,
       "url": "https://packs.example.com/files/<sha256>"
+    },
+    {
+      "path": "mods/iris-1.8.1.jar",
+      "sha256": "<64 lowercase hex>",
+      "size": 2097152,
+      "url": "https://packs.example.com/files/<sha256>",
+      "disabled": true
     }
   ],
   "clean": ["mods"]
@@ -116,6 +123,7 @@ packs-src/
     "full": {},
     "lite": {
       "exclude": ["mods/iris-*.jar", "mods/distanthorizons-*.jar"],
+      "disable_excluded_mods": true,
       "overlay": "variants/lite"
     },
     "potato": {
@@ -128,6 +136,7 @@ packs-src/
 
 - `modrinth: true` resolves matching `.jar`/`.zip` files via Modrinth SHA-512 lookup to direct `https://cdn.modrinth.com/` URLs (saving server disk & bandwidth).
 - `urls` maps pack-relative paths to verified external `https://` URLs (downloaded & byte-verified during publish).
+- `disable_excluded_mods: true` (per-variant, not inherited via `extends`) keeps excluded `mods/**/*.jar` files in that variant's manifest with `"disabled": true` instead of omitting them. Clients (v2.3.0+) install them as `.jar.disabled` by default, allow players to enable or disable them individually (e.g. via Prism Launcher's mod toggle), and preserve the player's choice across launches and versioned mod updates without `clean` deleting user-enabled optional mods.
 - Publisher automatically inspects Fabric, Quilt, Forge, and NeoForge mod metadata (including nested Jar-in-Jar) to warn on missing dependencies, excluded non-client-only mods, or unused `exclude` globs.
 
 ---

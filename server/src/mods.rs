@@ -268,15 +268,17 @@ pub fn read_mod_metadata(jar_path: &Path) -> Option<ModMeta> {
 
 /// Runs client-side exclusion checks and dependency checks across all variants.
 pub fn check_mods(
-    variant_files: &BTreeMap<String, BTreeMap<String, (String, PathBuf)>>,
+    variant_files: &BTreeMap<String, BTreeMap<String, crate::validate::BuiltFile>>,
 ) -> Vec<String> {
     let mut warnings = Vec::new();
 
     // Baseline universe of all jars across variants (or `full` if present, plus union)
     let mut full_like: BTreeMap<String, (String, PathBuf)> = BTreeMap::new();
     for files in variant_files.values() {
-        for (k, v) in files {
-            full_like.entry(k.clone()).or_insert_with(|| v.clone());
+        for (k, bf) in files {
+            full_like
+                .entry(k.clone())
+                .or_insert_with(|| (bf.path.clone(), bf.disk_path.clone()));
         }
     }
 
@@ -290,9 +292,9 @@ pub fn check_mods(
     }
 
     for (vname, files) in variant_files {
-        // 1. Check excluded jars against client-only metadata
+        // 1. Check excluded (or default-disabled) jars against client-only metadata
         for (k, (p, _)) in &full_like {
-            if files.contains_key(k) {
+            if files.get(k).is_some_and(|bf| !bf.disabled) {
                 continue;
             }
             if !p.to_ascii_lowercase().ends_with(".jar") {
@@ -319,15 +321,22 @@ pub fn check_mods(
             }
         }
 
-        // 2. Check missing dependencies in this variant
+        // 2. Check missing dependencies among enabled mods in this variant
         let mut present_ids: HashSet<String> = HashSet::new();
         let mut variant_meta: HashMap<&str, ModMeta> = HashMap::new();
-        for (k, (p, f)) in files {
-            if p.to_ascii_lowercase().ends_with(".jar") {
-                let m = if full_like.get(k).map(|(_, fp)| fp == f).unwrap_or(false) {
+        for (k, bf) in files {
+            if bf.disabled {
+                continue;
+            }
+            if bf.path.to_ascii_lowercase().ends_with(".jar") {
+                let m = if full_like
+                    .get(k)
+                    .map(|(_, fp)| fp == &bf.disk_path)
+                    .unwrap_or(false)
+                {
                     meta_map.get(k).cloned()
                 } else {
-                    read_mod_metadata(f)
+                    read_mod_metadata(&bf.disk_path)
                 };
                 if let Some(meta) = m {
                     present_ids.extend(meta.ids.iter().cloned());
@@ -336,7 +345,11 @@ pub fn check_mods(
             }
         }
         let has_fabric_api = present_ids.contains("fabric-api") || present_ids.contains("fabric");
-        for (k, (p, _)) in files {
+        for (k, bf) in files {
+            if bf.disabled {
+                continue;
+            }
+            let p = &bf.path;
             let Some(m) = variant_meta.get(k.as_str()) else {
                 continue;
             };
