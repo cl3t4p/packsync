@@ -6,7 +6,7 @@ use crate::oidc::{
     CLI_SCOPE_TRUST_ADMIN, constant_time_eq, extract_cookie,
 };
 use crate::publish::{ManifestPayload, read_existing_index, read_existing_manifest};
-use crate::packages::{INDEX_HTML_SCRIPT_CSP_HASH, escape_html, render_index_html};
+use crate::packages::{INDEX_HTML_SCRIPT_CSP_HASH, escape_html, render_index_html, write_index_html};
 use crate::remote::{
     PublishCommitRequest, TrustPolicy, apply_commit_request_with_policy,
     apply_psbundle_file_with_policy, preview_psbundle_file_with_policy,
@@ -1224,6 +1224,12 @@ struct CallbackQuery {
     error: Option<String>,
 }
 
+fn render_auth_error_html(title: &str, message_html: &str, action_href: &str, action_label: &str) -> String {
+    format!(
+        "<!DOCTYPE html><html lang='en'><head><meta charset='utf-8'>         <meta name='viewport' content='width=device-width,initial-scale=1'>         <title>{title} &middot; packsync</title><style>         :root{{--bg:#090b0f;--surface:#11141c;--border:rgba(255,255,255,.1);--text:#f1f5f9;--muted:#94a3b8;--accent:#10b981;--accent-ink:#032217;--red:#fb7185;--red-dim:rgba(244,63,94,.12);--red-border:rgba(244,63,94,.32)}}         @media(prefers-color-scheme:light){{:root{{--bg:#f6f7f9;--surface:#ffffff;--border:rgba(15,23,42,.1);--text:#0f172a;--muted:#64748b;--accent:#059669;--accent-ink:#ffffff;--red:#e11d48;--red-dim:rgba(225,29,72,.08);--red-border:rgba(225,29,72,.28)}}}}         *{{box-sizing:border-box}}body{{margin:0;min-height:100dvh;display:grid;place-items:center;padding:1.25rem;background:var(--bg);color:var(--text);font-family:'Inter',ui-sans-serif,system-ui,-apple-system,sans-serif;line-height:1.55;-webkit-font-smoothing:antialiased}}         .card{{width:100%;max-width:440px;background:var(--surface);border:1px solid var(--border);border-radius:14px;padding:1.5rem 1.6rem}}         .badge{{display:inline-flex;align-items:center;gap:.4rem;font-size:.74rem;font-weight:700;text-transform:uppercase;letter-spacing:.05em;padding:.2rem .55rem;border-radius:6px;background:var(--red-dim);border:1px solid var(--red-border);color:var(--red);margin-bottom:.75rem}}         h1{{margin:0 0 .45rem;font-size:1.25rem;letter-spacing:-.02em}}p{{margin:0 0 1.2rem;color:var(--muted);font-size:.9rem;word-break:break-word}}         a.btn{{display:inline-flex;align-items:center;justify-content:center;padding:.52rem 1rem;border-radius:8px;background:var(--accent);color:var(--accent-ink);font-weight:600;font-size:.86rem;text-decoration:none}}         </style></head><body><main class='card'><div class='badge'>packsync</div><h1>{title}</h1><p>{message_html}</p><a class='btn' href='{action_href}'>{action_label}</a></main></body></html>"
+    )
+}
+
 async fn auth_callback(
     State(st): State<Arc<AppState>>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
@@ -1259,9 +1265,11 @@ async fn auth_callback(
         }
         let mut resp = (
             StatusCode::FORBIDDEN,
-            Html(format!(
-                "<!DOCTYPE html><meta charset='utf-8'><h1>Sign-in failed</h1><p>{}: {}</p><p><a href='/auth/login'>Try again</a></p>",
-                safe_code, safe_desc
+            Html(render_auth_error_html(
+                "Sign-in failed",
+                &format!("{safe_code}: {safe_desc}"),
+                "/auth/login",
+                "Try again",
             )),
         )
             .into_response();
@@ -1324,9 +1332,11 @@ async fn auth_callback(
             );
             let mut resp = (
                 StatusCode::FORBIDDEN,
-                Html(format!(
-                    "<!DOCTYPE html><meta charset='utf-8'><h1>Access denied</h1><p>{}</p><p><a href='/'>Return to public catalog</a></p>",
-                    escape_html(&e.message)
+                Html(render_auth_error_html(
+                    "Access denied",
+                    &escape_html(&e.message),
+                    "/",
+                    "Return to public catalog",
                 )),
             )
                 .into_response();
@@ -1346,9 +1356,11 @@ async fn auth_callback(
             );
             let mut resp = (
                 StatusCode::UNAUTHORIZED,
-                Html(format!(
-                    "<!DOCTYPE html><meta charset='utf-8'><h1>Authentication failed</h1><p>{}</p><p><a href='/auth/login'>Try again</a></p>",
-                    escape_html(&e.message)
+                Html(render_auth_error_html(
+                    "Authentication failed",
+                    &escape_html(&e.message),
+                    "/auth/login",
+                    "Try again",
                 )),
             )
                 .into_response();
@@ -3467,6 +3479,29 @@ pub fn run_serve(cfg: ServeConfig) -> Result<(), String> {
             Ok(true) => println!("Loaded dynamic operational keys from data/client/keys.json"),
             Ok(false) => {}
             Err(e) => eprintln!("WARNING: could not load dynamic operational keys from data/client/keys.json: {e}"),
+        }
+        // Refresh static data/index.html on startup so template & CSP script hash stay in sync
+        let idx_path = state.data_dir.join("packs").join("index.json");
+        if let Some(index_payload) = read_existing_index(&idx_path) {
+            if let Ok(idx_val) = serde_json::to_value(&index_payload) {
+                let mut key_ids: Vec<String> = state
+                    .snapshot_keys()
+                    .into_iter()
+                    .map(|k| k.key_id)
+                    .collect();
+                if key_ids.is_empty() {
+                    if let Ok((env, _)) = decode_envelope_payload(&idx_path) {
+                        for s in env.signatures {
+                            if !key_ids.contains(&s.key_id) {
+                                key_ids.push(s.key_id);
+                            }
+                        }
+                    }
+                }
+                if let Err(e) = write_index_html(&state.data_dir.join("index.html"), &idx_val, &key_ids) {
+                    eprintln!("WARNING: could not refresh data/index.html on startup: {e}");
+                }
+            }
         }
         let admin_enabled = state.auth.is_some();
         if let Some(ref auth) = state.auth {

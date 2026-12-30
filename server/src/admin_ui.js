@@ -2,6 +2,43 @@ let ME = null;
 let STATUS = null;
 let PENDING_FILE = null;
 
+function applyTheme(theme) {
+  if (theme === 'light' || theme === 'dark') {
+    document.documentElement.setAttribute('data-theme', theme);
+  }
+  const isLight = document.documentElement.getAttribute('data-theme') === 'light';
+  const sun = document.getElementById('themeIconSun');
+  const moon = document.getElementById('themeIconMoon');
+  const btn = document.getElementById('themeToggleBtn');
+  if (sun) sun.style.display = isLight ? 'none' : '';
+  if (moon) moon.style.display = isLight ? '' : 'none';
+  if (btn) btn.title = isLight ? 'Switch to dark theme' : 'Switch to light theme';
+}
+function toggleTheme() {
+  const next = document.documentElement.getAttribute('data-theme') === 'light' ? 'dark' : 'light';
+  try { localStorage.setItem('packsync_theme', next); } catch {}
+  applyTheme(next);
+}
+(function initTheme() {
+  let saved = null;
+  try { saved = localStorage.getItem('packsync_theme'); } catch {}
+  applyTheme(saved === 'light' ? 'light' : 'dark');
+})();
+
+function closeAccountMenu() {
+  const menu = document.getElementById('accountMenu');
+  const btn = document.getElementById('accountMenuBtn');
+  if (menu) menu.classList.remove('open');
+  if (btn) btn.setAttribute('aria-expanded', 'false');
+}
+function toggleAccountMenu() {
+  const menu = document.getElementById('accountMenu');
+  const btn = document.getElementById('accountMenuBtn');
+  if (!menu) return;
+  const open = menu.classList.toggle('open');
+  if (btn) btn.setAttribute('aria-expanded', String(open));
+}
+
 function esc(s) {
   return String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 }
@@ -109,6 +146,12 @@ async function copyText(txt, label = 'Copied to clipboard', btn = null) {
 }
 
 document.addEventListener('click', (e) => {
+  const targetBtn = e.target.closest('[data-copy-target]');
+  if (targetBtn) {
+    const srcEl = document.getElementById(targetBtn.dataset.copyTarget);
+    if (srcEl) copyText(srcEl.textContent || '', targetBtn.dataset.copyLabel || 'Copied to clipboard', targetBtn);
+    return;
+  }
   const btn = e.target.closest('[data-copy]');
   if (!btn) return;
   copyText(btn.dataset.copy, btn.dataset.copyLabel || 'Copied to clipboard', btn);
@@ -259,7 +302,7 @@ function activateTab(tab, updateHistory = true) {
       showNext(true);
     }, 140);
   } else {
-    showNext(prevTab === null || curPanel !== nextPanel);
+    showNext(prevTab !== null && curPanel !== nextPanel);
   }
 
   if (ME) {
@@ -301,10 +344,16 @@ async function logout() {
 async function loadAll() {
   ME = await api('/api/admin/me');
   document.getElementById('userPill').textContent = ME.user;
+  const av = document.getElementById('userAvatar');
+  if (av && ME.user) av.textContent = String(ME.user).trim().charAt(0).toUpperCase() || '?';
   if (ME.bound_key_id) {
     const bp = document.getElementById('keyBindPill');
+    const sec = document.getElementById('keyBindSection');
+    const div = document.getElementById('keyBindDivider');
+    if (sec) sec.style.display = '';
+    if (div) div.style.display = '';
     bp.style.display = 'inline-flex';
-    bp.textContent = 'Bound key: ' + ME.bound_key_id.slice(0, 12) + '…';
+    bp.textContent = ME.bound_key_id.slice(0, 16) + '…';
     bp.title = ME.bound_key_id + ' (click to copy)';
     bp.dataset.copy = ME.bound_key_id;
     bp.dataset.copyLabel = 'Copied Bound Key ID ' + ME.bound_key_id.slice(0, 12) + '…';
@@ -315,7 +364,9 @@ async function loadAll() {
     const label = `Download packsync-srv (${osLabel} ${sb.arch})`;
     const tip = `Download packsync-srv v${sb.version} (${osLabel} ${sb.arch} binary only; other OSes should build from source)`;
     document.querySelectorAll('[data-dl-cli]').forEach(btn => {
-      btn.textContent = label;
+      const lbl = btn.querySelector('[data-dl-cli-label]');
+      if (lbl) lbl.textContent = label;
+      else btn.textContent = label;
       btn.title = tip;
     });
   }
@@ -470,26 +521,28 @@ function renderPacksList(packs, hitMap) {
           </div>
         </div>
         ${matchedFilesHtml}
-        <table>
-          <thead><tr><th>Variant</th><th>Revision</th><th>Signed By</th><th>Files / Size</th><th>Actions</th></tr></thead>
-          <tbody>
-            ${p.variants.map(v => `
-              <tr>
-                <td><b>${esc(v.variant)}</b></td>
-                <td><span class="pill accent">rev ${v.revision}</span>${v.expires ? ` <span class="pill warn" title="Expires ${esc(v.expires)}">exp</span>` : ''}</td>
-                <td class="nowrap">${v.signer_label ? `<b>${esc(v.signer_label)}</b> ` : ''}${v.signer_key_id ? `<button type="button" class="key-chip" title="${esc(v.signer_key_id)} (click to copy)" data-copy="${esc(v.signer_key_id)}" data-copy-label="Copied Key ID ${esc(v.signer_key_id.slice(0,12))}…">${esc(v.signer_key_id.slice(0,12))}…</button>` : '<span class="muted">—</span>'}</td>
-                <td>${v.files} files · ${fmtBytes(v.bytes)}</td>
-                <td>
-                  <div class="row-inline">
-                    <button class="btn sm" data-action="inspect-variant" data-pack="${esc(p.name)}" data-variant="${esc(v.variant)}">Files</button>
-                    <button class="btn sm" data-copy="${esc('-javaagent:packsync.jar=' + v.url)}" data-copy-label="Copied JVM argument for ${esc(p.name + '/' + v.variant)}">Copy JVM arg</button>
-                    ${safeUrl(v.url) ? `<a class="btn sm" href="${esc(safeUrl(v.url))}" target="_blank" rel="noopener noreferrer">JSON</a>` : ''}
-                  </div>
-                </td>
-              </tr>
-            `).join('')}
-          </tbody>
-        </table>
+        <div class="table-wrap">
+          <table class="resp-table">
+            <thead><tr><th>Variant</th><th>Revision</th><th>Signed By</th><th>Files / Size</th><th>Actions</th></tr></thead>
+            <tbody>
+              ${p.variants.map(v => `
+                <tr>
+                  <td data-label="Variant"><b>${esc(v.variant)}</b></td>
+                  <td data-label="Revision"><span class="pill">rev ${v.revision}</span>${v.expires ? ` <span class="pill warn" title="Expires ${esc(v.expires)}">exp</span>` : ''}</td>
+                  <td data-label="Signed By" class="nowrap">${v.signer_label ? `<b>${esc(v.signer_label)}</b> ` : ''}${v.signer_key_id ? `<button type="button" class="key-chip" title="${esc(v.signer_key_id)} (click to copy)" data-copy="${esc(v.signer_key_id)}" data-copy-label="Copied Key ID ${esc(v.signer_key_id.slice(0,12))}…">${esc(v.signer_key_id.slice(0,12))}…</button>` : '<span class="muted">—</span>'}</td>
+                  <td data-label="Files / Size" class="muted nowrap">${v.files} files · ${fmtBytes(v.bytes)}</td>
+                  <td data-label="Actions" class="cell-stack">
+                    <div class="row-inline">
+                      <button class="btn sm" data-action="inspect-variant" data-pack="${esc(p.name)}" data-variant="${esc(v.variant)}">Files</button>
+                      <button class="btn sm" data-copy="${esc('-javaagent:packsync.jar=' + v.url)}" data-copy-label="Copied JVM argument for ${esc(p.name + '/' + v.variant)}">Copy JVM arg</button>
+                      ${safeUrl(v.url) ? `<a class="btn sm" href="${esc(safeUrl(v.url))}" target="_blank" rel="noopener noreferrer">JSON</a>` : ''}
+                    </div>
+                  </td>
+                </tr>
+              `).join('')}
+            </tbody>
+          </table>
+        </div>
       </div>
     `;
   }).join('');
@@ -511,18 +564,20 @@ async function inspectVariant(pack, variant) {
       Generated: ${esc(data.manifest.generated)}
       ${data.manifest.expires ? ` · Expires: <b>${esc(data.manifest.expires)}</b>` : ' · No expiry'}
     </p>
-    <table>
-      <thead><tr><th>Path</th><th>Size</th><th>SHA-256</th></tr></thead>
-      <tbody>
-        ${data.manifest.files.map(f => `
-          <tr>
-            <td><code>${esc(f.path)}</code>${f.disabled ? ' <span class="pill warn">disabled by default</span>' : ''}</td>
-            <td>${fmtBytes(f.size)}</td>
-            <td><code>${esc(f.sha256.slice(0, 16))}…</code></td>
-          </tr>
-        `).join('')}
-      </tbody>
-    </table>
+    <div class="table-wrap">
+      <table class="resp-table">
+        <thead><tr><th>Path</th><th>Size</th><th>SHA-256</th></tr></thead>
+        <tbody>
+          ${data.manifest.files.map(f => `
+            <tr>
+              <td data-label="Path" class="cell-stack"><code>${esc(f.path)}</code>${f.disabled ? ' <span class="pill warn">disabled by default</span>' : ''}</td>
+              <td data-label="Size" class="nowrap muted">${fmtBytes(f.size)}</td>
+              <td data-label="SHA-256" class="nowrap"><button type="button" class="key-chip" title="${esc(f.sha256)} (click to copy)" data-copy="${esc(f.sha256)}" data-copy-label="Copied SHA-256">${esc(f.sha256.slice(0, 16))}…</button></td>
+            </tr>
+          `).join('')}
+        </tbody>
+      </table>
+    </div>
   `;
   document.getElementById('fileModal').classList.add('open');
 }
@@ -582,7 +637,7 @@ async function handleBundleFile(file) {
       ${p.has_installer_jar ? '<div class="alert info"><b>Installer update:</b> This bundle replaces <code>packsync-installer.jar</code> (SHA-256 verified against signed <code>index.json</code>).</div>' : ''}
       ${p.launcher_bundles ? `<div class="alert info"><b>Launcher bundles:</b> Includes <b>${p.launcher_bundles}</b> verified <code>.mrpack</code> / Prism <code>.zip</code> archive(s).</div>` : ''}
       ${p.variants.map(v => `
-        <div class="card" style="background:var(--surface-2);margin:0.65rem 0">
+        <div class="card-inset">
           <div class="card-head" style="margin-bottom:0.4rem">
             <b>${esc(v.pack)} / ${esc(v.variant)}</b>
             <span>rev ${v.old_revision} &rarr; <b>rev ${v.new_revision}</b> · ${v.file_count} files (${fmtBytes(v.total_bytes)})</span>
@@ -667,18 +722,18 @@ async function loadTokens(silent = false) {
     } else {
       swapContent(el, `
         <div class="table-wrap">
-          <table>
+          <table class="resp-table">
             <thead><tr><th>ID</th><th>Label</th><th>Scope</th><th>Created</th><th>Expires</th><th>Last Used</th><th></th></tr></thead>
             <tbody>
               ${list.map(t => `
                 <tr>
-                  <td class="nowrap"><code>${esc(t.id)}</code></td>
-                  <td>${esc(t.label)}</td>
-                  <td class="nowrap"><span class="pill ${t.scope === 'trust-admin' ? 'warn' : (t.scope === 'client-release' ? 'accent' : 'ok')}">${esc(t.scope || 'pack-publish')}</span></td>
-                  <td class="muted nowrap" title="${esc(t.created_at)}">${esc(fmtTime(t.created_at))}</td>
-                  <td class="muted nowrap" title="${esc(t.expires_at)}">${esc(fmtTime(t.expires_at))}</td>
-                  <td class="muted nowrap" title="${esc(t.last_used_at || '')}">${t.last_used_at ? esc(fmtTime(t.last_used_at)) : 'Never'}</td>
-                  <td class="nowrap"><button class="btn sm danger" data-action="revoke-token" data-token-id="${esc(t.id)}">Revoke</button></td>
+                  <td data-label="ID" class="nowrap"><code>${esc(t.id)}</code></td>
+                  <td data-label="Label"><b>${esc(t.label)}</b></td>
+                  <td data-label="Scope" class="nowrap"><span class="pill ${t.scope === 'trust-admin' ? 'warn' : (t.scope === 'client-release' ? 'accent' : 'ok')}">${esc(t.scope || 'pack-publish')}</span></td>
+                  <td data-label="Created" class="muted nowrap" title="${esc(t.created_at)}">${esc(fmtTime(t.created_at))}</td>
+                  <td data-label="Expires" class="muted nowrap" title="${esc(t.expires_at)}">${esc(fmtTime(t.expires_at))}</td>
+                  <td data-label="Last Used" class="muted nowrap" title="${esc(t.last_used_at || '')}">${t.last_used_at ? esc(fmtTime(t.last_used_at)) : 'Never'}</td>
+                  <td data-label="Action" class="nowrap"><button class="btn sm danger" data-action="revoke-token" data-token-id="${esc(t.id)}">Revoke</button></td>
                 </tr>
               `).join('')}
             </tbody>
@@ -748,7 +803,7 @@ async function loadExpiredTokens(opts = {}) {
 
   const tableHtml = `
     <div class="table-wrap">
-      <table>
+      <table class="resp-table">
         <thead>
           <tr>
             <th>ID</th>
@@ -770,14 +825,14 @@ async function loadExpiredTokens(opts = {}) {
               : `Expired: ${t.expires_at}`;
             return `
               <tr>
-                <td class="nowrap"><code>${esc(t.id)}</code></td>
-                ${showUserCol ? `<td class="nowrap"><b>${esc(t.user)}</b></td>` : ''}
-                <td>${esc(t.label)}</td>
-                <td class="nowrap"><span class="pill accent">${esc(t.scope || 'pack-publish')}</span></td>
-                <td class="nowrap"><span class="pill ${isRevoked ? 'err' : 'warn'} nowrap">${isRevoked ? 'Revoked' : 'Expired'}</span></td>
-                <td class="muted nowrap" title="${esc(t.created_at)}">${esc(fmtTime(t.created_at))}</td>
-                <td class="muted nowrap" title="${esc(endedTitle)}">${esc(fmtTime(endedIso))}</td>
-                <td class="muted nowrap" title="${esc(t.last_used_at || '')}">${t.last_used_at ? esc(fmtTime(t.last_used_at)) : 'Never'}</td>
+                <td data-label="ID" class="nowrap"><code>${esc(t.id)}</code></td>
+                ${showUserCol ? `<td data-label="User" class="nowrap"><b>${esc(t.user)}</b></td>` : ''}
+                <td data-label="Label"><b>${esc(t.label)}</b></td>
+                <td data-label="Scope" class="nowrap"><span class="pill">${esc(t.scope || 'pack-publish')}</span></td>
+                <td data-label="Status" class="nowrap"><span class="pill ${isRevoked ? 'err' : 'warn'} nowrap">${isRevoked ? 'Revoked' : 'Expired'}</span></td>
+                <td data-label="Created" class="muted nowrap" title="${esc(t.created_at)}">${esc(fmtTime(t.created_at))}</td>
+                <td data-label="Ended At" class="muted nowrap" title="${esc(endedTitle)}">${esc(fmtTime(endedIso))}</td>
+                <td data-label="Last Used" class="muted nowrap" title="${esc(t.last_used_at || '')}">${t.last_used_at ? esc(fmtTime(t.last_used_at)) : 'Never'}</td>
               </tr>
             `;
           }).join('')}
@@ -1288,7 +1343,7 @@ function openAuditModal(idx) {
               v.expires ? `expires ${esc(fmtTime(v.expires))}` : null,
             ].filter(Boolean).join(' · ');
             return `
-              <div class="card" style="background:var(--surface-2);margin:0.55rem 0;padding:0.9rem 1rem">
+              <div class="card-inset">
                 <div class="card-head" style="margin-bottom:0.45rem">
                   <div>
                     <b>${esc(v.pack)} / ${esc(v.variant)}</b>
@@ -1315,7 +1370,7 @@ function openAuditModal(idx) {
       for (const [vname, v] of Object.entries(vars)) {
         const diff = classifyVariantDiff(v.added, v.updated, v.removed);
         packCards.push(`
-          <div class="card" style="background:var(--surface-2);margin:0.55rem 0;padding:0.9rem 1rem">
+          <div class="card-inset">
             <div class="card-head" style="margin-bottom:0.45rem">
               <div>
                 <b>${esc(pname)} / ${esc(vname)}</b>
@@ -1438,7 +1493,7 @@ async function loadAudit(silent = false) {
   }
   const html = `
     <div class="table-wrap">
-      <table>
+      <table class="resp-table">
         <thead><tr><th>Time</th><th>User</th><th>Action</th><th>Key ID(s)</th><th>Details</th></tr></thead>
         <tbody>
           ${entries.map((e, idx) => {
@@ -1447,13 +1502,13 @@ async function loadAudit(silent = false) {
             const isOpen = openKeys.has(ekey);
             return `
               <tr>
-                <td class="muted nowrap" title="${esc(e.timestamp)}">${esc(fmtTime(e.timestamp))}</td>
-                <td class="nowrap"><b>${esc(e.user)}</b></td>
-                <td class="nowrap"><span class="pill accent nowrap">${esc(e.action)}</span></td>
-                <td class="nowrap">${(e.key_ids || []).map(k =>
+                <td data-label="Time" class="muted nowrap" title="${esc(e.timestamp)}">${esc(fmtTime(e.timestamp))}</td>
+                <td data-label="User" class="nowrap"><b>${esc(e.user)}</b></td>
+                <td data-label="Action" class="nowrap"><span class="pill accent nowrap">${esc(e.action)}</span></td>
+                <td data-label="Key ID(s)" class="nowrap">${(e.key_ids || []).length ? (e.key_ids || []).map(k =>
                   `<button type="button" class="key-chip" title="${esc(k)} (click to copy)" data-copy="${esc(k)}" data-copy-label="Copied full Key ID">${esc(k.slice(0,12))}…</button>`
-                ).join(' ')}</td>
-                <td>${renderAuditDetails(e, idx).replace('>View raw<', isOpen ? '>Hide raw<' : '>View raw<')}</td>
+                ).join(' ') : '<span class="muted">—</span>'}</td>
+                <td data-label="Details" class="cell-stack">${renderAuditDetails(e, idx).replace('>View raw<', isOpen ? '>Hide raw<' : '>View raw<')}</td>
               </tr>
               <tr id="audit-raw-row-${idx}" class="audit-raw-row${isOpen ? ' open visible' : ''}" data-entry-key="${esc(ekey)}">
                 <td colspan="5" class="audit-raw-cell">
@@ -1838,10 +1893,16 @@ function getCurrentFileDiffStatusMap() {
 
 function renderDraftDiff() {
   const card = document.getElementById('builderDiffCard');
+  const dirtyBadge = document.getElementById('builderDirtyBadge');
   if (!card) return;
   if (!DRAFT) {
     card.style.display = 'none';
+    if (dirtyBadge) dirtyBadge.style.display = 'none';
     return;
+  }
+  if (dirtyBadge) {
+    const savedDiff = SAVED_DRAFT_SNAPSHOT ? computeDraftDiff(SAVED_DRAFT_SNAPSHOT, DRAFT).totalChanges : 0;
+    dirtyBadge.style.display = savedDiff > 0 ? 'inline-flex' : 'none';
   }
   const { mode, label, baseline, hasLive, hasSaved } = activeDiffBaseline();
   if (!baseline) {
@@ -1910,7 +1971,7 @@ function renderDraftDiff() {
           </div>
           <div class="diff-grid" style="margin-top:0.35rem">
             ${d.variantDiffs.map(vd => `
-              <div style="background:var(--surface);border:1px solid var(--border);border-radius:8px;padding:0.55rem 0.75rem">
+              <div class="diff-subcard">
                 <div class="diff-section-head" style="margin-bottom:0.3rem">
                   <span>
                     <b>${esc(vd.name)}</b>
@@ -2402,8 +2463,8 @@ function renderDraftFilesTable() {
     return;
   }
   document.getElementById('bFilesTable').innerHTML = `
-    <div style="max-height:420px;overflow-y:auto">
-      <table>
+    <div class="table-wrap table-scroll">
+      <table class="resp-table">
         <thead><tr><th>Path</th><th>Source</th><th>Side</th><th>Size</th><th>SHA-256</th><th></th></tr></thead>
         <tbody>
           ${(() => {
@@ -2413,12 +2474,12 @@ function renderDraftFilesTable() {
               const badge = st ? ` <span class="pill ${st.cls}"${st.title ? ` title="${esc(st.title)}"` : ''}>${st.label}</span>` : '';
               return `
             <tr>
-              <td><code>${esc(f.path)}</code>${badge}${f.title ? ` <span class="muted">(${esc(f.title)})</span>` : ''}</td>
-              <td class="nowrap"><span class="pill ${f.source === 'modrinth' ? 'pq' : 'accent'}">${esc(f.source === 'modrinth' ? 'Modrinth CDN' : 'Local Blob')}</span></td>
-              <td class="nowrap">${f.environment ? `<span class="pill">${esc(f.environment)}</span>` : '<span class="muted">—</span>'}</td>
-              <td class="nowrap muted">${fmtBytes(f.size)}</td>
-              <td class="nowrap"><button type="button" class="key-chip" title="${esc(f.sha256)} (click to copy)" data-copy="${esc(f.sha256)}" data-copy-label="Copied SHA-256">${esc(f.sha256.slice(0,12))}…</button></td>
-              <td><button class="btn sm danger" data-action="remove-draft-file" data-idx="${idx}">Remove</button></td>
+              <td data-label="Path" class="cell-stack"><code>${esc(f.path)}</code>${badge}${f.title ? ` <span class="muted">(${esc(f.title)})</span>` : ''}</td>
+              <td data-label="Source" class="nowrap"><span class="pill ${f.source === 'modrinth' ? 'pq' : 'accent'}">${esc(f.source === 'modrinth' ? 'Modrinth CDN' : 'Local Blob')}</span></td>
+              <td data-label="Side" class="nowrap">${f.environment ? `<span class="pill">${esc(f.environment)}</span>` : '<span class="muted">—</span>'}</td>
+              <td data-label="Size" class="nowrap muted">${fmtBytes(f.size)}</td>
+              <td data-label="SHA-256" class="nowrap"><button type="button" class="key-chip" title="${esc(f.sha256)} (click to copy)" data-copy="${esc(f.sha256)}" data-copy-label="Copied SHA-256">${esc(f.sha256.slice(0,12))}…</button></td>
+              <td data-label="Action" class="nowrap"><button class="btn sm danger" data-action="remove-draft-file" data-idx="${idx}">Remove</button></td>
             </tr>`;
             }).join('');
           })()}
@@ -2579,12 +2640,12 @@ function renderDraftVariants() {
     const st = getVariantSearchState(vn);
     const otherVars = vnames.filter(o => o !== vn);
     return `
-      <div class="card" style="background:var(--surface-2);margin-bottom:0.8rem">
+      <div class="card-inset" style="margin-bottom:0.8rem">
         <div class="card-head">
           <div class="row-inline">
             <b>${esc(vn)}</b>
             <label class="muted">extends:
-              <select data-change="set-variant-extends" data-variant="${esc(vn)}" style="margin-left:0.3rem">
+              <select data-change="set-variant-extends" data-variant="${esc(vn)}" style="margin-left:0.35rem">
                 <option value="">(none)</option>
                 ${otherVars.map(o => `<option value="${esc(o)}" ${v.extends === o ? 'selected' : ''}>${esc(o)}</option>`).join('')}
               </select>
@@ -2596,8 +2657,8 @@ function renderDraftVariants() {
           </div>
           ${vnames.length > 1 ? `<button class="btn sm danger" data-action="remove-draft-variant" data-variant="${esc(vn)}">Remove Variant</button>` : ''}
         </div>
-        <div class="row-inline" style="margin-bottom:0.45rem">
-          <input id="vsearch-${esc(vn)}" type="text" value="${esc(st.q)}" data-variant-search="${esc(vn)}" placeholder="Search files to exclude (FTS5): mod name, path, client, modrinth…" style="flex:1;min-width:220px">
+        <div class="row-inline" style="margin-bottom:0.5rem">
+          <input id="vsearch-${esc(vn)}" class="input-flex" type="text" value="${esc(st.q)}" data-variant-search="${esc(vn)}" placeholder="Search files to exclude (FTS5): mod name, path, client, modrinth…">
           <button id="vclear-${esc(vn)}" type="button" class="btn sm" style="display:${st.q ? 'inline-flex' : 'none'}" data-action="clear-variant-search" data-variant="${esc(vn)}">Clear</button>
           <button type="button" class="btn sm filter-pill ${st.excludedOnly ? 'active' : ''}" data-action="toggle-variant-filter" data-variant="${esc(vn)}" data-filter="excluded">Excluded only</button>
           <button type="button" class="btn sm filter-pill ${st.clientOnly ? 'active' : ''}" data-action="toggle-variant-filter" data-variant="${esc(vn)}" data-filter="client">Client-only</button>
@@ -2607,23 +2668,23 @@ function renderDraftVariants() {
           ? `Click a file below to toggle it for <b>${esc(vn)}</b> (excluded <code>mods/*.jar</code> are downloaded as <code>.disabled</code> and players can re-enable them):`
           : `Click a file below to toggle exclusion from <b>${esc(vn)}</b>:`}</div>
         <div id="vchips-${esc(vn)}" class="chip-wrap variant-chips"></div>
-        <div class="row-inline" style="margin-top:0.5rem">
-          <input id="glob-${esc(vn)}" type="text" placeholder="Add exclude glob (e.g. shaderpacks/**)" style="width:270px">
+        <div class="row-inline" style="margin-top:0.55rem">
+          <input id="glob-${esc(vn)}" class="input-flex" type="text" placeholder="Add exclude glob (e.g. shaderpacks/**)" style="max-width:300px">
           <button class="btn sm" data-action="add-variant-glob" data-variant="${esc(vn)}">+ Exclude Glob</button>
           <span class="muted">${(v.exclude || []).filter(g => !baseFiles.some(f => f.path.toLowerCase() === g.toLowerCase())).map(g =>
             `<span class="pill warn" style="cursor:pointer" title="Click to remove glob" data-action="remove-variant-glob" data-variant="${esc(vn)}" data-glob="${esc(g)}">${esc(g)} &times;</span>`
           ).join(' ')}</span>
         </div>
-        <div style="margin-top:0.75rem;padding-top:0.65rem;border-top:1px solid var(--border)">
+        <div class="variant-overlay-box">
           <div class="row-inline">
             <span class="muted"><b>Variant Overlays:</b></span>
-            <input id="ovpath-${esc(vn)}" type="text" placeholder="overlay path (e.g. config/sodium-options.json)" style="width:270px">
+            <input id="ovpath-${esc(vn)}" class="input-flex" type="text" placeholder="overlay path (e.g. config/sodium-options.json)" style="max-width:320px">
             <input id="ovfile-${esc(vn)}" type="file" style="display:none" data-change="upload-variant-overlay" data-variant="${esc(vn)}">
             <button class="btn sm" data-action="trigger-click" data-target="ovfile-${esc(vn)}">Upload Overlay File</button>
           </div>
           <div id="ovprog-${esc(vn)}" style="margin-top:0.5rem"></div>
           ${(v.overlays || []).length ? `<div class="chip-wrap" style="margin-top:0.45rem">${v.overlays.map((ov, oi) =>
-            `<span class="pill accent">${esc(ov.path)} (${fmtBytes(ov.size)}) <button type="button" style="background:none;border:none;color:#fda4af;margin-left:4px;cursor:pointer;padding:0" data-action="remove-variant-overlay" data-variant="${esc(vn)}" data-idx="${oi}">&times;</button></span>`
+            `<span class="pill accent">${esc(ov.path)} (${fmtBytes(ov.size)}) <button type="button" class="pill-x" data-action="remove-variant-overlay" data-variant="${esc(vn)}" data-idx="${oi}">&times;</button></span>`
           ).join('')}</div>` : ''}
         </div>
       </div>
@@ -3157,13 +3218,13 @@ async function openModrinthModal(projectId, fallbackTitle, author) {
     const lic = proj.license && (proj.license.name || proj.license.id);
 
     const versionSection = (versions && versions.length) ? `
-      <div class="card" style="background:var(--surface-2);margin:0.85rem 0">
+      <div class="card-inset" style="margin:0.85rem 0">
         <div class="card-head" style="margin-bottom:0.5rem">
           <b>Select Version</b>
           <span class="muted">${versions.length} compatible build(s) for MC ${esc(DRAFT.minecraft || 'any')}${DRAFT.loader ? ' · ' + esc(DRAFT.loader.split(' ')[0]) : ''}</span>
         </div>
         <div class="row-inline">
-          <select id="mrModalVerSel" style="flex:1;min-width:220px" data-change="mr-version-preview">
+          <select id="mrModalVerSel" class="input-flex" data-change="mr-version-preview">
             ${versions.slice(0, 40).map((v, idx) => {
               const pf = (v.files || []).find(f => f.primary) || (v.files || [])[0];
               const sz = pf && pf.size ? ' · ' + fmtBytes(pf.size) : '';
@@ -3610,37 +3671,37 @@ async function refreshClientTrust() {
     const k = st.keys;
     const rel = st.release;
     box.innerHTML = `
-      <div class="stats" style="margin-bottom:0.85rem">
-        <div class="stat"><div class="label">Root Version</div><div class="val">${r ? 'v' + r.version : '—'}</div><div class="muted">${r ? r.threshold + ' of ' + r.keys.length + ' threshold' : ''}</div></div>
-        <div class="stat"><div class="label">Operational Keyset</div><div class="val">${k ? 'rev ' + k.revision : 'Not set'}</div><div>${k ? expiryBadge(k.days_remaining, k.expired) : ''}</div></div>
-        <div class="stat"><div class="label">Client Core Release</div><div class="val">${rel ? esc(rel.version) + ' (r' + rel.revision + ')' : 'Not set'}</div><div>${rel ? expiryBadge(rel.days_remaining, rel.expired) : ''}</div></div>
+      <div class="stats" style="margin-bottom:1rem">
+        <div class="stat"><div class="label">Root Version</div><div class="val">${r ? 'v' + r.version : '—'}</div><div class="sub">${r ? r.threshold + ' of ' + r.keys.length + ' threshold' : ''}</div></div>
+        <div class="stat"><div class="label">Operational Keyset</div><div class="val">${k ? 'rev ' + k.revision : 'Not set'}</div><div class="sub">${k ? expiryBadge(k.days_remaining, k.expired) : ''}</div></div>
+        <div class="stat"><div class="label">Client Core Release</div><div class="val">${rel ? esc(rel.version) + ' (r' + rel.revision + ')' : 'Not set'}</div><div class="sub">${rel ? expiryBadge(rel.days_remaining, rel.expired) : ''}</div></div>
       </div>
       ${r ? `
-        <h4 style="margin:0.6rem 0 0.35rem">Cold Root Keys (v${r.version}, threshold ${r.threshold}-of-${r.keys.length})</h4>
-        <div class="table-wrap"><table>
+        <h4>Cold Root Keys (v${r.version}, threshold ${r.threshold}-of-${r.keys.length})</h4>
+        <div class="table-wrap"><table class="resp-table">
           <thead><tr><th>Label</th><th>Key ID</th><th>Algorithm</th></tr></thead>
           <tbody>${r.keys.map(rk => `<tr>
-            <td><b>${esc(rk.label || '(unlabeled)')}</b></td>
-            <td><button type="button" class="key-chip" data-copy="${esc(rk.key_id)}" data-copy-label="Copied Root Key ID">${esc(rk.key_id)}</button></td>
-            <td><span class="pill pq">${esc(rk.alg)}</span></td>
+            <td data-label="Label"><b>${esc(rk.label || '(unlabeled)')}</b></td>
+            <td data-label="Key ID"><button type="button" class="key-chip" data-copy="${esc(rk.key_id)}" data-copy-label="Copied Root Key ID">${esc(rk.key_id)}</button></td>
+            <td data-label="Algorithm"><span class="pill pq">${esc(rk.alg)}</span></td>
           </tr>`).join('')}</tbody>
         </table></div>
       ` : ''}
       ${k ? `
-        <h4 style="margin:0.9rem 0 0.35rem">Active Operational Keys (rev ${k.revision} · thresholds: client=${k.thresholds.client}, pack=${k.thresholds.pack}, index=${k.thresholds.index} · expires ${esc(k.expires)})</h4>
-        <div class="table-wrap"><table>
+        <h4>Active Operational Keys (rev ${k.revision} · thresholds: client=${k.thresholds.client}, pack=${k.thresholds.pack}, index=${k.thresholds.index} · expires ${esc(k.expires)})</h4>
+        <div class="table-wrap"><table class="resp-table">
           <thead><tr><th>Label</th><th>Key ID</th><th>Roles</th><th>Packs Scope</th><th>Bound Principals</th></tr></thead>
           <tbody>${k.keys.map(ok => `<tr>
-            <td><b>${esc(ok.label || '(unlabeled)')}</b></td>
-            <td><button type="button" class="key-chip" data-copy="${esc(ok.key_id)}" data-copy-label="Copied Op Key ID">${esc(ok.key_id)}</button></td>
-            <td>${ok.roles.map(role => `<span class="pill accent">${esc(role)}</span>`).join(' ')}</td>
-            <td>${ok.packs ? esc(ok.packs.join(', ')) : '<span class="muted">*</span>'}</td>
-            <td>${ok.principals && ok.principals.length ? ok.principals.map(p => `<span class="pill ok nowrap">${esc(p)}</span>`).join(' ') : '<span class="muted">—</span>'}</td>
+            <td data-label="Label"><b>${esc(ok.label || '(unlabeled)')}</b></td>
+            <td data-label="Key ID"><button type="button" class="key-chip" data-copy="${esc(ok.key_id)}" data-copy-label="Copied Op Key ID">${esc(ok.key_id)}</button></td>
+            <td data-label="Roles">${ok.roles.map(role => `<span class="pill accent">${esc(role)}</span>`).join(' ')}</td>
+            <td data-label="Packs Scope">${ok.packs ? esc(ok.packs.join(', ')) : '<span class="muted">*</span>'}</td>
+            <td data-label="Bound Principals">${ok.principals && ok.principals.length ? ok.principals.map(p => `<span class="pill ok nowrap">${esc(p)}</span>`).join(' ') : '<span class="muted">—</span>'}</td>
           </tr>`).join('')}</tbody>
         </table></div>
       ` : ''}
       ${rel ? `
-        <h4 style="margin:0.9rem 0 0.35rem">Current <code>packsync-core.jar</code> Release</h4>
+        <h4>Current <code>packsync-core.jar</code> Release</h4>
         <div class="table-wrap"><table>
           <tbody>
             <tr><th>Version / Revision</th><td><b>${esc(rel.version)}</b> (rev ${rel.revision})</td></tr>
@@ -3756,6 +3817,9 @@ loadAll().catch(err => {
 
 // Delegated event listeners (strict CSP without 'unsafe-inline')
 document.addEventListener('click', (e) => {
+  if (!e.target.closest('.account-wrap')) {
+    closeAccountMenu();
+  }
   if (e.target && e.target.dataset && e.target.dataset.modalBg) {
     e.target.classList.remove('open');
     return;
@@ -3764,7 +3828,9 @@ document.addEventListener('click', (e) => {
   if (!el) return;
   const act = el.dataset.action;
   switch (act) {
-    case 'logout': logout(); break;
+    case 'toggle-theme': toggleTheme(); break;
+    case 'toggle-account-menu': toggleAccountMenu(); break;
+    case 'logout': closeAccountMenu(); logout(); break;
     case 'clear-pack-search': clearPackSearch(); break;
     case 'new-draft': newDraft(); break;
     case 'import-live-pack': importLivePack(); break;
@@ -3882,6 +3948,11 @@ document.addEventListener('error', (e) => {
 
 document.addEventListener('keydown', (e) => {
   if (e.key === 'Escape') {
+    closeAccountMenu();
     document.querySelectorAll('.modal-bg.open').forEach(m => m.classList.remove('open'));
+  }
+  if ((e.key === 'Enter' || e.key === ' ') && e.target && e.target.classList && e.target.classList.contains('dropzone')) {
+    e.preventDefault();
+    e.target.click();
   }
 });
