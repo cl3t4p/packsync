@@ -647,11 +647,16 @@ public final class Sync {
      * user toggles on optional (`disabled: true`) entries across launches and mod version updates.
      */
     private void resolveTargets(List<Entry> entries, Map<String, Map<String, Object>> oldState) throws IOException {
+        Map<String, String> oldPathByLower = new HashMap<>();
+        for (String oldPath : oldState.keySet()) {
+            oldPathByLower.putIfAbsent(oldPath.toLowerCase(Locale.ROOT), oldPath);
+        }
         Set<String> newPathsLower = new HashSet<>();
         Map<String, Integer> addedOptionalStemCount = new HashMap<>();
         for (Entry e : entries) {
-            newPathsLower.add(e.path.toLowerCase(Locale.ROOT));
-            if (e.disabled && !oldState.containsKey(e.path)) {
+            String lower = e.path.toLowerCase(Locale.ROOT);
+            newPathsLower.add(lower);
+            if (e.disabled && !oldState.containsKey(e.path) && !oldPathByLower.containsKey(lower)) {
                 String sk = normalizedStemKey(e.path);
                 addedOptionalStemCount.merge(sk, 1, Integer::sum);
             }
@@ -697,11 +702,26 @@ public final class Sync {
             assertNoSymlinkUnderRoot(root, e.disabledTarget);
             boolean enExists = Files.isRegularFile(e.enabledTarget, LinkOption.NOFOLLOW_LINKS);
             boolean disExists = Files.isRegularFile(e.disabledTarget, LinkOption.NOFOLLOW_LINKS);
-            Map<String, Object> oldMeta = oldState.get(e.path);
+            String oldKey = oldState.containsKey(e.path)
+                    ? e.path
+                    : oldPathByLower.get(e.path.toLowerCase(Locale.ROOT));
+            Map<String, Object> oldMeta = oldKey != null ? oldState.get(oldKey) : null;
             boolean wasOptional = oldMeta != null && Boolean.TRUE.equals(oldMeta.get("manifestDisabled"));
             boolean wasDis = oldMeta == null || Boolean.TRUE.equals(oldMeta.get("disabled"));
 
             if (wasOptional) {
+                if (!enExists && !disExists && oldKey != null && !oldKey.equals(e.path)) {
+                    try {
+                        Path oldEn = resolveSafe(oldKey);
+                        Path oldDis = safeDisabledSibling(oldKey);
+                        assertNoSymlinkUnderRoot(root, oldEn);
+                        if (oldDis != null) assertNoSymlinkUnderRoot(root, oldDis);
+                        enExists = Files.isRegularFile(oldEn, LinkOption.NOFOLLOW_LINKS);
+                        disExists = oldDis != null && Files.isRegularFile(oldDis, LinkOption.NOFOLLOW_LINKS);
+                    } catch (IllegalArgumentException ignored) {
+                        // ignore malformed legacy state key
+                    }
+                }
                 if (enExists && !disExists) {
                     e.targetDisabled = false;
                 } else if (disExists && !enExists) {

@@ -2415,20 +2415,31 @@ function syncDraftFromInputs() {
   }
   DRAFT.description = document.getElementById('bDesc').value.trim() || null;
   DRAFT.clean = document.getElementById('bClean').value.split(',').map(s => s.trim()).filter(Boolean);
-  const exp = document.getElementById('bExpDays').value.trim();
-  DRAFT.expires_days = /^[1-9]\d*$/.test(exp) ? Number(exp) : null;
-  const mcr = document.getElementById('bMinClientRev').value.trim();
-  DRAFT.min_client_revision = /^[1-9]\d*$/.test(mcr) ? Number(mcr) : null;
+  const expParsed = parseOptionalPositiveIntInput(document.getElementById('bExpDays'), 3650);
+  if (expParsed.ok) DRAFT.expires_days = expParsed.value;
+  const mcrParsed = parseOptionalPositiveIntInput(document.getElementById('bMinClientRev'));
+  if (mcrParsed.ok) DRAFT.min_client_revision = mcrParsed.value;
+}
+
+function parseOptionalPositiveIntInput(el, max = Number.MAX_SAFE_INTEGER) {
+  if (!el) return { ok: true, value: null };
+  if (el.validity && el.validity.badInput) return { ok: false, value: null };
+  const raw = String(el.value || '').trim();
+  if (!raw) return { ok: true, value: null };
+  if (!/^[1-9]\d*$/.test(raw)) return { ok: false, value: null };
+  const n = Number(raw);
+  if (!Number.isSafeInteger(n) || n < 1 || n > max) return { ok: false, value: null };
+  return { ok: true, value: n };
 }
 
 async function saveCurrentDraft(silent = false) {
-  const rawExp = document.getElementById('bExpDays').value.trim();
-  if (rawExp && !/^[1-9]\d*$/.test(rawExp)) {
-    toast('Expiry Days must be a positive whole number (>= 1)', 'err');
+  const expCheck = parseOptionalPositiveIntInput(document.getElementById('bExpDays'), 3650);
+  if (!expCheck.ok) {
+    toast('Expiry Days must be a positive whole number (1–3650)', 'err');
     return false;
   }
-  const rawMcr = document.getElementById('bMinClientRev').value.trim();
-  if (rawMcr && !/^[1-9]\d*$/.test(rawMcr)) {
+  const mcrCheck = parseOptionalPositiveIntInput(document.getElementById('bMinClientRev'));
+  if (!mcrCheck.ok) {
     toast('Min Client Rev must be a positive whole number (>= 1)', 'err');
     return false;
   }
@@ -2869,7 +2880,7 @@ function toggleVariantExclude(vn, path) {
     if (ownOv && ownOv.disabled && baseFile && ownOv.sha256 === baseFile.sha256
         && !ctrl.parentOv && !ctrl.ownGlob && !ctrl.parentEx) {
       v.overlays.splice(ctrl.ownOvIdx, 1);
-      if (ctrl.directExIdx >= 0) ex.splice(ctrl.directExIdx, 1);
+      if (ctrl.directExIdx >= 0) v.exclude = ex.filter(x => x.toLowerCase() !== pl);
       renderDraftVariants();
       renderDraftDiff();
       return;
@@ -2882,7 +2893,7 @@ function toggleVariantExclude(vn, path) {
     return;
   }
   if (ctrl.directExIdx >= 0) {
-    ex.splice(ctrl.directExIdx, 1);
+    v.exclude = ex.filter(x => x.toLowerCase() !== pl);
     if (ctrl.ownGlob) {
       toast(`Removed direct exclude, but "${path}" is still matched by glob "${ctrl.ownGlob}"`, 'info');
     } else if (ctrl.parentEx) {
@@ -2906,7 +2917,7 @@ function addVariantGlob(vn) {
   const g = inp.value.trim();
   if (!g) return;
   const ex = DRAFT.variants[vn].exclude || (DRAFT.variants[vn].exclude = []);
-  if (!ex.includes(g)) ex.push(g);
+  if (!ex.some(x => x.toLowerCase() === g.toLowerCase())) ex.push(g);
   inp.value = '';
   renderDraftVariants();
   renderDraftDiff();

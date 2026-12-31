@@ -577,15 +577,10 @@ pub fn import_live_pack_to_draft(data_dir: &Path, pack_name: &str) -> Result<Dra
         );
     }
 
-    let min_client_revision = manifests[&base_vn]
-        .min_client_revision
-        .filter(|&v| v >= 1)
-        .or_else(|| {
-            manifests
-                .values()
-                .filter_map(|m| m.min_client_revision.filter(|&v| v >= 1))
-                .max()
-        });
+    let min_client_revision = manifests
+        .values()
+        .filter_map(|m| m.min_client_revision.filter(|&v| v >= 1))
+        .max();
 
     Ok(DraftPack {
         name: pinfo.name.clone(),
@@ -4622,5 +4617,79 @@ mod tests {
             "expected downgrade warning, got: {:?}",
             res.warnings
         );
+    }
+
+    #[test]
+    fn import_live_pack_uses_max_min_client_revision_across_variants() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path();
+        let kp = HybridKeyPair::generate(Some("live".into())).unwrap();
+        let base_url = "https://packs.example.com";
+        let sha = hex::encode(Sha256::digest(b"core-jar"));
+        fs::create_dir_all(data_dir.join("blobs")).unwrap();
+        fs::write(data_dir.join("blobs").join(&sha), b"core-jar").unwrap();
+
+        let mk_mf = |variant: &str, min_client_rev: Option<u64>| ManifestPayload {
+            schema: 2,
+            pack: "demo".into(),
+            variant: variant.into(),
+            revision: 1,
+            generated: "2026-01-01T00:00:00Z".into(),
+            expires: None,
+            files: vec![ManifestFileEntry {
+                path: "mods/core.jar".into(),
+                sha256: sha.clone(),
+                size: 8,
+                url: format!("{base_url}/files/{sha}"),
+                disabled: false,
+            }],
+            clean: vec!["mods".into()],
+            min_keys_revision: None,
+            min_client_revision: min_client_rev,
+        };
+
+        let mut variants = BTreeMap::new();
+        for (vn, min_rev) in [("full", Some(2)), ("lite", Some(5))] {
+            let mf = mk_mf(vn, min_rev);
+            let bytes = serde_json::to_vec_pretty(&mf).unwrap();
+            let env = sign_envelope(&bytes, CTX_MANIFEST, &[&kp]).unwrap();
+            let vdir = data_dir.join("packs/demo").join(vn);
+            fs::create_dir_all(&vdir).unwrap();
+            fs::write(vdir.join("manifest.json"), serde_json::to_vec_pretty(&env).unwrap()).unwrap();
+            variants.insert(
+                vn.to_string(),
+                IndexVariantInfo {
+                    url: format!("{base_url}/packs/demo/{vn}/manifest.json"),
+                    files: 1,
+                    bytes: 8,
+                    revision: Some(1),
+                    manifest_sha256: Some(hex::encode(Sha256::digest(&bytes))),
+                    mrpack: None,
+                    mrpack_sha256: None,
+                    prism: None,
+                    prism_sha256: None,
+                },
+            );
+        }
+        let idx = IndexPayload {
+            schema: 2,
+            revision: 1,
+            generated: "2026-01-01T00:00:00Z".into(),
+            expires: None,
+            installer: None,
+            installer_sha256: None,
+            packs: vec![IndexPackInfo {
+                name: "demo".into(),
+                minecraft: Some("1.21.1".into()),
+                loader: Some("fabric 0.16.10".into()),
+                description: None,
+                variants,
+            }],
+        };
+        let idx_env = sign_envelope(&serde_json::to_vec_pretty(&idx).unwrap(), CTX_INDEX, &[&kp]).unwrap();
+        fs::write(data_dir.join("packs/index.json"), serde_json::to_vec_pretty(&idx_env).unwrap()).unwrap();
+
+        let draft = import_live_pack_to_draft(data_dir, "demo").unwrap();
+        assert_eq!(draft.min_client_revision, Some(5));
     }
 }

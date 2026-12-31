@@ -354,6 +354,8 @@ pub fn run_publish(opts: PublishOptions<'_>) -> Result<(), String> {
         }
         validate_expires_days(pack.expires_days)
             .map_err(|e| format!("{}: invalid expires_days: {e}", pj.display()))?;
+        validate_min_revisions(pack.min_keys_revision, pack.min_client_revision)
+            .map_err(|e| format!("{}: {e}", pj.display()))?;
         if !seen_names.insert(pack.name.clone()) {
             return Err(format!("duplicate pack name '{}'", pack.name));
         }
@@ -476,6 +478,30 @@ pub fn run_publish(opts: PublishOptions<'_>) -> Result<(), String> {
             let disabled_states =
                 compute_preview_disabled_states(old.as_ref(), &entries, &added, &updated, &removed);
 
+            if let Some(ref prev) = old {
+                if let Some(prev_keys) = prev.min_keys_revision
+                    && plan.pack.min_keys_revision.is_none_or(|cur| cur < prev_keys)
+                {
+                    let new_disp = plan
+                        .pack
+                        .min_keys_revision
+                        .map_or_else(|| "(none)".to_string(), |v| v.to_string());
+                    eprintln!(
+                        "  WARNING: [{name}/{vn}] min_keys_revision is being lowered/removed ({prev_keys} -> {new_disp}); freeze-defense pin weakened!"
+                    );
+                }
+                if let Some(prev_client) = prev.min_client_revision
+                    && plan.pack.min_client_revision.is_none_or(|cur| cur < prev_client)
+                {
+                    let new_disp = plan
+                        .pack
+                        .min_client_revision
+                        .map_or_else(|| "(none)".to_string(), |v| v.to_string());
+                    eprintln!(
+                        "  WARNING: [{name}/{vn}] min_client_revision is being lowered/removed ({prev_client} -> {new_disp}); older clients may be allowed to sync this variant"
+                    );
+                }
+            }
             if entries.iter().any(|e| e.disabled) && plan.pack.min_client_revision.is_none() {
                 eprintln!(
                     "  WARNING: [{name}/{vn}] manifest contains disabled-by-default mods (requires packsync-core v2.3.0+); older clients will install them enabled unless min_client_revision is set or clients self-update first"
@@ -490,10 +516,7 @@ pub fn run_publish(opts: PublishOptions<'_>) -> Result<(), String> {
                 expires: expires.clone(),
                 files: entries,
                 clean: plan.variants[vn].clean.clone(),
-                min_keys_revision: {
-                    validate_min_revisions(plan.pack.min_keys_revision, plan.pack.min_client_revision)?;
-                    plan.pack.min_keys_revision
-                },
+                min_keys_revision: plan.pack.min_keys_revision,
                 min_client_revision: plan.pack.min_client_revision,
             };
             let payload_bytes = serde_json::to_vec_pretty(&payload)
@@ -958,5 +981,61 @@ mod tests {
         assert!(iso_now_plus_days(Some(MAX_EXPIRES_DAYS + 1)).is_err());
         assert!(iso_now_plus_days(Some(u64::MAX)).is_err());
         assert!(iso_now_plus_days(Some(100_000_000_000)).is_err());
+    }
+
+    #[test]
+    fn run_publish_rejects_zero_min_revisions_before_writing_blobs_or_manifests() {
+        let dir = tempfile::tempdir().unwrap();
+        let src_ok = dir.path().join("pack-ok");
+        let src_bad = dir.path().join("pack-bad");
+        let data_dir = dir.path().join("data");
+        fs::create_dir_all(src_ok.join("mods")).unwrap();
+        fs::create_dir_all(src_bad.join("mods")).unwrap();
+        fs::write(src_ok.join("mods/a.jar"), b"ok-mod").unwrap();
+        fs::write(src_bad.join("mods/b.jar"), b"bad-mod").unwrap();
+        fs::write(
+            src_ok.join("pack.json"),
+            serde_json::to_string_pretty(&json!({
+                "name": "ok-pack",
+                "include": ["mods"],
+                "clean": ["mods"]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        fs::write(
+            src_bad.join("pack.json"),
+            serde_json::to_string_pretty(&json!({
+                "name": "bad-pack",
+                "include": ["mods"],
+                "clean": ["mods"],
+                "min_client_revision": 0
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let kp = HybridKeyPair::generate(Some("test".into())).unwrap();
+        let err = run_publish(PublishOptions {
+            sources: vec![src_ok, src_bad],
+            data_dir: data_dir.clone(),
+            public_base_url: "https://packs.example.com".into(),
+            signers: vec![&kp],
+            trusted_keys: None,
+            client_jar: None,
+            dry_run: false,
+            index_expires_days: None,
+            insecure_dev: false,
+        })
+        .unwrap_err();
+        assert!(err.contains("min_client_revision"), "got: {err}");
+        assert!(
+            !data_dir.join("blobs").exists(),
+            "no blobs should be ingested before Phase 1 validation succeeds"
+        );
+        assert!(
+            !data_dir.join("packs/ok-pack").exists(),
+            "earlier pack manifests must not be written when a later pack fails Phase 1 validation"
+        );
     }
 }

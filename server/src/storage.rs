@@ -778,7 +778,7 @@ pub fn verify_data_report_with_root(
                         }
                         let path_opt = item.get("path").and_then(Value::as_str);
                         let dis_val = match item.get("disabled") {
-                            None | Some(Value::Null) => Some(false),
+                            None => Some(false),
                             Some(Value::Bool(b)) => Some(*b),
                             Some(_) => {
                                 errors.push(format!(
@@ -1381,6 +1381,38 @@ mod tests {
             rep.errors.iter().any(|e| e.contains("invalid file paths") && e.contains("collides")),
             "expected disabled collision error, got: {:?}",
             rep.errors
+        );
+
+        // Also ensure `"disabled": null` is flagged (ManifestFileEntry serde rejects null for bool)
+        let null_dis_mf = serde_json::json!({
+            "schema": 2,
+            "pack": "demo",
+            "variant": "full",
+            "revision": 1,
+            "generated": "2026-01-01T00:00:00Z",
+            "files": [
+                {
+                    "path": "mods/core.jar",
+                    "sha256": sha,
+                    "size": blob_bytes.len(),
+                    "url": format!("{base_url}/files/{sha}"),
+                    "disabled": null
+                }
+            ],
+            "clean": ["mods"]
+        });
+        let null_env = crate::crypto::sign_envelope(
+            &serde_json::to_vec_pretty(&null_dis_mf).unwrap(),
+            crate::crypto::CTX_MANIFEST,
+            &[&kp],
+        )
+        .unwrap();
+        atomic_write_json(&dir.path().join("packs/demo/full/manifest.json"), &null_env).unwrap();
+        let rep2 = verify_data_report_with_root(dir.path(), None, None, true).unwrap();
+        assert!(
+            rep2.errors.iter().any(|e| e.contains("demo/full") && e.contains("non-boolean 'disabled'")),
+            "expected non-boolean disabled error for null, got: {:?}",
+            rep2.errors
         );
     }
 }

@@ -272,9 +272,19 @@ pub fn check_mods(
 ) -> Vec<String> {
     let mut warnings = Vec::new();
 
-    // Baseline universe of all jars across variants (or `full` if present, plus union)
+    // Baseline universe of all jars across variants (preferring `full` first, plus union)
     let mut full_like: BTreeMap<String, (String, PathBuf)> = BTreeMap::new();
-    for files in variant_files.values() {
+    if let Some(full_files) = variant_files.get("full") {
+        for (k, bf) in full_files {
+            full_like
+                .entry(k.clone())
+                .or_insert_with(|| (bf.path.clone(), bf.disk_path.clone()));
+        }
+    }
+    for (vname, files) in variant_files {
+        if vname == "full" {
+            continue;
+        }
         for (k, bf) in files {
             full_like
                 .entry(k.clone())
@@ -293,14 +303,24 @@ pub fn check_mods(
 
     for (vname, files) in variant_files {
         // 1. Check excluded (or default-disabled) jars against client-only metadata
-        for (k, (p, _)) in &full_like {
-            if files.get(k).is_some_and(|bf| !bf.disabled) {
-                continue;
-            }
+        for (k, (p, full_disk_path)) in &full_like {
+            let disabled_bf = match files.get(k) {
+                Some(bf) if !bf.disabled => continue,
+                Some(bf) => Some(bf),
+                None => None,
+            };
             if !p.to_ascii_lowercase().ends_with(".jar") {
                 continue;
             }
-            if let Some(m) = meta_map.get(k) {
+            let own_meta;
+            let meta_ref = match disabled_bf {
+                Some(bf) if &bf.disk_path != full_disk_path => {
+                    own_meta = read_mod_metadata(&bf.disk_path);
+                    own_meta.as_ref()
+                }
+                _ => meta_map.get(k),
+            };
+            if let Some(m) = meta_ref {
                 match m.loader {
                     ModLoader::FabricQuilt => {
                         if !m.environment.eq_ignore_ascii_case("client") {
@@ -448,6 +468,55 @@ mod tests {
         assert!(
             warns.iter().any(|w| w.contains("depends on 'missinglib', which is not in this variant")),
             "expected missing dependency warning, got: {warns:?}"
+        );
+    }
+
+    #[test]
+    fn check_mods_uses_full_and_entry_disk_path_for_non_client_only_warnings() {
+        let dir = tempfile::tempdir().unwrap();
+        let client_stub = dir.path().join("foo-client-stub.jar");
+        let shared_mod = dir.path().join("foo-shared.jar");
+        write_fabric_jar(&client_stub, "foo", "client", &[]);
+        write_fabric_jar(&shared_mod, "foo", "*", &[]);
+
+        // Alphabetically earlier variant `alpha` overlays mods/foo.jar with a client-only stub;
+        // `full` has the shared JAR and `lite` disables the shared JAR.
+        let mut alpha = BTreeMap::new();
+        alpha.insert(
+            "mods/foo.jar".into(),
+            BuiltFile {
+                path: "mods/foo.jar".into(),
+                disk_path: client_stub,
+                disabled: false,
+            },
+        );
+        let mut full = BTreeMap::new();
+        full.insert(
+            "mods/foo.jar".into(),
+            BuiltFile {
+                path: "mods/foo.jar".into(),
+                disk_path: shared_mod.clone(),
+                disabled: false,
+            },
+        );
+        let mut lite = BTreeMap::new();
+        lite.insert(
+            "mods/foo.jar".into(),
+            BuiltFile {
+                path: "mods/foo.jar".into(),
+                disk_path: shared_mod,
+                disabled: true,
+            },
+        );
+        let mut all = BTreeMap::new();
+        all.insert("alpha".into(), alpha);
+        all.insert("full".into(), full);
+        all.insert("lite".into(), lite);
+
+        let warns = check_mods(&all);
+        assert!(
+            warns.iter().any(|w| w.contains("[lite] mods/foo.jar is not client-only")),
+            "expected non-client-only warning for lite despite alpha overlay, got: {warns:?}"
         );
     }
 }
