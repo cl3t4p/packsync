@@ -9,9 +9,11 @@ use crate::packages::{
 };
 use crate::publish::{
     IndexPackInfo, IndexPayload, IndexVariantInfo, ManifestFileEntry, ManifestPayload,
-    compute_preview_disabled_states, compute_preview_url_changes, compute_variant_preview_warnings,
-    diff_files,
-    iso_now_plus_days, read_existing_index, read_existing_manifest,
+    compute_preview_disabled_states, compute_preview_url_changes,
+    compute_variant_preview_warnings_with_pack_pins,
+    diff_files, infer_base_url_from_index,
+    is_local_blob_url, iso_now_plus_days, pack_live_pins_from_disk, read_existing_index,
+    read_existing_manifest,
 };
 use crate::storage::{
     AuditLogEntry, DRAFT_BLOBS_DIR, PublishLock, append_audit_log, atomic_write_json,
@@ -805,6 +807,7 @@ fn verify_bundle_reader<R: Read + Seek>(
     let mut referenced_local_blobs: HashSet<String> = HashSet::new();
     let mut draft_blobs_to_promote: BTreeSet<String> = BTreeSet::new();
     let mut promoted_sizes: HashMap<String, u64> = HashMap::new();
+    let mut pack_pins_cache: HashMap<String, (Option<u64>, Option<u64>)> = HashMap::new();
 
     for (pack, variant, raw) in manifest_entries {
         let env: SignedEnvelope = serde_json::from_slice(&raw)
@@ -859,8 +862,9 @@ fn verify_bundle_reader<R: Read + Seek>(
         }
 
         // Check every local blob referenced by this manifest exists in bundle OR data/blobs/ with matching size
+        let inferred_base = infer_base_url_from_index(&index_payload, &pack, &variant);
         for f in &payload.files {
-            if f.url.ends_with(&format!("/files/{}", f.sha256)) {
+            if is_local_blob_url(&f.url, &f.sha256, inferred_base.as_deref()) {
                 referenced_local_blobs.insert(f.sha256.clone());
                 let disk_path = blobs_dir.join(&f.sha256);
                 if let Ok(meta) = fs::metadata(&disk_path)
@@ -908,7 +912,11 @@ fn verify_bundle_reader<R: Read + Seek>(
         let disabled_states =
             compute_preview_disabled_states(old.as_ref(), &payload.files, &added, &updated, &removed);
         let url_changes = compute_preview_url_changes(old.as_ref(), &payload.files, &updated);
-        let warnings = compute_variant_preview_warnings(old.as_ref(), &payload);
+        let pack_pins = *pack_pins_cache
+            .entry(pack.clone())
+            .or_insert_with(|| pack_live_pins_from_disk(data_dir, old_index.as_ref(), &pack));
+        let warnings =
+            compute_variant_preview_warnings_with_pack_pins(old.as_ref(), pack_pins, &payload);
         let total_bytes: u64 = payload.files.iter().map(|e| e.size).sum();
         variant_previews.push(VariantPreview {
             pack: pack.clone(),
@@ -1559,6 +1567,7 @@ pub fn apply_commit_request_with_policy(
     let mut draft_blobs_to_promote: BTreeSet<String> = BTreeSet::new();
     let mut promoted_bytes: u64 = 0;
     let mut seen_variants: HashSet<(String, String)> = HashSet::new();
+    let mut pack_pins_cache: HashMap<String, (Option<u64>, Option<u64>)> = HashMap::new();
 
     for m in req.manifests {
         if !is_valid_pack_name(&m.pack) || !is_valid_variant_name(&m.variant) {
@@ -1610,8 +1619,9 @@ pub fn apply_commit_request_with_policy(
             }
         }
 
+        let inferred_base = infer_base_url_from_index(&index_payload, &m.pack, &m.variant);
         for f in &payload.files {
-            if f.url.ends_with(&format!("/files/{}", f.sha256)) {
+            if is_local_blob_url(&f.url, &f.sha256, inferred_base.as_deref()) {
                 let bpath = blobs_dir.join(&f.sha256);
                 let dpath = draft_blobs_dir.join(&f.sha256);
                 if let Ok(meta) = fs::metadata(&bpath)
@@ -1657,7 +1667,11 @@ pub fn apply_commit_request_with_policy(
         let disabled_states =
             compute_preview_disabled_states(old.as_ref(), &payload.files, &added, &updated, &removed);
         let url_changes = compute_preview_url_changes(old.as_ref(), &payload.files, &updated);
-        let warnings = compute_variant_preview_warnings(old.as_ref(), &payload);
+        let pack_pins = *pack_pins_cache
+            .entry(m.pack.clone())
+            .or_insert_with(|| pack_live_pins_from_disk(data_dir, old_index.as_ref(), &m.pack));
+        let warnings =
+            compute_variant_preview_warnings_with_pack_pins(old.as_ref(), pack_pins, &payload);
         let total_bytes: u64 = payload.files.iter().map(|e| e.size).sum();
         key_ids.insert(kid.clone());
         variant_previews.push(VariantPreview {
@@ -2111,6 +2125,8 @@ fn prepare_offline_release(
             }
         }
 
+        let mut remote_mf_cache: HashMap<String, Option<ManifestPayload>> = HashMap::new();
+        let mut pack_live_pins_opt: Option<(Option<u64>, Option<u64>)> = None;
         let mut var_infos = BTreeMap::new();
         for (vn, vf) in &variant_files {
             let mut entries = Vec::with_capacity(vf.len());
@@ -2131,9 +2147,54 @@ fn prepare_offline_release(
             entries.sort_by(|a, b| a.path.cmp(&b.path));
 
             let old_remote = if let Some(ref srv) = validated_server {
-                fetch_remote_manifest(&agent, srv, name, vn, trusted_policy, &fallback_pks)?
+                if let Some(cached) = remote_mf_cache.get(vn) {
+                    cached.clone()
+                } else {
+                    let fetched = fetch_remote_manifest(&agent, srv, name, vn, trusted_policy, &fallback_pks)?;
+                    remote_mf_cache.insert(vn.clone(), fetched.clone());
+                    fetched
+                }
             } else {
                 None
+            };
+            let pack_live_pins = if old_remote.is_none() {
+                if let Some(pins) = pack_live_pins_opt {
+                    pins
+                } else {
+                    let mut pins: (Option<u64>, Option<u64>) = (None, None);
+                    if let (Some(srv), Some(ridx)) = (validated_server.as_ref(), remote_index.as_ref())
+                        && let Some(rp) = ridx.packs.iter().find(|p| &p.name == name)
+                    {
+                        for existing_vn in rp.variants.keys() {
+                            let mf_opt = if let Some(cached) = remote_mf_cache.get(existing_vn) {
+                                cached.clone()
+                            } else {
+                                let fetched = fetch_remote_manifest(
+                                    &agent,
+                                    srv,
+                                    name,
+                                    existing_vn,
+                                    trusted_policy,
+                                    &fallback_pks,
+                                )?;
+                                remote_mf_cache.insert(existing_vn.clone(), fetched.clone());
+                                fetched
+                            };
+                            if let Some(m) = mf_opt {
+                                if let Some(rk) = m.min_keys_revision.filter(|&v| v >= 1) {
+                                    pins.0 = Some(pins.0.map_or(rk, |cur| cur.max(rk)));
+                                }
+                                if let Some(rc) = m.min_client_revision.filter(|&v| v >= 1) {
+                                    pins.1 = Some(pins.1.map_or(rc, |cur| cur.max(rc)));
+                                }
+                            }
+                        }
+                    }
+                    pack_live_pins_opt = Some(pins);
+                    pins
+                }
+            } else {
+                (None, None)
             };
             let next_rev = old_remote.as_ref().map(|m| m.revision + 1).unwrap_or(1);
             let (added, updated, removed) = diff_files(old_remote.as_ref(), &entries);
@@ -2158,7 +2219,7 @@ fn prepare_offline_release(
                 min_keys_revision: pack.min_keys_revision,
                 min_client_revision: pack.min_client_revision,
             };
-            for w in compute_variant_preview_warnings(old_remote.as_ref(), &payload) {
+            for w in compute_variant_preview_warnings_with_pack_pins(old_remote.as_ref(), pack_live_pins, &payload) {
                 eprintln!("  WARNING: [{name}/{vn}] {w}");
             }
             let payload_bytes = serde_json::to_vec_pretty(&payload)
@@ -2178,7 +2239,11 @@ fn prepare_offline_release(
                     Some("disabled") => "  [disabled by default]",
                     _ => "",
                 };
-                println!("      + {p}{tag}");
+                let url_tag = match url_changes.get(p.as_str()) {
+                    Some([ou, nu]) => format!("  [URL CHANGED: {ou} -> {nu}]"),
+                    None => String::new(),
+                };
+                println!("      + {p}{tag}{url_tag}");
             }
             for p in &updated {
                 let tag = match disabled_states.get(p.as_str()).map(String::as_str) {
@@ -3230,7 +3295,7 @@ mod tests {
             min_client_revision: None,
             ..old.clone()
         };
-        let warns = compute_variant_preview_warnings(Some(&old), &new_mf);
+        let warns = crate::publish::compute_variant_preview_warnings(Some(&old), &new_mf);
         assert!(
             warns.iter().any(|w| w.contains("min_keys_revision") && w.contains("3 -> 1")),
             "expected min_keys_revision downgrade warning, got: {warns:?}"
@@ -3283,6 +3348,220 @@ mod tests {
         assert_eq!(
             url_changes.get("mods/iris.jar"),
             Some(&[old_url, new_url])
+        );
+    }
+
+    #[test]
+    fn bundle_and_commit_allow_external_files_sha_url_and_warn_on_renamed_variant_pin_drop() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path();
+        let kp = HybridKeyPair::generate(Some("test".into())).unwrap();
+        let pub_keys = vec![kp.to_public().unwrap()];
+        let policy = TrustPolicy::Static(&pub_keys);
+        let base_url = "https://packs.example.com";
+
+        let local_bytes = b"core-jar";
+        let local_sha = hex::encode(Sha256::digest(local_bytes));
+        let ext_sha = "e".repeat(64);
+        fs::create_dir_all(data_dir.join("blobs")).unwrap();
+        fs::write(data_dir.join("blobs").join(&local_sha), local_bytes).unwrap();
+
+        // Seed live pack `demo` with variant `lite` having pins min_keys=4, min_client=3
+        let live_mf = ManifestPayload {
+            schema: 2,
+            pack: "demo".into(),
+            variant: "lite".into(),
+            revision: 1,
+            generated: "2026-01-01T00:00:00Z".into(),
+            expires: None,
+            files: vec![ManifestFileEntry {
+                path: "mods/core.jar".into(),
+                sha256: local_sha.clone(),
+                size: local_bytes.len() as u64,
+                url: format!("{base_url}/files/{local_sha}"),
+                disabled: false,
+            }],
+            clean: vec!["mods".into()],
+            min_keys_revision: Some(4),
+            min_client_revision: Some(3),
+        };
+        let live_mf_bytes = serde_json::to_vec_pretty(&live_mf).unwrap();
+        let live_mf_sha = hex::encode(Sha256::digest(&live_mf_bytes));
+        let live_mf_env = sign_envelope(&live_mf_bytes, CTX_MANIFEST, &[&kp]).unwrap();
+        atomic_write_json(&data_dir.join("packs/demo/lite/manifest.json"), &live_mf_env).unwrap();
+
+        let mut live_vars = BTreeMap::new();
+        live_vars.insert(
+            "lite".into(),
+            IndexVariantInfo {
+                url: format!("{base_url}/packs/demo/lite/manifest.json"),
+                files: 1,
+                bytes: local_bytes.len() as u64,
+                revision: Some(1),
+                manifest_sha256: Some(live_mf_sha),
+                mrpack: None,
+                mrpack_sha256: None,
+                prism: None,
+                prism_sha256: None,
+            },
+        );
+        let live_idx = IndexPayload {
+            schema: 2,
+            revision: 1,
+            generated: "2026-01-01T00:00:00Z".into(),
+            expires: None,
+            packs: vec![IndexPackInfo {
+                name: "demo".into(),
+                minecraft: Some("1.21.1".into()),
+                loader: Some("fabric 0.16.10".into()),
+                description: None,
+                variants: live_vars,
+            }],
+            installer: None,
+            installer_sha256: None,
+        };
+        let live_idx_env = sign_envelope(&serde_json::to_vec_pretty(&live_idx).unwrap(), CTX_INDEX, &[&kp]).unwrap();
+        atomic_write_json(&data_dir.join("packs/index.json"), &live_idx_env).unwrap();
+
+        // New release renames `lite` -> `lite2`, drops both pins, and references an external `/files/<sha>` mirror URL
+        let new_mf = ManifestPayload {
+            schema: 2,
+            pack: "demo".into(),
+            variant: "lite2".into(),
+            revision: 1,
+            generated: "2026-01-02T00:00:00Z".into(),
+            expires: None,
+            files: vec![
+                ManifestFileEntry {
+                    path: "mods/core.jar".into(),
+                    sha256: local_sha.clone(),
+                    size: local_bytes.len() as u64,
+                    url: format!("{base_url}/files/{local_sha}"),
+                    disabled: false,
+                },
+                ManifestFileEntry {
+                    path: "mods/opt.jar".into(),
+                    sha256: ext_sha.clone(),
+                    size: 123,
+                    url: format!("https://mirror.example.com/files/{ext_sha}"),
+                    disabled: true,
+                },
+            ],
+            clean: vec!["mods".into()],
+            min_keys_revision: None,
+            min_client_revision: None,
+        };
+        let new_mf_bytes = serde_json::to_vec_pretty(&new_mf).unwrap();
+        let new_mf_sha = hex::encode(Sha256::digest(&new_mf_bytes));
+        let new_mf_env = sign_envelope(&new_mf_bytes, CTX_MANIFEST, &[&kp]).unwrap();
+
+        let mut new_vars = BTreeMap::new();
+        new_vars.insert(
+            "lite2".into(),
+            IndexVariantInfo {
+                url: format!("{base_url}/packs/demo/lite2/manifest.json"),
+                files: 2,
+                bytes: local_bytes.len() as u64 + 123,
+                revision: Some(1),
+                manifest_sha256: Some(new_mf_sha),
+                mrpack: None,
+                mrpack_sha256: None,
+                prism: None,
+                prism_sha256: None,
+            },
+        );
+        let new_idx = IndexPayload {
+            schema: 2,
+            revision: 2,
+            generated: "2026-01-02T00:00:00Z".into(),
+            expires: None,
+            packs: vec![IndexPackInfo {
+                name: "demo".into(),
+                minecraft: Some("1.21.1".into()),
+                loader: Some("fabric 0.16.10".into()),
+                description: None,
+                variants: new_vars,
+            }],
+            installer: None,
+            installer_sha256: None,
+        };
+        let new_idx_env = sign_envelope(&serde_json::to_vec_pretty(&new_idx).unwrap(), CTX_INDEX, &[&kp]).unwrap();
+
+        // 1. Test `.psbundle` preview
+        let bundle_path = dir.path().join("release.psbundle");
+        {
+            let f = File::create(&bundle_path).unwrap();
+            let mut zw = zip::ZipWriter::new(f);
+            let opts = zip::write::SimpleFileOptions::default();
+            let meta = BundleMeta {
+                format: BUNDLE_FORMAT.into(),
+                action: "publish".into(),
+                base_url: base_url.into(),
+                created_at: "2026-01-02T00:00:00Z".into(),
+                removed_variants: vec![("demo".into(), "lite".into())],
+                removed_packs: vec![],
+            };
+            zw.start_file("bundle.json", opts).unwrap();
+            zw.write_all(&serde_json::to_vec_pretty(&meta).unwrap()).unwrap();
+            zw.start_file("packs/index.json", opts).unwrap();
+            zw.write_all(&serde_json::to_vec_pretty(&new_idx_env).unwrap()).unwrap();
+            zw.start_file("packs/demo/lite2/manifest.json", opts).unwrap();
+            zw.write_all(&serde_json::to_vec_pretty(&new_mf_env).unwrap()).unwrap();
+            zw.finish().unwrap();
+        }
+        let preview = preview_psbundle_file_with_policy(
+            &bundle_path,
+            data_dir,
+            &policy,
+            None,
+            false,
+        )
+        .expect("bundle with external /files/<sha> mirror URL must be accepted");
+        assert_eq!(preview.variants.len(), 1);
+        let vp = &preview.variants[0];
+        assert!(
+            vp.warnings.iter().any(|w| w.contains("min_keys_revision") && w.contains("4 -> (none)")),
+            "expected bundle preview min_keys_revision downgrade warning on renamed variant, got: {:?}",
+            vp.warnings
+        );
+        assert!(
+            vp.warnings.iter().any(|w| w.contains("min_client_revision") && w.contains("3 -> (none)")),
+            "expected bundle preview min_client_revision downgrade warning on renamed variant, got: {:?}",
+            vp.warnings
+        );
+
+        // 2. Test direct commit apply
+        let commit_req = PublishCommitRequest {
+            action: "publish".into(),
+            index_envelope: new_idx_env,
+            manifests: vec![SignedManifestCommit {
+                pack: "demo".into(),
+                variant: "lite2".into(),
+                envelope: new_mf_env,
+            }],
+            removed_variants: vec![("demo".into(), "lite".into())],
+            removed_packs: vec![],
+        };
+        let commit_prev = apply_commit_request_with_policy(
+            commit_req,
+            data_dir,
+            &policy,
+            None,
+            "cli-token",
+            "alice",
+            false,
+        )
+        .expect("commit with external /files/<sha> mirror URL must be accepted");
+        let cvp = &commit_prev.variants[0];
+        assert!(
+            cvp.warnings.iter().any(|w| w.contains("min_keys_revision") && w.contains("4 -> (none)")),
+            "expected commit min_keys_revision downgrade warning on renamed variant, got: {:?}",
+            cvp.warnings
+        );
+        assert!(
+            cvp.warnings.iter().any(|w| w.contains("min_client_revision") && w.contains("3 -> (none)")),
+            "expected commit min_client_revision downgrade warning on renamed variant, got: {:?}",
+            cvp.warnings
         );
     }
 }

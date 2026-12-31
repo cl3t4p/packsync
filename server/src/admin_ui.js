@@ -1115,7 +1115,7 @@ function formatDisabledStateBadge(tag) {
   return '';
 }
 
-function formatReplacedLineHtml(pair, disabledStates = null) {
+function formatReplacedLineHtml(pair, disabledStates = null, urlChanges = null) {
   const f = splitFilePath(pair.from);
   const t = splitFilePath(pair.to);
   let stateBadge = '';
@@ -1128,10 +1128,11 @@ function formatReplacedLineHtml(pair, disabledStates = null) {
       stateBadge = formatDisabledStateBadge('disabled');
     }
   }
+  const urlBadge = (urlChanges && typeof urlChanges === 'object') ? formatUrlChangeBadge(urlChanges[pair.to]) : '';
   if (f.dir && f.dir === t.dir) {
-    return `<div class="diff-rep">&#8644; <span class="muted">${esc(f.dir)}</span><span class="diff-old">${esc(f.name)}</span><span class="diff-arrow">&rarr;</span><span class="diff-new">${esc(t.name)}</span>${stateBadge}</div>`;
+    return `<div class="diff-rep">&#8644; <span class="muted">${esc(f.dir)}</span><span class="diff-old">${esc(f.name)}</span><span class="diff-arrow">&rarr;</span><span class="diff-new">${esc(t.name)}</span>${stateBadge}${urlBadge}</div>`;
   }
-  return `<div class="diff-rep">&#8644; <span class="diff-old">${esc(pair.from)}</span><span class="diff-arrow">&rarr;</span><span class="diff-new">${esc(pair.to)}</span>${stateBadge}</div>`;
+  return `<div class="diff-rep">&#8644; <span class="diff-old">${esc(pair.from)}</span><span class="diff-arrow">&rarr;</span><span class="diff-new">${esc(pair.to)}</span>${stateBadge}${urlBadge}</div>`;
 }
 
 function formatUrlChangeBadge(pair) {
@@ -1143,10 +1144,11 @@ function renderDiffFileList(diff, emptyMsg = 'No file changes', disabledStates =
   const states = (disabledStates && typeof disabledStates === 'object') ? disabledStates : null;
   const urls = (urlChanges && typeof urlChanges === 'object') ? urlChanges : null;
   const items = [];
-  for (const r of diff.replaced) items.push(formatReplacedLineHtml(r, states));
+  for (const r of diff.replaced) items.push(formatReplacedLineHtml(r, states, urls));
   for (const x of diff.added) {
     const badge = states ? formatDisabledStateBadge(states[x]) : '';
-    items.push(`<div class="diff-add">+ ${esc(x)}${badge}</div>`);
+    const urlBadge = urls ? formatUrlChangeBadge(urls[x]) : '';
+    items.push(`<div class="diff-add">+ ${esc(x)}${badge}${urlBadge}</div>`);
   }
   for (const x of diff.updated) {
     const badge = states ? formatDisabledStateBadge(states[x]) : '';
@@ -1768,6 +1770,37 @@ function normalizedDraftFileUrl(f) {
   return u || null;
 }
 
+function draftFileUrlSourceOrigin(url) {
+  if (!url) return 'local';
+  try {
+    return new URL(url).origin.toLowerCase();
+  } catch {
+    return url;
+  }
+}
+
+function buildReplacedDiffItem(oldF, newF) {
+  const shaChanged = (oldF.sha256 || '') !== (newF.sha256 || '');
+  const oldUrl = normalizedDraftFileUrl(oldF);
+  const newUrl = normalizedDraftFileUrl(newF);
+  const urlChanged = !shaChanged
+    ? oldUrl !== newUrl
+    : draftFileUrlSourceOrigin(oldUrl) !== draftFileUrlSourceOrigin(newUrl);
+  return {
+    from: oldF.path,
+    to: newF.path,
+    oldSize: oldF.size || 0,
+    newSize: newF.size || 0,
+    shaChanged,
+    urlChanged,
+    oldUrl,
+    newUrl,
+    oldDisabled: Boolean(oldF.disabled),
+    newDisabled: Boolean(newF.disabled),
+    file: newF,
+  };
+}
+
 function computeFileListDiff(oldFiles, newFiles) {
   const oldMap = new Map();
   for (const f of (oldFiles || [])) oldMap.set(f.path.toLowerCase(), f);
@@ -1784,22 +1817,7 @@ function computeFileListDiff(oldFiles, newFiles) {
     if (!of) {
       rawAdded.push(nf);
     } else if (of.path !== nf.path) {
-      const shaChanged = (of.sha256 || '') !== (nf.sha256 || '');
-      const oldUrl = normalizedDraftFileUrl(of);
-      const newUrl = normalizedDraftFileUrl(nf);
-      replaced.push({
-        from: of.path,
-        to: nf.path,
-        oldSize: of.size || 0,
-        newSize: nf.size || 0,
-        shaChanged,
-        urlChanged: oldUrl !== newUrl,
-        oldUrl,
-        newUrl,
-        oldDisabled: Boolean(of.disabled),
-        newDisabled: Boolean(nf.disabled),
-        file: nf,
-      });
+      replaced.push(buildReplacedDiffItem(of, nf));
     } else {
       const shaChanged = (of.sha256 || '') !== (nf.sha256 || '');
       const disChanged = Boolean(of.disabled) !== Boolean(nf.disabled);
@@ -1838,15 +1856,7 @@ function computeFileListDiff(oldFiles, newFiles) {
     if (ai >= 0) {
       matchedRem.add(ri);
       matchedAdd.add(ai);
-      replaced.push({
-        from: rf.path,
-        to: rawAdded[ai].path,
-        oldSize: rf.size || 0,
-        newSize: rawAdded[ai].size || 0,
-        oldDisabled: Boolean(rf.disabled),
-        newDisabled: Boolean(rawAdded[ai].disabled),
-        file: rawAdded[ai],
-      });
+      replaced.push(buildReplacedDiffItem(rf, rawAdded[ai]));
     }
   }
 
@@ -1870,15 +1880,7 @@ function computeFileListDiff(oldFiles, newFiles) {
     if (best) {
       r.matched = true;
       best.matched = true;
-      replaced.push({
-        from: r.path,
-        to: best.path,
-        oldSize: r.f.size || 0,
-        newSize: best.f.size || 0,
-        oldDisabled: Boolean(r.f.disabled),
-        newDisabled: Boolean(best.f.disabled),
-        file: best.f,
-      });
+      replaced.push(buildReplacedDiffItem(r.f, best.f));
     }
   }
 
@@ -1895,15 +1897,7 @@ function computeFileListDiff(oldFiles, newFiles) {
       if (a && !(r.f.modrinth_project_id && a.f.modrinth_project_id && r.f.modrinth_project_id !== a.f.modrinth_project_id)) {
         r.matched = true;
         a.matched = true;
-        replaced.push({
-          from: r.path,
-          to: a.path,
-          oldSize: r.f.size || 0,
-          newSize: a.f.size || 0,
-          oldDisabled: Boolean(r.f.disabled),
-          newDisabled: Boolean(a.f.disabled),
-          file: a.f,
-        });
+        replaced.push(buildReplacedDiffItem(r.f, a.f));
       }
     }
   }

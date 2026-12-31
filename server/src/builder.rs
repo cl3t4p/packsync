@@ -1881,7 +1881,9 @@ pub fn export_unsigned_from_draft_with_mode(
         let files_map = build_draft_variant_files(draft, vn, rv, &mut warnings)?;
 
         let mut env_for_file = |f: &DraftFile| -> Option<String> {
-            if let Some(ref env) = f.environment {
+            if let Some(ref env) = f.environment
+                && !env.trim().is_empty()
+            {
                 return Some(env.clone());
             }
             let disk = resolve_local_blob(f)?;
@@ -2200,6 +2202,147 @@ pub fn sanitize_terminal_str(s: &str) -> String {
         .collect()
 }
 
+/// Formats per-file diff lines (`+`, `~`, `-`) for `run_sign_proposal` so each updated file
+/// renders on a single line with all applicable tags (disabled state and same-SHA URL changes),
+/// and returns any same-SHA size-mismatch security warnings.
+fn format_sign_proposal_file_diffs(
+    old_mf: Option<&ManifestPayload>,
+    new_files: &[ManifestFileEntry],
+) -> (Vec<String>, Vec<String>) {
+    let mut lines = Vec::new();
+    let mut size_warnings = Vec::new();
+    let (added, updated, removed) = diff_files(old_mf, new_files);
+    let url_changes = crate::publish::compute_preview_url_changes(old_mf, new_files, &updated);
+    let by_path: HashMap<&str, &ManifestFileEntry> =
+        new_files.iter().map(|f| (f.path.as_str(), f)).collect();
+    let old_meta: HashMap<&str, (&str, &str, u64, bool)> = old_mf
+        .map(|prev| {
+            prev.files
+                .iter()
+                .map(|f| {
+                    (
+                        f.path.as_str(),
+                        (f.sha256.as_str(), f.url.as_str(), f.size, f.disabled),
+                    )
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    for p in &added {
+        let f = by_path[p.as_str()];
+        let host = url::Url::parse(&f.url)
+            .ok()
+            .and_then(|u| u.host_str().map(ToString::to_string))
+            .unwrap_or_default();
+        let mut extra = Vec::new();
+        if f.disabled {
+            extra.push("disabled by default".to_string());
+        }
+        if let Some([ou, nu]) = url_changes.get(p.as_str()) {
+            extra.push(format!(
+                "URL CHANGED: {} -> {}",
+                sanitize_terminal_str(ou),
+                sanitize_terminal_str(nu),
+            ));
+        }
+        let extra_suffix = if extra.is_empty() {
+            String::new()
+        } else {
+            format!(" | {}", extra.join(" | "))
+        };
+        lines.push(format!(
+            "      + {}  [{} | sha256:{}…{}]",
+            sanitize_terminal_str(p),
+            sanitize_terminal_str(&host),
+            &f.sha256[..12],
+            extra_suffix
+        ));
+    }
+
+    for p in &updated {
+        let f = by_path[p.as_str()];
+        let host = url::Url::parse(&f.url)
+            .ok()
+            .and_then(|u| u.host_str().map(ToString::to_string))
+            .unwrap_or_default();
+        let prev = old_meta.get(p.as_str()).copied();
+        let sha_changed = prev.map(|(old_sha, _, _, _)| old_sha != f.sha256).unwrap_or(true);
+        let state_changed = prev.map(|(_, _, _, old_dis)| old_dis != f.disabled).unwrap_or(false);
+        let url_changed = prev.map(|(_, old_url, _, _)| old_url != f.url).unwrap_or(false);
+        if sha_changed {
+            let dis_tag = if state_changed {
+                let old_dis = prev.unwrap().3;
+                format!(
+                    " | DEFAULT STATE CHANGED: {} -> {}",
+                    if old_dis { "disabled" } else { "enabled" },
+                    if f.disabled { "disabled" } else { "enabled" },
+                )
+            } else if f.disabled {
+                " | disabled by default".to_string()
+            } else {
+                String::new()
+            };
+            lines.push(format!(
+                "      ~ {}  [{} | sha256:{}…{}]",
+                sanitize_terminal_str(p),
+                sanitize_terminal_str(&host),
+                &f.sha256[..12],
+                dis_tag
+            ));
+        } else {
+            let mut parts = Vec::new();
+            if state_changed {
+                let old_dis = prev.unwrap().3;
+                parts.push(format!(
+                    "DEFAULT STATE CHANGED: {} -> {}",
+                    if old_dis { "disabled" } else { "enabled" },
+                    if f.disabled { "disabled" } else { "enabled" },
+                ));
+            } else if f.disabled {
+                parts.push("disabled by default".to_string());
+            }
+            if url_changed {
+                let old_url = prev.unwrap().1;
+                parts.push(format!(
+                    "URL CHANGED: {} -> {}",
+                    sanitize_terminal_str(old_url),
+                    sanitize_terminal_str(&f.url),
+                ));
+            }
+            lines.push(format!(
+                "      ~ {}  [{}]",
+                sanitize_terminal_str(p),
+                parts.join(" | ")
+            ));
+        }
+    }
+
+    if old_mf.is_some() {
+        for f in new_files {
+            if let Some(&(old_sha, _, old_size, _)) = old_meta.get(f.path.as_str())
+                && old_sha == f.sha256
+                && old_size != f.size
+            {
+                size_warnings.push(format!(
+                    "{} size changed ({} -> {}) without sha256 change!",
+                    sanitize_terminal_str(&f.path),
+                    old_size,
+                    f.size
+                ));
+            }
+        }
+    }
+
+    for p in &removed {
+        let was_dis = old_meta.get(p.as_str()).map(|x| x.3).unwrap_or(false);
+        let dis_tag = if was_dis { "  [was disabled by default]" } else { "" };
+        lines.push(format!("      - {}{}", sanitize_terminal_str(p), dis_tag));
+    }
+
+    (lines, size_warnings)
+}
+
 pub fn run_sign_proposal(opts: SignProposalOptions<'_>) -> Result<(), String> {
     let raw = fs::read_to_string(&opts.input)
         .map_err(|e| format!("read {}: {e}", opts.input.display()))?;
@@ -2372,6 +2515,12 @@ pub fn run_sign_proposal(opts: SignProposalOptions<'_>) -> Result<(), String> {
             m.payload.files.iter().map(|f| (f.path.as_str(), f.disabled)),
         )
         .map_err(|e| format!("{}/{}: {e}", m.pack, m.variant))?;
+        if m.payload.files.is_empty() && !m.payload.clean.is_empty() {
+            return Err(format!(
+                "{}/{}: empty files list with non-empty clean",
+                m.pack, m.variant
+            ));
+        }
         for c in &m.payload.clean {
             check_path(c).map_err(|e| format!("{}/{}: bad clean folder '{c}': {e}", m.pack, m.variant))?;
         }
@@ -2830,6 +2979,9 @@ pub fn run_sign_proposal(opts: SignProposalOptions<'_>) -> Result<(), String> {
     );
     println!("------------------------------------------------------------");
 
+    let mut live_mf_cache: HashMap<(String, String), Option<ManifestPayload>> = HashMap::new();
+    let mut pack_live_pins_cache: HashMap<String, (Option<u64>, Option<u64>, bool)> = HashMap::new();
+
     for m in &prop.manifests {
         let mut modrinth_cnt = 0usize;
         let mut local_cnt = 0usize;
@@ -2964,6 +3116,9 @@ pub fn run_sign_proposal(opts: SignProposalOptions<'_>) -> Result<(), String> {
         } else {
             None
         };
+        if validated_server_override.is_some() {
+            live_mf_cache.insert((m.pack.clone(), m.variant.clone()), old_mf.clone());
+        }
 
         let rev_label = match old_mf.as_ref() {
             Some(prev) => format!("rev {} -> rev {}", prev.revision, m.payload.revision),
@@ -3037,6 +3192,121 @@ pub fn run_sign_proposal(opts: SignProposalOptions<'_>) -> Result<(), String> {
                     ));
                 }
             }
+        } else if let (Some(srv), Some(li)) = (validated_server_override.as_deref(), live_index.as_ref())
+            && let Some(live_p) = li.packs.iter().find(|p| p.name == m.pack)
+            && !live_p.variants.is_empty()
+        {
+            let (pack_keys, pack_client, any_unverified) =
+                if let Some(&cached) = pack_live_pins_cache.get(&m.pack) {
+                    cached
+                } else {
+                    let mut max_keys: Option<u64> = None;
+                    let mut max_client: Option<u64> = None;
+                    let mut unverified = false;
+                    for (existing_vn, existing_vi) in &live_p.variants {
+                        let fetched = if let Some(cached_mf) =
+                            live_mf_cache.get(&(m.pack.clone(), existing_vn.clone()))
+                        {
+                            cached_mf.clone()
+                        } else {
+                            let url = format!(
+                                "{}/packs/{}/{}/manifest.json",
+                                srv.trim_end_matches('/'),
+                                m.pack,
+                                existing_vn
+                            );
+                            let res_mf = match agent.get(&url).call() {
+                                Ok(mut r) if r.status().as_u16() == 200 => {
+                                    match r.body_mut().read_json::<crate::crypto::SignedEnvelope>() {
+                                        Ok(env) => match verify_live_manifest(&env, &m.pack) {
+                                            Ok((bytes, _)) => match serde_json::from_slice::<ManifestPayload>(&bytes) {
+                                                Ok(parsed)
+                                                    if parsed.pack == m.pack
+                                                        && parsed.variant == *existing_vn =>
+                                                {
+                                                    let live_bytes: u64 = parsed.files.iter().map(|f| f.size).sum();
+                                                    let live_sha = hex::encode(Sha256::digest(&bytes));
+                                                    let idx_mismatch = existing_vi.files != parsed.files.len()
+                                                        || existing_vi.bytes != live_bytes
+                                                        || existing_vi.revision.map(|r| r != parsed.revision).unwrap_or(false)
+                                                        || existing_vi
+                                                            .manifest_sha256
+                                                            .as_deref()
+                                                            .map(|s| !s.eq_ignore_ascii_case(&live_sha))
+                                                            .unwrap_or(false);
+                                                    if idx_mismatch {
+                                                        unverified = true;
+                                                        None
+                                                    } else {
+                                                        Some(parsed)
+                                                    }
+                                                }
+                                                _ => {
+                                                    unverified = true;
+                                                    None
+                                                }
+                                            },
+                                            Err(_) => {
+                                                unverified = true;
+                                                None
+                                            }
+                                        },
+                                        Err(_) => {
+                                            unverified = true;
+                                            None
+                                        }
+                                    }
+                                }
+                                _ => {
+                                    unverified = true;
+                                    None
+                                }
+                            };
+                            live_mf_cache.insert((m.pack.clone(), existing_vn.clone()), res_mf.clone());
+                            res_mf
+                        };
+                        if let Some(parsed) = fetched {
+                            if let Some(rk) = parsed.min_keys_revision.filter(|&v| v >= 1) {
+                                max_keys = Some(max_keys.map_or(rk, |cur| cur.max(rk)));
+                            }
+                            if let Some(rc) = parsed.min_client_revision.filter(|&v| v >= 1) {
+                                max_client = Some(max_client.map_or(rc, |cur| cur.max(rc)));
+                            }
+                        } else {
+                            unverified = true;
+                        }
+                    }
+                    let tup = (max_keys, max_client, unverified);
+                    pack_live_pins_cache.insert(m.pack.clone(), tup);
+                    tup
+                };
+            if any_unverified {
+                sensitive_index_change = true;
+                mf_warnings.push(format!(
+                    "could not verify all existing live variants of '{}' to confirm pack-wide freeze-defense pins",
+                    sanitize_terminal_str(&m.pack)
+                ));
+            }
+            if let Some(old_v) = pack_keys
+                && m.payload.min_keys_revision.is_none_or(|new_v| new_v < old_v)
+            {
+                let new_disp = m.payload.min_keys_revision.map_or_else(|| "(none)".to_string(), |v| v.to_string());
+                println!("    MIN KEYS REVISION CHANGED (vs pack live pin): {old_v} -> {new_disp}");
+                sensitive_index_change = true;
+                mf_warnings.push(format!(
+                    "MIN KEYS REVISION LOWERED/REMOVED ({old_v} -> {new_disp}) — freeze-defense pin weakened!"
+                ));
+            }
+            if let Some(old_v) = pack_client
+                && m.payload.min_client_revision.is_none_or(|new_v| new_v < old_v)
+            {
+                let new_disp = m.payload.min_client_revision.map_or_else(|| "(none)".to_string(), |v| v.to_string());
+                println!("    MIN CLIENT REVISION CHANGED (vs pack live pin): {old_v} -> {new_disp}");
+                sensitive_index_change = true;
+                mf_warnings.push(format!(
+                    "MIN CLIENT REVISION LOWERED/REMOVED ({old_v} -> {new_disp}) — freeze-defense pin weakened!"
+                ));
+            }
         }
         if m.payload.files.iter().any(|f| f.disabled) && m.payload.min_client_revision.is_none() {
             mf_warnings.push(
@@ -3047,101 +3317,14 @@ pub fn run_sign_proposal(opts: SignProposalOptions<'_>) -> Result<(), String> {
         for w in &mf_warnings {
             eprintln!("    WARNING: {w}");
         }
-        let (added, updated, removed) = diff_files(old_mf.as_ref(), &m.payload.files);
-        let by_path: HashMap<&str, &ManifestFileEntry> =
-            m.payload.files.iter().map(|f| (f.path.as_str(), f)).collect();
-        let old_meta: HashMap<&str, (&str, &str, u64, bool)> = old_mf
-            .as_ref()
-            .map(|prev| {
-                prev.files
-                    .iter()
-                    .map(|f| (f.path.as_str(), (f.sha256.as_str(), f.url.as_str(), f.size, f.disabled)))
-                    .collect()
-            })
-            .unwrap_or_default();
-        for p in &added {
-            let f = by_path[p.as_str()];
-            let host = url::Url::parse(&f.url)
-                .ok()
-                .and_then(|u| u.host_str().map(ToString::to_string))
-                .unwrap_or_default();
-            let dis_tag = if f.disabled { " | disabled by default" } else { "" };
-            println!(
-                "      + {}  [{} | sha256:{}…{}]",
-                sanitize_terminal_str(p),
-                sanitize_terminal_str(&host),
-                &f.sha256[..12],
-                dis_tag
-            );
+        let (diff_lines, size_tamper_warnings) =
+            format_sign_proposal_file_diffs(old_mf.as_ref(), &m.payload.files);
+        for line in &diff_lines {
+            println!("{line}");
         }
-        for p in &updated {
-            let f = by_path[p.as_str()];
-            let host = url::Url::parse(&f.url)
-                .ok()
-                .and_then(|u| u.host_str().map(ToString::to_string))
-                .unwrap_or_default();
-            let prev = old_meta.get(p.as_str()).copied();
-            let sha_changed = prev.map(|(old_sha, _, _, _)| old_sha != f.sha256).unwrap_or(true);
-            let state_changed = prev.map(|(_, _, _, old_dis)| old_dis != f.disabled).unwrap_or(false);
-            if sha_changed {
-                let dis_tag = if state_changed {
-                    let old_dis = prev.unwrap().3;
-                    format!(
-                        " | DEFAULT STATE CHANGED: {} -> {}",
-                        if old_dis { "disabled" } else { "enabled" },
-                        if f.disabled { "disabled" } else { "enabled" },
-                    )
-                } else if f.disabled {
-                    " | disabled by default".to_string()
-                } else {
-                    String::new()
-                };
-                println!(
-                    "      ~ {}  [{} | sha256:{}…{}]",
-                    sanitize_terminal_str(p),
-                    sanitize_terminal_str(&host),
-                    &f.sha256[..12],
-                    dis_tag
-                );
-            } else if state_changed {
-                let old_dis = prev.unwrap().3;
-                println!(
-                    "      ~ {}  [DEFAULT STATE CHANGED: {} -> {}]",
-                    sanitize_terminal_str(p),
-                    if old_dis { "disabled" } else { "enabled" },
-                    if f.disabled { "disabled" } else { "enabled" },
-                );
-            }
-        }
-        if old_mf.is_some() {
-            for f in &m.payload.files {
-                if let Some(&(old_sha, old_url, old_size, _old_dis)) = old_meta.get(f.path.as_str())
-                    && old_sha == f.sha256
-                {
-                    if old_url != f.url {
-                        println!(
-                            "      ~ {}  [URL CHANGED: {} -> {}]",
-                            sanitize_terminal_str(&f.path),
-                            sanitize_terminal_str(old_url),
-                            sanitize_terminal_str(&f.url),
-                        );
-                    }
-                    if old_size != f.size {
-                        sensitive_index_change = true;
-                        eprintln!(
-                            "    WARNING: {} size changed ({} -> {}) without sha256 change!",
-                            sanitize_terminal_str(&f.path),
-                            old_size,
-                            f.size
-                        );
-                    }
-                }
-            }
-        }
-        for p in &removed {
-            let was_dis = old_meta.get(p.as_str()).map(|x| x.3).unwrap_or(false);
-            let dis_tag = if was_dis { "  [was disabled by default]" } else { "" };
-            println!("      - {}{}", sanitize_terminal_str(p), dis_tag);
+        for w in &size_tamper_warnings {
+            sensitive_index_change = true;
+            eprintln!("    WARNING: {w}");
         }
     }
     if !prop.removed_variants.is_empty() {
@@ -5721,5 +5904,509 @@ mod tests {
             "existing variant that already had None should not emit false downgrade warning: {:?}",
             res.warnings
         );
+    }
+
+    #[test]
+    fn draft_export_empty_environment_falls_back_to_local_jar_metadata() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path();
+        let base_url = "https://packs.example.com";
+        fs::create_dir_all(data_dir.join(DRAFT_BLOBS_DIR)).unwrap();
+
+        let make_fabric_jar = |id: &str, env: &str| -> (String, u64) {
+            let mut cur = std::io::Cursor::new(Vec::new());
+            {
+                let mut zw = zip::ZipWriter::new(&mut cur);
+                zw.start_file("fabric.mod.json", zip::write::SimpleFileOptions::default())
+                    .unwrap();
+                let meta = serde_json::json!({
+                    "schemaVersion": 1,
+                    "id": id,
+                    "environment": env,
+                });
+                use std::io::Write;
+                zw.write_all(meta.to_string().as_bytes()).unwrap();
+                zw.finish().unwrap();
+            }
+            let bytes = cur.into_inner();
+            let sha = hex::encode(Sha256::digest(&bytes));
+            let sz = bytes.len() as u64;
+            fs::write(data_dir.join(DRAFT_BLOBS_DIR).join(&sha), &bytes).unwrap();
+            (sha, sz)
+        };
+
+        let (client_sha, client_sz) = make_fabric_jar("iris", "client");
+        let (shared_sha, shared_sz) = make_fabric_jar("create", "*");
+
+        let mut variants = BTreeMap::new();
+        variants.insert(
+            "lite".into(),
+            DraftVariant {
+                extends: None,
+                exclude: vec!["mods/iris.jar".into(), "mods/create.jar".into()],
+                overlays: vec![],
+                clean: None,
+                disable_excluded_mods: true,
+            },
+        );
+        let draft = DraftPack {
+            name: "demo".into(),
+            minecraft: Some("1.21.1".into()),
+            loader: Some("fabric 0.16.10".into()),
+            description: None,
+            clean: vec!["mods".into()],
+            expires_days: None,
+            min_client_revision: Some(2),
+            files: vec![
+                DraftFile {
+                    path: "mods/iris.jar".into(),
+                    sha256: client_sha,
+                    size: client_sz,
+                    url: None,
+                    source: "blob".into(),
+                    title: None,
+                    modrinth_project_id: None,
+                    modrinth_version_id: None,
+                    environment: Some("".into()),
+                    disabled: false,
+                },
+                DraftFile {
+                    path: "mods/create.jar".into(),
+                    sha256: shared_sha,
+                    size: shared_sz,
+                    url: None,
+                    source: "blob".into(),
+                    title: None,
+                    modrinth_project_id: None,
+                    modrinth_version_id: None,
+                    environment: Some("   ".into()),
+                    disabled: false,
+                },
+            ],
+            variants,
+        };
+
+        let res = export_unsigned_from_draft_with_mode(&draft, data_dir, base_url, "alice", false).unwrap();
+        assert!(
+            !res.warnings.iter().any(|w| w.contains("mods/iris.jar")),
+            "empty environment string must fall back to local client-only JAR metadata: {:?}",
+            res.warnings
+        );
+        assert!(
+            res.warnings.iter().any(|w| w.contains("mods/create.jar") && w.contains("environment=\"*\"")),
+            "whitespace environment string must fall back to local JAR metadata: {:?}",
+            res.warnings
+        );
+    }
+
+    #[test]
+    fn run_sign_proposal_rejects_empty_files_with_non_empty_clean() {
+        let dir = tempfile::tempdir().unwrap();
+        let kp = crate::crypto::HybridKeyPair::generate(Some("t".into())).unwrap();
+        let base_url = "https://packs.example.com";
+
+        let mf = ManifestPayload {
+            schema: 2,
+            pack: "demo".into(),
+            variant: "lite".into(),
+            revision: 1,
+            generated: "2026-01-01T00:00:00Z".into(),
+            expires: None,
+            files: vec![],
+            clean: vec!["mods".into()],
+            min_keys_revision: None,
+            min_client_revision: None,
+        };
+        let mf_bytes = serde_json::to_vec_pretty(&mf).unwrap();
+        let mf_sha = hex::encode(Sha256::digest(&mf_bytes));
+        let mut vars = BTreeMap::new();
+        vars.insert(
+            "lite".into(),
+            IndexVariantInfo {
+                url: format!("{base_url}/packs/demo/lite/manifest.json"),
+                files: 0,
+                bytes: 0,
+                revision: Some(1),
+                manifest_sha256: Some(mf_sha),
+                mrpack: None,
+                mrpack_sha256: None,
+                prism: None,
+                prism_sha256: None,
+            },
+        );
+        let prop = UnsignedReleaseProposal {
+            format: UNSIGNED_FORMAT.into(),
+            action: "publish".into(),
+            created_at: "2026-01-01T00:00:00Z".into(),
+            created_by: "tester".into(),
+            base_url: base_url.into(),
+            index_payload: IndexPayload {
+                schema: 2,
+                revision: 1,
+                generated: "2026-01-01T00:00:00Z".into(),
+                expires: None,
+                packs: vec![IndexPackInfo {
+                    name: "demo".into(),
+                    minecraft: None,
+                    loader: None,
+                    description: None,
+                    variants: vars,
+                }],
+                installer: None,
+                installer_sha256: None,
+            },
+            manifests: vec![UnsignedManifestProposal {
+                pack: "demo".into(),
+                variant: "lite".into(),
+                payload: mf,
+            }],
+            removed_variants: vec![],
+            removed_packs: vec![],
+        };
+        let prop_path = dir.path().join("empty-clean.psunsigned");
+        fs::write(&prop_path, serde_json::to_vec_pretty(&prop).unwrap()).unwrap();
+        let err = run_sign_proposal(SignProposalOptions {
+            input: prop_path,
+            out_bundle: Some(dir.path().join("out.psbundle")),
+            push: false,
+            token: None,
+            signers: vec![&kp],
+            trusted_policy: None,
+            client_jar: None,
+            server_override: None,
+            yes: true,
+            allow_index_changes: true,
+            insecure_dev: false,
+        })
+        .unwrap_err();
+        assert!(
+            err.contains("empty files list with non-empty clean"),
+            "expected empty files with clean rejection, got: {err}"
+        );
+    }
+
+    #[test]
+    fn format_sign_proposal_file_diffs_merges_disabled_and_url_tags_on_single_line() {
+        let sha_a = "a".repeat(64);
+        let sha_b = "b".repeat(64);
+        let sha_c = "c".repeat(64);
+        let old = ManifestPayload {
+            schema: 2,
+            pack: "demo".into(),
+            variant: "lite".into(),
+            revision: 1,
+            generated: "2026-01-01T00:00:00Z".into(),
+            expires: None,
+            files: vec![
+                ManifestFileEntry {
+                    path: "mods/stay-dis.jar".into(),
+                    sha256: sha_a.clone(),
+                    size: 100,
+                    url: format!("https://packs.example.com/files/{sha_a}"),
+                    disabled: true,
+                },
+                ManifestFileEntry {
+                    path: "mods/toggle-and-url.jar".into(),
+                    sha256: sha_b.clone(),
+                    size: 200,
+                    url: format!("https://packs.example.com/files/{sha_b}"),
+                    disabled: false,
+                },
+                ManifestFileEntry {
+                    path: "mods/CaseRename.jar".into(),
+                    sha256: sha_c.clone(),
+                    size: 300,
+                    url: format!("https://packs.example.com/files/{sha_c}"),
+                    disabled: true,
+                },
+            ],
+            clean: vec!["mods".into()],
+            min_keys_revision: None,
+            min_client_revision: None,
+        };
+        let new_files = vec![
+            ManifestFileEntry {
+                path: "mods/stay-dis.jar".into(),
+                sha256: sha_a.clone(),
+                size: 100,
+                url: "https://cdn.modrinth.com/data/x/versions/1/stay-dis.jar".into(),
+                disabled: true,
+            },
+            ManifestFileEntry {
+                path: "mods/toggle-and-url.jar".into(),
+                sha256: sha_b.clone(),
+                size: 201, // intentional same-SHA size tamper
+                url: "https://cdn.modrinth.com/data/y/versions/1/toggle-and-url.jar".into(),
+                disabled: true,
+            },
+            ManifestFileEntry {
+                path: "mods/caserename.jar".into(),
+                sha256: sha_c.clone(),
+                size: 300,
+                url: "https://cdn.modrinth.com/data/z/versions/1/caserename.jar".into(),
+                disabled: true,
+            },
+        ];
+
+        let (lines, size_warns) = format_sign_proposal_file_diffs(Some(&old), &new_files);
+        let stay_lines: Vec<&String> = lines.iter().filter(|l| l.contains("mods/stay-dis.jar")).collect();
+        assert_eq!(stay_lines.len(), 1, "expected single line for stay-dis.jar, got: {lines:?}");
+        assert!(
+            stay_lines[0].contains("disabled by default") && stay_lines[0].contains("URL CHANGED:"),
+            "expected both disabled and URL CHANGED tags on one line, got: {}",
+            stay_lines[0]
+        );
+
+        let toggle_lines: Vec<&String> = lines.iter().filter(|l| l.contains("mods/toggle-and-url.jar")).collect();
+        assert_eq!(toggle_lines.len(), 1, "must not duplicate ~ line when state and URL both change: {lines:?}");
+        assert!(
+            toggle_lines[0].contains("DEFAULT STATE CHANGED: enabled -> disabled")
+                && toggle_lines[0].contains("URL CHANGED:"),
+            "expected both DEFAULT STATE CHANGED and URL CHANGED tags on one line, got: {}",
+            toggle_lines[0]
+        );
+
+        assert!(
+            lines.iter().any(|l| l.contains("+ mods/caserename.jar") && l.contains("URL CHANGED:")),
+            "expected case-only rename + line to surface URL CHANGED, got: {lines:?}"
+        );
+        assert!(
+            size_warns.iter().any(|w| w.contains("mods/toggle-and-url.jar") && w.contains("200 -> 201")),
+            "expected same-SHA size tamper warning, got: {size_warns:?}"
+        );
+    }
+
+    #[test]
+    fn run_sign_proposal_blocks_auto_sign_when_renamed_variant_drops_pack_live_pins() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let dir = tempfile::tempdir().unwrap();
+        let kp = crate::crypto::HybridKeyPair::generate(Some("t".into())).unwrap();
+        let mod_sha = "a".repeat(64);
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base_url = format!("http://{addr}");
+
+        let live_mf = ManifestPayload {
+            schema: 2,
+            pack: "demo".into(),
+            variant: "lite".into(),
+            revision: 1,
+            generated: "2026-01-01T00:00:00Z".into(),
+            expires: None,
+            files: vec![ManifestFileEntry {
+                path: "mods/core.jar".into(),
+                sha256: mod_sha.clone(),
+                size: 10,
+                url: format!("{base_url}/files/{mod_sha}"),
+                disabled: false,
+            }],
+            clean: vec!["mods".into()],
+            min_keys_revision: Some(4),
+            min_client_revision: Some(3),
+        };
+        let live_mf_bytes = serde_json::to_vec_pretty(&live_mf).unwrap();
+        let live_mf_sha = hex::encode(Sha256::digest(&live_mf_bytes));
+        let live_mf_env_json = serde_json::to_string(
+            &crate::crypto::sign_envelope(&live_mf_bytes, crate::crypto::CTX_MANIFEST, &[&kp]).unwrap(),
+        )
+        .unwrap();
+
+        let mut live_vars = BTreeMap::new();
+        live_vars.insert(
+            "lite".into(),
+            IndexVariantInfo {
+                url: format!("{base_url}/packs/demo/lite/manifest.json"),
+                files: 1,
+                bytes: 10,
+                revision: Some(1),
+                manifest_sha256: Some(live_mf_sha),
+                mrpack: None,
+                mrpack_sha256: None,
+                prism: None,
+                prism_sha256: None,
+            },
+        );
+        let live_idx = IndexPayload {
+            schema: 2,
+            revision: 1,
+            generated: "2026-01-01T00:00:00Z".into(),
+            expires: None,
+            packs: vec![IndexPackInfo {
+                name: "demo".into(),
+                minecraft: Some("1.21.1".into()),
+                loader: Some("fabric 0.16.10".into()),
+                description: None,
+                variants: live_vars,
+            }],
+            installer: None,
+            installer_sha256: None,
+        };
+        let live_idx_env_json = serde_json::to_string(
+            &crate::crypto::sign_envelope(
+                &serde_json::to_vec_pretty(&live_idx).unwrap(),
+                crate::crypto::CTX_INDEX,
+                &[&kp],
+            )
+            .unwrap(),
+        )
+        .unwrap();
+
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_srv = stop.clone();
+        let srv_handle = std::thread::spawn(move || {
+            listener.set_nonblocking(true).unwrap();
+            while !stop_srv.load(std::sync::atomic::Ordering::Acquire) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let mut buf = [0u8; 4096];
+                        let n = stream.read(&mut buf).unwrap_or(0);
+                        let req = String::from_utf8_lossy(&buf[..n]);
+                        let path = req
+                            .lines()
+                            .next()
+                            .and_then(|l| l.split_whitespace().nth(1))
+                            .unwrap_or("");
+                        let (status, body) = match path {
+                            "/packs/index.json" => ("200 OK", live_idx_env_json.as_str()),
+                            "/packs/demo/lite/manifest.json" => ("200 OK", live_mf_env_json.as_str()),
+                            _ => ("404 Not Found", "{}"),
+                        };
+                        let resp = format!(
+                            "HTTP/1.1 {status}
+Content-Type: application/json
+Content-Length: {}
+Connection: close
+
+{body}",
+                            body.len()
+                        );
+                        let _ = stream.write_all(resp.as_bytes());
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let make_proposal = |min_keys: Option<u64>, min_client: Option<u64>| -> PathBuf {
+            let new_mf = ManifestPayload {
+                schema: 2,
+                pack: "demo".into(),
+                variant: "lite2".into(),
+                revision: 1,
+                generated: "2026-01-02T00:00:00Z".into(),
+                expires: None,
+                files: vec![ManifestFileEntry {
+                    path: "mods/core.jar".into(),
+                    sha256: mod_sha.clone(),
+                    size: 10,
+                    url: format!("{base_url}/files/{mod_sha}"),
+                    disabled: false,
+                }],
+                clean: vec!["mods".into()],
+                min_keys_revision: min_keys,
+                min_client_revision: min_client,
+            };
+            let new_mf_bytes = serde_json::to_vec_pretty(&new_mf).unwrap();
+            let new_mf_sha = hex::encode(Sha256::digest(&new_mf_bytes));
+            let mut vars = BTreeMap::new();
+            vars.insert(
+                "lite2".into(),
+                IndexVariantInfo {
+                    url: format!("{base_url}/packs/demo/lite2/manifest.json"),
+                    files: 1,
+                    bytes: 10,
+                    revision: Some(1),
+                    manifest_sha256: Some(new_mf_sha),
+                    mrpack: None,
+                    mrpack_sha256: None,
+                    prism: None,
+                    prism_sha256: None,
+                },
+            );
+            let prop = UnsignedReleaseProposal {
+                format: UNSIGNED_FORMAT.into(),
+                action: "publish".into(),
+                created_at: "2026-01-02T00:00:00Z".into(),
+                created_by: "tester".into(),
+                base_url: base_url.clone(),
+                index_payload: IndexPayload {
+                    schema: 2,
+                    revision: 2,
+                    generated: "2026-01-02T00:00:00Z".into(),
+                    expires: None,
+                    packs: vec![IndexPackInfo {
+                        name: "demo".into(),
+                        minecraft: Some("1.21.1".into()),
+                        loader: Some("fabric 0.16.10".into()),
+                        description: None,
+                        variants: vars,
+                    }],
+                    installer: None,
+                    installer_sha256: None,
+                },
+                manifests: vec![UnsignedManifestProposal {
+                    pack: "demo".into(),
+                    variant: "lite2".into(),
+                    payload: new_mf,
+                }],
+                removed_variants: vec![("demo".into(), "lite".into())],
+                removed_packs: vec![],
+            };
+            let path = dir.path().join(format!(
+                "prop-{}-{}.psunsigned",
+                min_keys.unwrap_or(0),
+                min_client.unwrap_or(0)
+            ));
+            fs::write(&path, serde_json::to_vec_pretty(&prop).unwrap()).unwrap();
+            path
+        };
+
+        // 1. Renamed variant dropping live pins must block `--yes` auto-sign
+        let bad_prop = make_proposal(None, None);
+        let err = run_sign_proposal(SignProposalOptions {
+            input: bad_prop,
+            out_bundle: Some(dir.path().join("bad.psbundle")),
+            push: false,
+            token: None,
+            signers: vec![&kp],
+            trusted_policy: None,
+            client_jar: None,
+            server_override: Some(base_url.clone()),
+            yes: true,
+            allow_index_changes: false,
+            insecure_dev: true,
+        })
+        .unwrap_err();
+        assert!(
+            err.contains("refusing to auto-sign (--yes)"),
+            "expected --yes auto-sign to be blocked when renamed variant drops pack live pins, got: {err}"
+        );
+
+        // 2. Renamed variant preserving live pins (>= 4, >= 3) succeeds with `--yes`
+        let ok_prop = make_proposal(Some(4), Some(3));
+        run_sign_proposal(SignProposalOptions {
+            input: ok_prop,
+            out_bundle: Some(dir.path().join("ok.psbundle")),
+            push: false,
+            token: None,
+            signers: vec![&kp],
+            trusted_policy: None,
+            client_jar: None,
+            server_override: Some(base_url.clone()),
+            yes: true,
+            allow_index_changes: false,
+            insecure_dev: true,
+        })
+        .expect("expected --yes auto-sign to succeed when renamed variant preserves pack live pins");
+
+        stop.store(true, std::sync::atomic::Ordering::Release);
+        let _ = srv_handle.join();
     }
 }

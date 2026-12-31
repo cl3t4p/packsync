@@ -762,6 +762,9 @@ pub fn verify_data_report_with_root(
                 if let Err(e) = crate::publish::validate_min_revisions(min_keys_rev, min_client_rev) {
                     errors.push(format!("{pack}/{variant} {e}"));
                 }
+                let inferred_base = parsed_index
+                    .as_ref()
+                    .and_then(|idx| crate::publish::infer_base_url_from_index(idx, pack, variant));
                 let mut file_count = 0usize;
                 let mut total_bytes = 0u64;
                 if let Some(files) = val.get("files").and_then(Value::as_array) {
@@ -771,7 +774,9 @@ pub fn verify_data_report_with_root(
                         let sha = item.get("sha256").and_then(Value::as_str).unwrap_or("");
                         let url = item.get("url").and_then(Value::as_str).unwrap_or("");
                         total_bytes = total_bytes.saturating_add(item.get("size").and_then(Value::as_u64).unwrap_or(0));
-                        if url.ends_with(&format!("/files/{sha}")) && !verified_blobs.contains(sha) {
+                        if crate::publish::is_local_blob_url(url, sha, inferred_base.as_deref())
+                            && !verified_blobs.contains(sha)
+                        {
                             errors.push(format!(
                                 "{pack}/{variant} references missing or corrupt local blob {sha}"
                             ));
@@ -1412,6 +1417,85 @@ mod tests {
         assert!(
             rep2.errors.iter().any(|e| e.contains("demo/full") && e.contains("non-boolean 'disabled'")),
             "expected non-boolean disabled error for null, got: {:?}",
+            rep2.errors
+        );
+    }
+
+    #[test]
+    fn verify_allows_external_files_sha_url_while_still_catching_missing_local_blob() {
+        let dir = tempfile::tempdir().unwrap();
+        let kp = crate::crypto::HybridKeyPair::generate(Some("t".into())).unwrap();
+        let base_url = "https://packs.example.com";
+        let local_bytes = b"local-mod-jar";
+        let local_sha = hex::encode(Sha256::digest(local_bytes));
+        let ext_sha = "e".repeat(64);
+        fs::create_dir_all(dir.path().join("blobs")).unwrap();
+        fs::write(dir.path().join("blobs").join(&local_sha), local_bytes).unwrap();
+
+        let mf = serde_json::json!({
+            "schema": 2,
+            "pack": "demo",
+            "variant": "lite",
+            "revision": 1,
+            "generated": "2026-01-01T00:00:00Z",
+            "files": [
+                {
+                    "path": "mods/local.jar",
+                    "sha256": local_sha,
+                    "size": local_bytes.len(),
+                    "url": format!("{base_url}/files/{local_sha}")
+                },
+                {
+                    "path": "mods/ext-mirror.jar",
+                    "sha256": ext_sha,
+                    "size": 123,
+                    "url": format!("https://mirror.example.com/files/{ext_sha}"),
+                    "disabled": true
+                }
+            ],
+            "clean": ["mods"]
+        });
+        let mf_bytes = serde_json::to_vec_pretty(&mf).unwrap();
+        let mf_sha = hex::encode(Sha256::digest(&mf_bytes));
+        let mf_env = crate::crypto::sign_envelope(&mf_bytes, crate::crypto::CTX_MANIFEST, &[&kp]).unwrap();
+        atomic_write_json(&dir.path().join("packs/demo/lite/manifest.json"), &mf_env).unwrap();
+
+        let idx = serde_json::json!({
+            "schema": 2,
+            "revision": 1,
+            "generated": "2026-01-01T00:00:00Z",
+            "packs": [{
+                "name": "demo",
+                "variants": {
+                    "lite": {
+                        "url": format!("{base_url}/packs/demo/lite/manifest.json"),
+                        "files": 2,
+                        "bytes": local_bytes.len() + 123,
+                        "revision": 1,
+                        "manifest_sha256": mf_sha
+                    }
+                }
+            }]
+        });
+        let idx_bytes = serde_json::to_vec_pretty(&idx).unwrap();
+        let idx_env = crate::crypto::sign_envelope(&idx_bytes, crate::crypto::CTX_INDEX, &[&kp]).unwrap();
+        atomic_write_json(&dir.path().join("packs/index.json"), &idx_env).unwrap();
+
+        let rep = verify_data_report_with_root(dir.path(), None, None, true).unwrap();
+        assert!(rep.ok, "external /files/<sha> mirror URL must not fail verify: {:?}", rep.errors);
+
+        // Deleting the true local blob must still be detected, while external mirror remains accepted
+        fs::remove_file(dir.path().join("blobs").join(&local_sha)).unwrap();
+        let rep2 = verify_data_report_with_root(dir.path(), None, None, true).unwrap();
+        assert!(!rep2.ok);
+        assert!(
+            rep2.errors.iter().any(|e| e.contains(&local_sha)),
+            "expected missing local blob error for {local_sha}, got: {:?}",
+            rep2.errors
+        );
+        assert!(
+            !rep2.errors.iter().any(|e| e.contains(&ext_sha)),
+            "must not flag external mirror URL {ext_sha} as local blob: {:?}",
             rep2.errors
         );
     }

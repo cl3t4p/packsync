@@ -263,8 +263,94 @@ pub(crate) fn compute_preview_disabled_states(
     out
 }
 
+/// Infers this server's public base URL from `packs/index.json` (preferring the matching
+/// `(pack, variant)` entry, then any pack variant URL, then `installer`).
+pub(crate) fn infer_base_url_from_index(
+    idx: &IndexPayload,
+    pack: &str,
+    variant: &str,
+) -> Option<String> {
+    if let Some(pinfo) = idx.packs.iter().find(|p| p.name == pack)
+        && let Some(vi) = pinfo.variants.get(variant)
+        && let Some(base) = vi
+            .url
+            .strip_suffix(&format!("/packs/{pack}/{variant}/manifest.json"))
+            .map(|b| b.trim_end_matches('/').to_string())
+            .filter(|b| !b.is_empty())
+    {
+        return Some(base);
+    }
+    for pinfo in &idx.packs {
+        for (vn, vi) in &pinfo.variants {
+            if let Some(base) = vi
+                .url
+                .strip_suffix(&format!("/packs/{}/{vn}/manifest.json", pinfo.name))
+                .map(|b| b.trim_end_matches('/').to_string())
+                .filter(|b| !b.is_empty())
+            {
+                return Some(base);
+            }
+        }
+    }
+    idx.installer.as_deref().and_then(|u| {
+        u.strip_suffix("/packsync-installer.jar")
+            .map(|b| b.trim_end_matches('/').to_string())
+            .filter(|b| !b.is_empty())
+    })
+}
+
+/// Returns true if `url` points to a local blob served by this server (`/files/<sha256>`).
+/// When `base_url` is known, requires an exact `<base_url>/files/<sha256>` match so external
+/// mirror URLs that happen to end with `/files/<sha256>` are not misclassified as local blobs.
+pub(crate) fn is_local_blob_url(url: &str, sha256: &str, base_url: Option<&str>) -> bool {
+    if let Some(base) = base_url.map(|b| b.trim().trim_end_matches('/')).filter(|b| !b.is_empty()) {
+        url == format!("{base}/files/{sha256}")
+    } else {
+        url.ends_with(&format!("/files/{sha256}"))
+    }
+}
+
+/// Computes the maximum live `(min_keys_revision, min_client_revision)` across all existing
+/// published variants of `pack_name` on disk (used as fallback baseline for newly added or renamed variants).
+pub(crate) fn pack_live_pins_from_disk(
+    data_dir: &Path,
+    old_index: Option<&IndexPayload>,
+    pack_name: &str,
+) -> (Option<u64>, Option<u64>) {
+    let pdir = data_dir.join("packs").join(pack_name);
+    let mut variant_names: BTreeSet<String> = BTreeSet::new();
+    if let Some(idx) = old_index
+        && let Some(pinfo) = idx.packs.iter().find(|p| p.name == pack_name)
+    {
+        variant_names.extend(pinfo.variants.keys().cloned());
+    }
+    if variant_names.is_empty()
+        && pdir.is_dir()
+        && let Ok(rd) = fs::read_dir(&pdir)
+    {
+        for entry in rd.flatten() {
+            if entry.path().is_dir() {
+                variant_names.insert(entry.file_name().to_string_lossy().into_owned());
+            }
+        }
+    }
+    let mut max_keys: Option<u64> = None;
+    let mut max_client: Option<u64> = None;
+    for vn in variant_names {
+        if let Some(m) = read_existing_manifest(&pdir.join(&vn).join("manifest.json")) {
+            if let Some(rk) = m.min_keys_revision.filter(|&v| v >= 1) {
+                max_keys = Some(max_keys.map_or(rk, |cur| cur.max(rk)));
+            }
+            if let Some(rc) = m.min_client_revision.filter(|&v| v >= 1) {
+                max_client = Some(max_client.map_or(rc, |cur| cur.max(rc)));
+            }
+        }
+    }
+    (max_keys, max_client)
+}
+
 /// Computes source URL changes keyed by manifest file path (`path -> [old_url, new_url]`) for
-/// updated entries whose download URL changed.
+/// updated entries (and case-only renamed entries) whose download URL changed.
 pub(crate) fn compute_preview_url_changes(
     old: Option<&ManifestPayload>,
     new_files: &[ManifestFileEntry],
@@ -278,6 +364,11 @@ pub(crate) fn compute_preview_url_changes(
         .iter()
         .map(|e| (e.path.as_str(), e.url.as_str()))
         .collect();
+    let old_by_lower: HashMap<String, (&str, &str)> = prev
+        .files
+        .iter()
+        .map(|e| (e.path.to_ascii_lowercase(), (e.path.as_str(), e.url.as_str())))
+        .collect();
     let new_urls: HashMap<&str, &str> = new_files
         .iter()
         .map(|e| (e.path.as_str(), e.url.as_str()))
@@ -290,37 +381,62 @@ pub(crate) fn compute_preview_url_changes(
             out.insert(p.clone(), [ou.to_string(), nu.to_string()]);
         }
     }
+    for e in new_files {
+        if old_urls.contains_key(e.path.as_str()) {
+            continue;
+        }
+        if let Some(&(old_path, old_url)) = old_by_lower.get(&e.path.to_ascii_lowercase())
+            && old_path != e.path
+            && old_url != e.url
+        {
+            out.insert(e.path.clone(), [old_url.to_string(), e.url.clone()]);
+        }
+    }
     out
 }
 
 /// Computes human-readable warnings for a manifest update (freeze-defense pin downgrades/removals
 /// and disabled-by-default mods emitted without `min_client_revision`).
+#[cfg(test)]
 pub(crate) fn compute_variant_preview_warnings(
     old: Option<&ManifestPayload>,
     new_payload: &ManifestPayload,
 ) -> Vec<String> {
+    compute_variant_preview_warnings_with_pack_pins(old, (None, None), new_payload)
+}
+
+/// Like `compute_variant_preview_warnings`, but when `old` is `None` (a newly added or renamed
+/// variant), falls back to `pack_live_pins` `(max_live_min_keys_revision, max_live_min_client_revision)`
+/// from existing live variants of the same pack so renaming a variant cannot bypass pin-downgrade warnings.
+pub(crate) fn compute_variant_preview_warnings_with_pack_pins(
+    old: Option<&ManifestPayload>,
+    pack_live_pins: (Option<u64>, Option<u64>),
+    new_payload: &ManifestPayload,
+) -> Vec<String> {
     let mut warnings = Vec::new();
-    if let Some(prev) = old {
-        if let Some(prev_keys) = prev.min_keys_revision
-            && new_payload.min_keys_revision.is_none_or(|cur| cur < prev_keys)
-        {
-            let new_disp = new_payload
-                .min_keys_revision
-                .map_or_else(|| "(none)".to_string(), |v| v.to_string());
-            warnings.push(format!(
-                "min_keys_revision is being lowered/removed ({prev_keys} -> {new_disp}); freeze-defense pin weakened!"
-            ));
-        }
-        if let Some(prev_client) = prev.min_client_revision
-            && new_payload.min_client_revision.is_none_or(|cur| cur < prev_client)
-        {
-            let new_disp = new_payload
-                .min_client_revision
-                .map_or_else(|| "(none)".to_string(), |v| v.to_string());
-            warnings.push(format!(
-                "min_client_revision is being lowered/removed ({prev_client} -> {new_disp}); older clients may be allowed to sync this variant"
-            ));
-        }
+    let (baseline_keys, baseline_client) = match old {
+        Some(prev) => (prev.min_keys_revision, prev.min_client_revision),
+        None => pack_live_pins,
+    };
+    if let Some(prev_keys) = baseline_keys
+        && new_payload.min_keys_revision.is_none_or(|cur| cur < prev_keys)
+    {
+        let new_disp = new_payload
+            .min_keys_revision
+            .map_or_else(|| "(none)".to_string(), |v| v.to_string());
+        warnings.push(format!(
+            "min_keys_revision is being lowered/removed ({prev_keys} -> {new_disp}); freeze-defense pin weakened!"
+        ));
+    }
+    if let Some(prev_client) = baseline_client
+        && new_payload.min_client_revision.is_none_or(|cur| cur < prev_client)
+    {
+        let new_disp = new_payload
+            .min_client_revision
+            .map_or_else(|| "(none)".to_string(), |v| v.to_string());
+        warnings.push(format!(
+            "min_client_revision is being lowered/removed ({prev_client} -> {new_disp}); older clients may be allowed to sync this variant"
+        ));
     }
     if new_payload.files.iter().any(|e| e.disabled) && new_payload.min_client_revision.is_none() {
         warnings.push(
@@ -517,6 +633,28 @@ pub fn run_publish(opts: PublishOptions<'_>) -> Result<(), String> {
             eprintln!("  WARNING: {w}");
         }
 
+        // Snapshot pack-wide live freeze-defense pins across existing variants before writing or pruning
+        let mut pack_live_pins: (Option<u64>, Option<u64>) = (None, None);
+        if pdir.is_dir()
+            && let Ok(rd) = fs::read_dir(&pdir)
+        {
+            for entry in rd.flatten() {
+                if !entry.path().is_dir() {
+                    continue;
+                }
+                let existing_vn = entry.file_name().to_string_lossy().into_owned();
+                let mf_p = entry.path().join("manifest.json");
+                if let Ok(Some(m)) = read_verified_existing_manifest(&mf_p, name, &existing_vn, &verify_keys) {
+                    if let Some(rk) = m.min_keys_revision.filter(|&v| v >= 1) {
+                        pack_live_pins.0 = Some(pack_live_pins.0.map_or(rk, |cur| cur.max(rk)));
+                    }
+                    if let Some(rc) = m.min_client_revision.filter(|&v| v >= 1) {
+                        pack_live_pins.1 = Some(pack_live_pins.1.map_or(rc, |cur| cur.max(rc)));
+                    }
+                }
+            }
+        }
+
         let mut var_infos = BTreeMap::new();
         let mut audit_variants = serde_json::Map::new();
 
@@ -559,7 +697,7 @@ pub fn run_publish(opts: PublishOptions<'_>) -> Result<(), String> {
                 min_keys_revision: plan.pack.min_keys_revision,
                 min_client_revision: plan.pack.min_client_revision,
             };
-            let variant_warnings = compute_variant_preview_warnings(old.as_ref(), &payload);
+            let variant_warnings = compute_variant_preview_warnings_with_pack_pins(old.as_ref(), pack_live_pins, &payload);
             for w in &variant_warnings {
                 eprintln!("  WARNING: [{name}/{vn}] {w}");
             }
@@ -582,7 +720,11 @@ pub fn run_publish(opts: PublishOptions<'_>) -> Result<(), String> {
                     Some("disabled") => "  [disabled by default]",
                     _ => "",
                 };
-                println!("      + {p}{tag}");
+                let url_tag = match url_changes.get(p.as_str()) {
+                    Some([ou, nu]) => format!("  [URL CHANGED: {ou} -> {nu}]"),
+                    None => String::new(),
+                };
+                println!("      + {p}{tag}{url_tag}");
             }
             for p in &updated {
                 let tag = match disabled_states.get(p.as_str()).map(String::as_str) {
@@ -1199,5 +1341,143 @@ mod tests {
             warns.iter().any(|w| w.as_str().unwrap_or("").contains("disabled-by-default mods")),
             "expected disabled-without-min_client warning in audit log, got: {warns:?}"
         );
+    }
+
+    #[test]
+    fn run_publish_warns_when_renamed_variant_lowers_or_removes_pack_live_pins() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("pack");
+        let data_dir = dir.path().join("data");
+        fs::create_dir_all(src.join("mods")).unwrap();
+        fs::write(src.join("mods/core.jar"), b"core").unwrap();
+
+        let kp = HybridKeyPair::generate(Some("test".into())).unwrap();
+        let pub_keys = vec![kp.to_public().unwrap()];
+
+        // Rev 1: publish `full` + `lite` with freeze-defense pins
+        fs::write(
+            src.join("pack.json"),
+            serde_json::to_string_pretty(&json!({
+                "name": "demo",
+                "include": ["mods"],
+                "clean": ["mods"],
+                "min_keys_revision": 4,
+                "min_client_revision": 3,
+                "variants": {
+                    "full": {},
+                    "lite": {}
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        run_publish(PublishOptions {
+            sources: vec![src.clone()],
+            data_dir: data_dir.clone(),
+            public_base_url: "https://packs.example.com".into(),
+            signers: vec![&kp],
+            trusted_keys: Some(&pub_keys),
+            client_jar: None,
+            dry_run: false,
+            index_expires_days: None,
+            insecure_dev: false,
+        })
+        .unwrap();
+
+        // Rev 2: rename `lite` -> `lite2` and drop both pins
+        fs::write(
+            src.join("pack.json"),
+            serde_json::to_string_pretty(&json!({
+                "name": "demo",
+                "include": ["mods"],
+                "clean": ["mods"],
+                "variants": {
+                    "full": {},
+                    "lite2": {}
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        run_publish(PublishOptions {
+            sources: vec![src.clone()],
+            data_dir: data_dir.clone(),
+            public_base_url: "https://packs.example.com".into(),
+            signers: vec![&kp],
+            trusted_keys: Some(&pub_keys),
+            client_jar: None,
+            dry_run: false,
+            index_expires_days: None,
+            insecure_dev: false,
+        })
+        .unwrap();
+
+        let log_raw = fs::read_to_string(data_dir.join("publish.log")).unwrap();
+        let last_line = log_raw.lines().last().unwrap();
+        let entry: serde_json::Value = serde_json::from_str(last_line).unwrap();
+        let lite2 = &entry["details"]["packs"]["demo"]["variants"]["lite2"];
+        let warns = lite2["warnings"].as_array().unwrap();
+        assert!(
+            warns.iter().any(|w| w.as_str().unwrap_or("").contains("min_keys_revision") && w.as_str().unwrap_or("").contains("4 -> (none)")),
+            "expected renamed variant to warn on pack-wide min_keys_revision removal, got: {warns:?}"
+        );
+        assert!(
+            warns.iter().any(|w| w.as_str().unwrap_or("").contains("min_client_revision") && w.as_str().unwrap_or("").contains("3 -> (none)")),
+            "expected renamed variant to warn on pack-wide min_client_revision removal, got: {warns:?}"
+        );
+    }
+
+    #[test]
+    fn preview_url_changes_surfaces_case_only_rename_url_changes() {
+        let sha = "a".repeat(64);
+        let old_url = format!("https://packs.example.com/files/{sha}");
+        let new_url = "https://cdn.modrinth.com/data/abc/versions/1/iris.jar".to_string();
+        let old = ManifestPayload {
+            schema: 2,
+            pack: "demo".into(),
+            variant: "lite".into(),
+            revision: 1,
+            generated: "2026-01-01T00:00:00Z".into(),
+            expires: None,
+            files: vec![
+                ManifestFileEntry {
+                    path: "mods/Iris.jar".into(),
+                    sha256: sha.clone(),
+                    size: 10,
+                    url: old_url.clone(),
+                    disabled: true,
+                },
+                ManifestFileEntry {
+                    path: "mods/Same.jar".into(),
+                    sha256: sha.clone(),
+                    size: 10,
+                    url: old_url.clone(),
+                    disabled: false,
+                },
+            ],
+            clean: vec!["mods".into()],
+            min_keys_revision: None,
+            min_client_revision: None,
+        };
+        let new_files = vec![
+            ManifestFileEntry {
+                path: "mods/iris.jar".into(),
+                sha256: sha.clone(),
+                size: 10,
+                url: new_url.clone(),
+                disabled: true,
+            },
+            ManifestFileEntry {
+                path: "mods/same.jar".into(),
+                sha256: sha,
+                size: 10,
+                url: old_url.clone(),
+                disabled: false,
+            },
+        ];
+        let (_added, updated, _removed) = diff_files(Some(&old), &new_files);
+        let urls = compute_preview_url_changes(Some(&old), &new_files, &updated);
+        assert_eq!(urls.get("mods/iris.jar"), Some(&[old_url, new_url]));
+        assert!(!urls.contains_key("mods/same.jar"));
     }
 }
