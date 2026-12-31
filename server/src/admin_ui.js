@@ -1740,6 +1740,11 @@ function resolveDraftVariantFiles(draft, vn) {
   return map;
 }
 
+function normalizedDraftFileUrl(f) {
+  const u = f && typeof f.url === 'string' ? f.url.trim() : '';
+  return u || null;
+}
+
 function computeFileListDiff(oldFiles, newFiles) {
   const oldMap = new Map();
   for (const f of (oldFiles || [])) oldMap.set(f.path.toLowerCase(), f);
@@ -1765,16 +1770,26 @@ function computeFileListDiff(oldFiles, newFiles) {
         newDisabled: Boolean(nf.disabled),
         file: nf,
       });
-    } else if ((of.sha256 || '') !== (nf.sha256 || '') || Boolean(of.disabled) !== Boolean(nf.disabled)) {
-      updated.push({
-        path: nf.path,
-        oldSize: of.size || 0,
-        newSize: nf.size || 0,
-        shaChanged: (of.sha256 || '') !== (nf.sha256 || ''),
-        oldDisabled: Boolean(of.disabled),
-        newDisabled: Boolean(nf.disabled),
-        file: nf,
-      });
+    } else {
+      const shaChanged = (of.sha256 || '') !== (nf.sha256 || '');
+      const disChanged = Boolean(of.disabled) !== Boolean(nf.disabled);
+      const oldUrl = normalizedDraftFileUrl(of);
+      const newUrl = normalizedDraftFileUrl(nf);
+      const urlChanged = oldUrl !== newUrl;
+      if (shaChanged || disChanged || urlChanged) {
+        updated.push({
+          path: nf.path,
+          oldSize: of.size || 0,
+          newSize: nf.size || 0,
+          shaChanged,
+          urlChanged,
+          oldUrl,
+          newUrl,
+          oldDisabled: Boolean(of.disabled),
+          newDisabled: Boolean(nf.disabled),
+          file: nf,
+        });
+      }
     }
   }
   for (const [k, of] of oldMap.entries()) {
@@ -1963,10 +1978,13 @@ function renderRichFileDiffList(diff, emptyMsg = 'No file changes') {
     const stateNote = x.oldDisabled !== x.newDisabled
       ? ` <span class="pill warn">${x.newDisabled ? 'enabled &rarr; disabled by default' : 'disabled &rarr; enabled by default'}</span>`
       : (x.newDisabled ? ' <span class="pill warn">disabled by default</span>' : '');
-    const sizeNote = x.shaChanged || x.oldSize !== x.newSize || !stateNote
+    const urlNote = x.urlChanged
+      ? ` <span class="pill" title="${esc((x.oldUrl || 'local blob') + ' → ' + (x.newUrl || 'local blob'))}">source URL changed</span>`
+      : '';
+    const sizeNote = x.shaChanged || x.oldSize !== x.newSize || (!stateNote && !urlNote)
       ? ` <span class="muted">(${fmtBytes(x.oldSize)} &rarr; ${fmtBytes(x.newSize)})</span>`
       : '';
-    items.push(`<div class="diff-upd">~ ${esc(x.path)}${sizeNote}${stateNote}</div>`);
+    items.push(`<div class="diff-upd">~ ${esc(x.path)}${sizeNote}${stateNote}${urlNote}</div>`);
   }
   for (const x of diff.removed) {
     const disBadge = (x.disabled || (x.file && x.file.disabled)) ? ' <span class="pill">was disabled by default</span>' : '';
@@ -1992,7 +2010,14 @@ function getCurrentFileDiffStatusMap() {
   if (!baseline) return out;
   const diff = computeFileListDiff(baseline.files || [], DRAFT.files || []);
   for (const x of diff.added) out.set(x.path.toLowerCase(), { kind: 'added', label: 'ADDED', cls: 'ok' });
-  for (const x of diff.updated) out.set(x.path.toLowerCase(), { kind: 'updated', label: 'UPDATED', cls: 'warn', title: `${fmtBytes(x.oldSize)} → ${fmtBytes(x.newSize)}` });
+  for (const x of diff.updated) out.set(x.path.toLowerCase(), {
+    kind: 'updated',
+    label: 'UPDATED',
+    cls: 'warn',
+    title: !x.shaChanged && x.urlChanged
+      ? `Source URL: ${x.oldUrl || 'local blob'} → ${x.newUrl || 'local blob'}`
+      : `${fmtBytes(x.oldSize)} → ${fmtBytes(x.newSize)}`,
+  });
   for (const r of diff.replaced) out.set(r.to.toLowerCase(), { kind: 'replaced', label: 'REPLACED', cls: 'rep', title: `Replaces ${r.from}` });
   return out;
 }
@@ -2756,7 +2781,8 @@ function renderVariantChips(vn) {
     let title;
     if (ctrl.ownOvIdx >= 0) {
       const ov = (v.overlays || [])[ctrl.ownOvIdx];
-      const sameAsBase = ov && ov.sha256 === f.sha256 && ov.path === f.path;
+      const sameAsBase = ov && ov.sha256 === f.sha256 && ov.path === f.path
+        && normalizedDraftFileUrl(ov) === normalizedDraftFileUrl(f);
       title = asDisabled
         ? (sameAsBase && !ctrl.parentOv && !ctrl.ownGlob && !ctrl.parentEx
           ? 'Disabled by default via variant overlay — click to re-enable'
@@ -2871,7 +2897,7 @@ function renderDraftVariants() {
                 ${otherVars.map(o => `<option value="${esc(o)}" ${v.extends === o ? 'selected' : ''}>${esc(o)}</option>`).join('')}
               </select>
             </label>
-            <label class="variant-opt-check" title="Download excluded mods (mods/*.jar) as .jar.disabled instead of omitting them, so players can enable optional mods individually and packsync preserves their choice">
+            <label class="variant-opt-check" title="Download excluded mods (mods/**/*.jar) as .jar.disabled instead of omitting them, so players can enable optional mods individually and packsync preserves their choice">
               <input type="checkbox" data-change="toggle-variant-disable-excluded" data-variant="${esc(vn)}" ${v.disable_excluded_mods ? 'checked' : ''}>
               <span>Keep excluded mods as <code>.disabled</code></span>
             </label>
@@ -2886,7 +2912,7 @@ function renderDraftVariants() {
           <span id="vmeta-${esc(vn)}" class="muted"></span>
         </div>
         <div class="muted" style="font-size:0.8rem">${v.disable_excluded_mods
-          ? `Click a file below to toggle it for <b>${esc(vn)}</b> (excluded <code>mods/*.jar</code> are downloaded as <code>.disabled</code> and players can re-enable them):`
+          ? `Click a file below to toggle it for <b>${esc(vn)}</b> (excluded <code>mods/**/*.jar</code> are downloaded as <code>.disabled</code> and players can re-enable them):`
           : `Click a file below to toggle exclusion from <b>${esc(vn)}</b>:`}</div>
         <div id="vchips-${esc(vn)}" class="chip-wrap variant-chips"></div>
         <div class="row-inline" style="margin-top:0.55rem">
@@ -2961,6 +2987,7 @@ function toggleVariantExclude(vn, path) {
     const baseFile = (DRAFT.files || []).find(f => f.path.toLowerCase() === pl);
     if (ownOv && ownOv.disabled && baseFile && ownOv.sha256 === baseFile.sha256
         && ownOv.path === baseFile.path
+        && normalizedDraftFileUrl(ownOv) === normalizedDraftFileUrl(baseFile)
         && !ctrl.parentOv && !ctrl.ownGlob && !ctrl.parentEx) {
       v.overlays.splice(ctrl.ownOvIdx, 1);
       if (ctrl.directExIdx >= 0) v.exclude = ex.filter(x => x.toLowerCase() !== pl);

@@ -1881,9 +1881,15 @@ pub fn export_unsigned_from_draft_with_mode(
                 && let Some(env) = eff_env
                 && !env.eq_ignore_ascii_case("client")
             {
-                warnings.push(format!(
-                    "[{vn}] {display_path} is not client-only (environment=\"{env}\"): {vn} players may be unable to join the server"
-                ));
+                if env.eq_ignore_ascii_case("unknown") {
+                    warnings.push(format!(
+                        "[{vn}] note: {display_path} is a Forge/NeoForge mod without an explicit client-only flag; verify {vn} players can still join the server"
+                    ));
+                } else {
+                    warnings.push(format!(
+                        "[{vn}] {display_path} is not client-only (environment=\"{env}\"): {vn} players may be unable to join the server"
+                    ));
+                }
             }
         }
         for (k, (f, dis)) in &files_map {
@@ -1893,10 +1899,17 @@ pub fn export_unsigned_from_draft_with_mode(
                 && let Some(env) = env_for_file(f)
                 && !env.eq_ignore_ascii_case("client")
             {
-                warnings.push(format!(
-                    "[{vn}] {} is not client-only (environment=\"{env}\"): {vn} players may be unable to join the server",
-                    f.path
-                ));
+                if env.eq_ignore_ascii_case("unknown") {
+                    warnings.push(format!(
+                        "[{vn}] note: {} is a Forge/NeoForge mod without an explicit client-only flag; verify {vn} players can still join the server",
+                        f.path
+                    ));
+                } else {
+                    warnings.push(format!(
+                        "[{vn}] {} is not client-only (environment=\"{env}\"): {vn} players may be unable to join the server",
+                        f.path
+                    ));
+                }
             }
         }
 
@@ -5290,6 +5303,124 @@ mod tests {
         assert!(
             !res.warnings.iter().any(|w| w.contains("cdnlib")),
             "hybrid draft with CDN JAR must not false-positive on missing CDN dep: {:?}",
+            res.warnings
+        );
+    }
+
+    #[test]
+    fn draft_export_uses_forge_advisory_wording_for_unknown_env_mods() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path();
+        let base_url = "https://packs.example.com";
+        fs::create_dir_all(data_dir.join(DRAFT_BLOBS_DIR)).unwrap();
+
+        let make_forge_jar = |toml_body: &str| -> (String, u64) {
+            let mut cur = std::io::Cursor::new(Vec::new());
+            {
+                let mut zw = zip::ZipWriter::new(&mut cur);
+                zw.start_file("META-INF/mods.toml", zip::write::SimpleFileOptions::default())
+                    .unwrap();
+                use std::io::Write;
+                zw.write_all(toml_body.as_bytes()).unwrap();
+                zw.finish().unwrap();
+            }
+            let bytes = cur.into_inner();
+            let sha = hex::encode(Sha256::digest(&bytes));
+            let sz = bytes.len() as u64;
+            fs::write(data_dir.join(DRAFT_BLOBS_DIR).join(&sha), &bytes).unwrap();
+            (sha, sz)
+        };
+
+        let (unknown_sha, unknown_sz) =
+            make_forge_jar("modLoader=\"javafml\"\n[[mods]]\nmodId=\"create\"\n");
+        let (client_sha, client_sz) = make_forge_jar(
+            "modLoader=\"javafml\"\ndisplayTest=\"IGNORE_ALL_VERSION\"\n[[mods]]\nmodId=\"oculus\"\n",
+        );
+
+        let mut variants = BTreeMap::new();
+        variants.insert(
+            "lite".into(),
+            DraftVariant {
+                extends: None,
+                exclude: vec!["mods/create.jar".into(), "mods/oculus.jar".into()],
+                overlays: vec![DraftFile {
+                    path: "mods/extra-forge.jar".into(),
+                    sha256: unknown_sha.clone(),
+                    size: unknown_sz,
+                    url: None,
+                    source: "blob".into(),
+                    title: None,
+                    modrinth_project_id: None,
+                    modrinth_version_id: None,
+                    environment: Some("unknown".into()),
+                    disabled: true,
+                }],
+                clean: None,
+                disable_excluded_mods: true,
+            },
+        );
+        let draft = DraftPack {
+            name: "forge-demo".into(),
+            minecraft: Some("1.20.1".into()),
+            loader: Some("forge 47.3.0".into()),
+            description: None,
+            clean: vec!["mods".into()],
+            expires_days: None,
+            min_client_revision: Some(2),
+            files: vec![
+                DraftFile {
+                    path: "mods/create.jar".into(),
+                    sha256: unknown_sha,
+                    size: unknown_sz,
+                    url: None,
+                    source: "blob".into(),
+                    title: None,
+                    modrinth_project_id: None,
+                    modrinth_version_id: None,
+                    environment: None,
+                    disabled: false,
+                },
+                DraftFile {
+                    path: "mods/oculus.jar".into(),
+                    sha256: client_sha,
+                    size: client_sz,
+                    url: None,
+                    source: "blob".into(),
+                    title: None,
+                    modrinth_project_id: None,
+                    modrinth_version_id: None,
+                    environment: None,
+                    disabled: false,
+                },
+            ],
+            variants,
+        };
+
+        let res =
+            export_unsigned_from_draft_with_mode(&draft, data_dir, base_url, "alice", false)
+                .unwrap();
+        assert!(
+            res.warnings.iter().any(|w| {
+                w.contains("[lite] note: mods/create.jar is a Forge/NeoForge mod without an explicit client-only flag")
+            }),
+            "expected Forge/NeoForge advisory for base disabled mod, got: {:?}",
+            res.warnings
+        );
+        assert!(
+            res.warnings.iter().any(|w| {
+                w.contains("[lite] note: mods/extra-forge.jar is a Forge/NeoForge mod without an explicit client-only flag")
+            }),
+            "expected Forge/NeoForge advisory for disabled overlay mod, got: {:?}",
+            res.warnings
+        );
+        assert!(
+            !res.warnings.iter().any(|w| w.contains("environment=\"unknown\"")),
+            "must not emit Fabric environment=\"unknown\" wording: {:?}",
+            res.warnings
+        );
+        assert!(
+            !res.warnings.iter().any(|w| w.contains("mods/oculus.jar")),
+            "Forge mod with displayTest=IGNORE_ALL_VERSION must not warn: {:?}",
             res.warnings
         );
     }
