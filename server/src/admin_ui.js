@@ -558,11 +558,15 @@ async function inspectVariant(pack, variant) {
     return;
   }
   document.getElementById('modalTitle').textContent = `${pack} / ${variant} (rev ${data.manifest.revision})`;
+  const pinBits = [];
+  if (data.manifest.min_keys_revision != null) pinBits.push(`Min Keys Rev: <b>${esc(data.manifest.min_keys_revision)}</b>`);
+  if (data.manifest.min_client_revision != null) pinBits.push(`Min Client Rev: <b>${esc(data.manifest.min_client_revision)}</b>`);
   document.getElementById('modalBody').innerHTML = `
     <p class="muted">
       Signed by <b>${esc(data.signer_label || data.signer_key_id)}</b> (<code>${esc(data.signer_key_id)}</code>) ·
       Generated: ${esc(data.manifest.generated)}
       ${data.manifest.expires ? ` · Expires: <b>${esc(data.manifest.expires)}</b>` : ' · No expiry'}
+      ${pinBits.length ? ' · ' + pinBits.join(' · ') : ''}
     </p>
     <div class="table-wrap">
       <table class="resp-table">
@@ -636,15 +640,38 @@ async function handleBundleFile(file) {
       </div>
       ${p.has_installer_jar ? '<div class="alert info"><b>Installer update:</b> This bundle replaces <code>packsync-installer.jar</code> (SHA-256 verified against signed <code>index.json</code>).</div>' : ''}
       ${p.launcher_bundles ? `<div class="alert info"><b>Launcher bundles:</b> Includes <b>${p.launcher_bundles}</b> verified <code>.mrpack</code> / Prism <code>.zip</code> archive(s).</div>` : ''}
-      ${p.variants.map(v => `
+      ${p.variants.map(v => {
+        const pinBits = [];
+        if (v.old_min_keys_revision != null || v.min_keys_revision != null) {
+          const changed = v.old_min_keys_revision !== v.min_keys_revision;
+          const lbl = changed
+            ? `Min Keys Rev: ${esc(v.old_min_keys_revision ?? '(none)')} &rarr; ${esc(v.min_keys_revision ?? '(none)')}`
+            : `Min Keys Rev: ${esc(v.min_keys_revision)}`;
+          const downgraded = v.old_min_keys_revision != null && (v.min_keys_revision == null || v.min_keys_revision < v.old_min_keys_revision);
+          pinBits.push(`<span class="pill ${downgraded ? 'err' : (changed ? 'warn' : '')}">${lbl}</span>`);
+        }
+        if (v.old_min_client_revision != null || v.min_client_revision != null) {
+          const changed = v.old_min_client_revision !== v.min_client_revision;
+          const lbl = changed
+            ? `Min Client Rev: ${esc(v.old_min_client_revision ?? '(none)')} &rarr; ${esc(v.min_client_revision ?? '(none)')}`
+            : `Min Client Rev: ${esc(v.min_client_revision)}`;
+          const downgraded = v.old_min_client_revision != null && (v.min_client_revision == null || v.min_client_revision < v.old_min_client_revision);
+          pinBits.push(`<span class="pill ${downgraded ? 'err' : (changed ? 'warn' : '')}">${lbl}</span>`);
+        }
+        const warnHtml = (Array.isArray(v.warnings) && v.warnings.length)
+          ? `<div class="alert warn" style="margin:0.45rem 0"><b>Warnings:</b><ul style="margin:0.25rem 0 0 1.1rem">${v.warnings.map(w => `<li>${esc(w)}</li>`).join('')}</ul></div>`
+          : '';
+        return `
         <div class="card-inset">
           <div class="card-head" style="margin-bottom:0.4rem">
-            <b>${esc(v.pack)} / ${esc(v.variant)}</b>
+            <span><b>${esc(v.pack)} / ${esc(v.variant)}</b>${pinBits.length ? ' ' + pinBits.join(' ') : ''}</span>
             <span>rev ${v.old_revision} &rarr; <b>rev ${v.new_revision}</b> · ${v.file_count} files (${fmtBytes(v.total_bytes)})</span>
           </div>
+          ${warnHtml}
           ${renderDiffFileList(classifyVariantDiff(v.added, v.updated, v.removed), 'No file changes (metadata/revision bump only)', v.disabled_states)}
         </div>
-      `).join('')}
+      `;
+      }).join('')}
       ${p.removed_variants.length ? `<div class="alert err">Will remove variants: ${p.removed_variants.map(x => esc(x[0]+'/'+x[1])).join(', ')}</div>` : ''}
       ${p.removed_packs.length ? `<div class="alert err">Will unpublish packs: ${p.removed_packs.map(esc).join(', ')}</div>` : ''}
       <div id="bundleApplyProgress"></div>
@@ -1365,6 +1392,8 @@ function openAuditModal(idx) {
               v.file_count != null ? `${esc(v.file_count)} files` : null,
               v.total_bytes != null ? fmtBytes(Number(v.total_bytes)) : null,
               v.expires ? `expires ${esc(fmtTime(v.expires))}` : null,
+              v.min_keys_revision != null ? `min keys rev ${esc(v.min_keys_revision)}` : null,
+              v.min_client_revision != null ? `min client rev ${esc(v.min_client_revision)}` : null,
             ].filter(Boolean).join(' · ');
             return `
               <div class="card-inset">
@@ -2415,10 +2444,22 @@ function syncDraftFromInputs() {
   }
   DRAFT.description = document.getElementById('bDesc').value.trim() || null;
   DRAFT.clean = document.getElementById('bClean').value.split(',').map(s => s.trim()).filter(Boolean);
-  const expParsed = parseOptionalPositiveIntInput(document.getElementById('bExpDays'), 3650);
+  const expEl = document.getElementById('bExpDays');
+  const expParsed = parseOptionalPositiveIntInput(expEl, 3650);
+  setNumericInputValidity(expEl, expParsed.ok, 'Expiry Days must be a positive whole number (1–3650)');
   if (expParsed.ok) DRAFT.expires_days = expParsed.value;
-  const mcrParsed = parseOptionalPositiveIntInput(document.getElementById('bMinClientRev'));
+  const mcrEl = document.getElementById('bMinClientRev');
+  const mcrParsed = parseOptionalPositiveIntInput(mcrEl);
+  setNumericInputValidity(mcrEl, mcrParsed.ok, 'Min Client Rev must be a positive whole number (>= 1)');
   if (mcrParsed.ok) DRAFT.min_client_revision = mcrParsed.value;
+}
+
+function setNumericInputValidity(el, ok, msg) {
+  if (!el) return;
+  el.classList.toggle('input-invalid', !ok);
+  if (typeof el.setCustomValidity === 'function') {
+    el.setCustomValidity(ok ? '' : msg);
+  }
 }
 
 function parseOptionalPositiveIntInput(el, max = Number.MAX_SAFE_INTEGER) {
@@ -2433,12 +2474,16 @@ function parseOptionalPositiveIntInput(el, max = Number.MAX_SAFE_INTEGER) {
 }
 
 async function saveCurrentDraft(silent = false) {
-  const expCheck = parseOptionalPositiveIntInput(document.getElementById('bExpDays'), 3650);
+  const expEl = document.getElementById('bExpDays');
+  const expCheck = parseOptionalPositiveIntInput(expEl, 3650);
+  setNumericInputValidity(expEl, expCheck.ok, 'Expiry Days must be a positive whole number (1–3650)');
   if (!expCheck.ok) {
     toast('Expiry Days must be a positive whole number (1–3650)', 'err');
     return false;
   }
-  const mcrCheck = parseOptionalPositiveIntInput(document.getElementById('bMinClientRev'));
+  const mcrEl = document.getElementById('bMinClientRev');
+  const mcrCheck = parseOptionalPositiveIntInput(mcrEl);
+  setNumericInputValidity(mcrEl, mcrCheck.ok, 'Min Client Rev must be a positive whole number (>= 1)');
   if (!mcrCheck.ok) {
     toast('Min Client Rev must be a positive whole number (>= 1)', 'err');
     return false;
@@ -2593,8 +2638,12 @@ function renderDraft() {
   refreshLoaderVersions(parsedLoader.kind, DRAFT.minecraft || document.getElementById('bMc').value, parsedLoader.version);
   document.getElementById('bDesc').value = DRAFT.description || '';
   document.getElementById('bClean').value = (DRAFT.clean || []).join(', ');
-  document.getElementById('bExpDays').value = DRAFT.expires_days != null ? DRAFT.expires_days : '';
-  document.getElementById('bMinClientRev').value = DRAFT.min_client_revision != null ? DRAFT.min_client_revision : '';
+  const expEl = document.getElementById('bExpDays');
+  expEl.value = DRAFT.expires_days != null ? DRAFT.expires_days : '';
+  setNumericInputValidity(expEl, true, '');
+  const mcrEl = document.getElementById('bMinClientRev');
+  mcrEl.value = DRAFT.min_client_revision != null ? DRAFT.min_client_revision : '';
+  setNumericInputValidity(mcrEl, true, '');
 
   renderDraftDiff();
   renderDraftFilesTable();
@@ -2621,7 +2670,6 @@ function renderVariantChips(vn) {
   if (!box || !DRAFT || !DRAFT.variants || !DRAFT.variants[vn]) return;
   const v = DRAFT.variants[vn];
   const baseFiles = DRAFT.files || [];
-  const exSet = new Set((v.exclude || []).map(x => x.toLowerCase()));
   const st = getVariantSearchState(vn);
 
   if (!baseFiles.length) {
@@ -2640,7 +2688,7 @@ function renderVariantChips(vn) {
   const filtered = baseFiles.filter(f => {
     const pl = f.path.toLowerCase();
     if (st.matchedPaths && !st.matchedPaths.has(pl)) return false;
-    if (st.excludedOnly && !exSet.has(pl) && effStatus(pl) === 'enabled') return false;
+    if (st.excludedOnly && effStatus(pl) === 'enabled') return false;
     if (st.clientOnly && String(f.environment || '').toLowerCase() !== 'client') return false;
     return true;
   });

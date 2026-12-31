@@ -86,6 +86,52 @@ pub struct VariantPreview {
     /// `"disabled"`, `"enabled->disabled"`, `"disabled->enabled"`, or `"was-disabled"`.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub disabled_states: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub old_min_keys_revision: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_keys_revision: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub old_min_client_revision: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_client_revision: Option<u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
+}
+
+fn compute_variant_preview_warnings(
+    old: Option<&ManifestPayload>,
+    new_payload: &ManifestPayload,
+) -> Vec<String> {
+    let mut warnings = Vec::new();
+    if let Some(prev) = old {
+        if let Some(prev_keys) = prev.min_keys_revision
+            && new_payload.min_keys_revision.is_none_or(|cur| cur < prev_keys)
+        {
+            let new_disp = new_payload
+                .min_keys_revision
+                .map_or_else(|| "(none)".to_string(), |v| v.to_string());
+            warnings.push(format!(
+                "min_keys_revision is being lowered/removed ({prev_keys} -> {new_disp}); freeze-defense pin weakened!"
+            ));
+        }
+        if let Some(prev_client) = prev.min_client_revision
+            && new_payload.min_client_revision.is_none_or(|cur| cur < prev_client)
+        {
+            let new_disp = new_payload
+                .min_client_revision
+                .map_or_else(|| "(none)".to_string(), |v| v.to_string());
+            warnings.push(format!(
+                "min_client_revision is being lowered/removed ({prev_client} -> {new_disp}); older clients may be allowed to sync this variant"
+            ));
+        }
+    }
+    if new_payload.files.iter().any(|e| e.disabled) && new_payload.min_client_revision.is_none() {
+        warnings.push(
+            "manifest contains disabled-by-default mods (requires packsync-core v2.3.0+); older clients will install them enabled unless min_client_revision is set or clients self-update first"
+                .to_string(),
+        );
+    }
+    warnings
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -892,6 +938,7 @@ fn verify_bundle_reader<R: Read + Seek>(
         let (added, updated, removed) = diff_files(old.as_ref(), &payload.files);
         let disabled_states =
             compute_preview_disabled_states(old.as_ref(), &payload.files, &added, &updated, &removed);
+        let warnings = compute_variant_preview_warnings(old.as_ref(), &payload);
         let total_bytes: u64 = payload.files.iter().map(|e| e.size).sum();
         variant_previews.push(VariantPreview {
             pack: pack.clone(),
@@ -907,6 +954,11 @@ fn verify_bundle_reader<R: Read + Seek>(
             updated,
             removed,
             disabled_states,
+            old_min_keys_revision: old.as_ref().and_then(|m| m.min_keys_revision),
+            min_keys_revision: payload.min_keys_revision,
+            old_min_client_revision: old.as_ref().and_then(|m| m.min_client_revision),
+            min_client_revision: payload.min_client_revision,
+            warnings,
         });
         signed_variants.insert((pack.clone(), variant.clone()));
         manifests.push((pack, variant, env, payload, kid));
@@ -1633,6 +1685,7 @@ pub fn apply_commit_request_with_policy(
         let (added, updated, removed) = diff_files(old.as_ref(), &payload.files);
         let disabled_states =
             compute_preview_disabled_states(old.as_ref(), &payload.files, &added, &updated, &removed);
+        let warnings = compute_variant_preview_warnings(old.as_ref(), &payload);
         let total_bytes: u64 = payload.files.iter().map(|e| e.size).sum();
         key_ids.insert(kid.clone());
         variant_previews.push(VariantPreview {
@@ -1649,6 +1702,11 @@ pub fn apply_commit_request_with_policy(
             updated,
             removed,
             disabled_states,
+            old_min_keys_revision: old.as_ref().and_then(|x| x.min_keys_revision),
+            min_keys_revision: payload.min_keys_revision,
+            old_min_client_revision: old.as_ref().and_then(|x| x.min_client_revision),
+            min_client_revision: payload.min_client_revision,
+            warnings,
         });
         verified_manifests.push((m.pack, m.variant, m.envelope));
     }
@@ -2106,6 +2164,13 @@ fn prepare_offline_release(
             };
             let next_rev = old_remote.as_ref().map(|m| m.revision + 1).unwrap_or(1);
             let (added, updated, removed) = diff_files(old_remote.as_ref(), &entries);
+            let disabled_states = compute_preview_disabled_states(
+                old_remote.as_ref(),
+                &entries,
+                &added,
+                &updated,
+                &removed,
+            );
 
             if let Some(ref prev) = old_remote {
                 if let Some(prev_keys) = prev.min_keys_revision
@@ -2158,6 +2223,25 @@ fn prepare_offline_release(
                 updated.len(),
                 removed.len()
             );
+            for p in &added {
+                let tag = match disabled_states.get(p.as_str()).map(String::as_str) {
+                    Some("disabled") => "  [disabled by default]",
+                    _ => "",
+                };
+                println!("      + {p}{tag}");
+            }
+            for p in &updated {
+                let tag = match disabled_states.get(p.as_str()).map(String::as_str) {
+                    Some("enabled->disabled") => "  [DEFAULT STATE CHANGED: enabled -> disabled]",
+                    Some("disabled->enabled") => "  [DEFAULT STATE CHANGED: disabled -> enabled]",
+                    Some("disabled") => "  [disabled by default]",
+                    _ => "",
+                };
+                println!("      ~ {p}{tag}");
+            }
+            for p in &removed {
+                println!("      - {p}");
+            }
 
             let manifest_sha256 = hex::encode(Sha256::digest(&payload_bytes));
             let murl = format!("{public_url}/packs/{name}/{vn}/manifest.json");
@@ -3152,5 +3236,54 @@ mod tests {
         assert_eq!(states.get("mods/stay-dis.jar").map(String::as_str), Some("disabled"));
         assert_eq!(states.get("mods/new-dis.jar").map(String::as_str), Some("disabled"));
         assert_eq!(states.get("mods/old-dis.jar").map(String::as_str), Some("was-disabled"));
+    }
+
+    #[test]
+    fn preview_warnings_detect_pin_downgrade_and_disabled_without_min_client_rev() {
+        let sha_a = "a".repeat(64);
+        let old = ManifestPayload {
+            schema: 2,
+            pack: "demo".into(),
+            variant: "lite".into(),
+            revision: 1,
+            generated: "2026-01-01T00:00:00Z".into(),
+            expires: None,
+            files: vec![ManifestFileEntry {
+                path: "mods/iris.jar".into(),
+                sha256: sha_a.clone(),
+                size: 10,
+                url: format!("https://packs.example.com/files/{sha_a}"),
+                disabled: false,
+            }],
+            clean: vec!["mods".into()],
+            min_keys_revision: Some(3),
+            min_client_revision: Some(2),
+        };
+        let new_mf = ManifestPayload {
+            revision: 2,
+            files: vec![ManifestFileEntry {
+                path: "mods/iris.jar".into(),
+                sha256: sha_a.clone(),
+                size: 10,
+                url: format!("https://packs.example.com/files/{sha_a}"),
+                disabled: true,
+            }],
+            min_keys_revision: Some(1),
+            min_client_revision: None,
+            ..old.clone()
+        };
+        let warns = compute_variant_preview_warnings(Some(&old), &new_mf);
+        assert!(
+            warns.iter().any(|w| w.contains("min_keys_revision") && w.contains("3 -> 1")),
+            "expected min_keys_revision downgrade warning, got: {warns:?}"
+        );
+        assert!(
+            warns.iter().any(|w| w.contains("min_client_revision") && w.contains("2 -> (none)")),
+            "expected min_client_revision removal warning, got: {warns:?}"
+        );
+        assert!(
+            warns.iter().any(|w| w.contains("disabled-by-default mods")),
+            "expected disabled-without-min_client_revision warning, got: {warns:?}"
+        );
     }
 }

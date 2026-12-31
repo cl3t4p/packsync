@@ -535,7 +535,7 @@ pub fn import_live_pack_to_draft(data_dir: &Path, pack_name: &str) -> Result<Dra
             crate::validate::is_mod_jar(&bf.path)
                 && mf_map
                     .get(k)
-                    .is_some_and(|e| e.disabled && e.sha256 == bf.sha256)
+                    .is_some_and(|e| e.disabled && e.sha256 == bf.sha256 && e.path == bf.path)
         });
         let has_omitted_base_mod = base_files_map
             .iter()
@@ -550,13 +550,16 @@ pub fn import_live_pack_to_draft(data_dir: &Path, pack_name: &str) -> Result<Dra
                     if disable_excluded_mods
                         && crate::validate::is_mod_jar(&bf.path)
                         && entry.sha256 == bf.sha256
+                        && entry.path == bf.path
                     {
                         exclude.push(bf.path.clone());
                     } else {
                         overlays.push(to_draft_file(entry, true));
                     }
                 }
-                Some(entry) if entry.sha256 != bf.sha256 => overlays.push(to_draft_file(entry, false)),
+                Some(entry) if entry.sha256 != bf.sha256 || entry.path != bf.path => {
+                    overlays.push(to_draft_file(entry, false));
+                }
                 _ => {}
             }
         }
@@ -1773,10 +1776,20 @@ pub fn export_unsigned_from_draft_with_mode(
     let resolved_variants = resolve_draft_variants(draft)?;
 
     let old_index = read_existing_index(&packs_dir.join("index.json"));
-    let old_pack_same_env = old_index
+    let old_pack_live = old_index
         .as_ref()
-        .and_then(|oi| oi.packs.iter().find(|p| p.name == draft.name))
-        .filter(|op| op.minecraft == draft.minecraft && op.loader == draft.loader);
+        .and_then(|oi| oi.packs.iter().find(|p| p.name == draft.name));
+    let old_pack_same_env =
+        old_pack_live.filter(|op| op.minecraft == draft.minecraft && op.loader == draft.loader);
+    let pack_live_min_keys_rev = old_pack_live.and_then(|op| {
+        op.variants
+            .keys()
+            .filter_map(|v| {
+                read_existing_manifest(&packs_dir.join(&draft.name).join(v).join("manifest.json"))
+                    .and_then(|m| m.min_keys_revision.filter(|&r| r >= 1))
+            })
+            .max()
+    });
 
     let (generated, expires) = iso_now_plus_days(draft.expires_days)?;
     let mut warnings = Vec::new();
@@ -1794,18 +1807,25 @@ pub fn export_unsigned_from_draft_with_mode(
             if !k.ends_with(".jar") {
                 continue;
             }
-            let (is_inactive, eff_env) = match files_map.get(&k) {
-                None => (true, bf.environment.as_deref()),
-                Some((f, true)) => (true, f.environment.as_deref().or(bf.environment.as_deref())),
-                Some((_, false)) => (false, None),
+            let (is_inactive, eff_env, display_path) = match files_map.get(&k) {
+                None => (true, bf.environment.as_deref(), bf.path.as_str()),
+                Some((f, true)) => (
+                    true,
+                    if f.sha256 == bf.sha256 {
+                        f.environment.as_deref().or(bf.environment.as_deref())
+                    } else {
+                        f.environment.as_deref()
+                    },
+                    f.path.as_str(),
+                ),
+                Some((_, false)) => (false, None, bf.path.as_str()),
             };
             if is_inactive
                 && let Some(env) = eff_env
                 && !env.eq_ignore_ascii_case("client")
             {
                 warnings.push(format!(
-                    "[{vn}] {} is not client-only (environment=\"{env}\"): {vn} players may be unable to join the server",
-                    bf.path
+                    "[{vn}] {display_path} is not client-only (environment=\"{env}\"): {vn} players may be unable to join the server"
                 ));
             }
         }
@@ -1908,7 +1928,11 @@ pub fn export_unsigned_from_draft_with_mode(
             expires: expires.clone(),
             files: entries,
             clean: rv.clean.clone(),
-            min_keys_revision: old_mf.as_ref().and_then(|m| m.min_keys_revision).filter(|&v| v >= 1),
+            min_keys_revision: old_mf
+                .as_ref()
+                .and_then(|m| m.min_keys_revision)
+                .filter(|&v| v >= 1)
+                .or(pack_live_min_keys_rev),
             min_client_revision,
         };
 
@@ -4691,5 +4715,228 @@ mod tests {
 
         let draft = import_live_pack_to_draft(data_dir, "demo").unwrap();
         assert_eq!(draft.min_client_revision, Some(5));
+    }
+
+    #[test]
+    fn import_live_pack_preserves_case_only_variant_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path();
+        fs::create_dir_all(data_dir.join("blobs")).unwrap();
+        let kp = HybridKeyPair::generate(Some("t".into())).unwrap();
+        let base_url = "https://packs.example.com";
+
+        let mk_blob = |content: &[u8]| -> (String, u64, String) {
+            let sha = hex::encode(Sha256::digest(content));
+            fs::write(data_dir.join("blobs").join(&sha), content).unwrap();
+            (sha.clone(), content.len() as u64, format!("{base_url}/files/{sha}"))
+        };
+        let (sha_core, sz_core, url_core) = mk_blob(b"core");
+        let (sha_iris, sz_iris, url_iris) = mk_blob(b"iris");
+
+        let mk_mf = |variant: &str, files: Vec<ManifestFileEntry>| ManifestPayload {
+            schema: 2,
+            pack: "demo".into(),
+            variant: variant.into(),
+            revision: 1,
+            generated: "2026-01-01T00:00:00Z".into(),
+            expires: None,
+            files,
+            clean: vec!["mods".into()],
+            min_keys_revision: None,
+            min_client_revision: Some(2),
+        };
+        let full_mf = mk_mf(
+            "full",
+            vec![
+                ManifestFileEntry { path: "mods/Core.jar".into(), sha256: sha_core.clone(), size: sz_core, url: url_core.clone(), disabled: false },
+                ManifestFileEntry { path: "mods/Iris.jar".into(), sha256: sha_iris.clone(), size: sz_iris, url: url_iris.clone(), disabled: false },
+            ],
+        );
+        let lite_mf = mk_mf(
+            "lite",
+            vec![
+                ManifestFileEntry { path: "mods/core.jar".into(), sha256: sha_core, size: sz_core, url: url_core, disabled: false },
+                ManifestFileEntry { path: "mods/iris.jar".into(), sha256: sha_iris, size: sz_iris, url: url_iris, disabled: true },
+            ],
+        );
+
+        let mut variants = BTreeMap::new();
+        for mf in [&full_mf, &lite_mf] {
+            let bytes = serde_json::to_vec_pretty(mf).unwrap();
+            let env = sign_envelope(&bytes, CTX_MANIFEST, &[&kp]).unwrap();
+            let p = data_dir.join("packs/demo").join(&mf.variant).join("manifest.json");
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(&p, serde_json::to_vec_pretty(&env).unwrap()).unwrap();
+            variants.insert(
+                mf.variant.clone(),
+                IndexVariantInfo {
+                    url: format!("{base_url}/packs/demo/{}/manifest.json", mf.variant),
+                    files: mf.files.len(),
+                    bytes: mf.files.iter().map(|f| f.size).sum(),
+                    revision: Some(1),
+                    manifest_sha256: Some(hex::encode(Sha256::digest(&bytes))),
+                    mrpack: None,
+                    mrpack_sha256: None,
+                    prism: None,
+                    prism_sha256: None,
+                },
+            );
+        }
+        let idx = IndexPayload {
+            schema: 2,
+            revision: 1,
+            generated: "2026-01-01T00:00:00Z".into(),
+            expires: None,
+            installer: None,
+            installer_sha256: None,
+            packs: vec![IndexPackInfo {
+                name: "demo".into(),
+                minecraft: Some("1.21.1".into()),
+                loader: Some("fabric 0.16.10".into()),
+                description: None,
+                variants,
+            }],
+        };
+        let idx_env = sign_envelope(&serde_json::to_vec_pretty(&idx).unwrap(), CTX_INDEX, &[&kp]).unwrap();
+        fs::write(data_dir.join("packs/index.json"), serde_json::to_vec_pretty(&idx_env).unwrap()).unwrap();
+
+        let draft = import_live_pack_to_draft(data_dir, "demo").unwrap();
+        let exported = export_unsigned_from_draft_with_mode(&draft, data_dir, base_url, "alice", false).unwrap();
+        let lite_out = exported.proposal.manifests.iter().find(|m| m.variant == "lite").unwrap();
+        let paths: Vec<(&str, bool)> = lite_out.payload.files.iter().map(|f| (f.path.as_str(), f.disabled)).collect();
+        assert_eq!(paths, vec![("mods/core.jar", false), ("mods/iris.jar", true)]);
+    }
+
+    #[test]
+    fn draft_export_does_not_leak_base_env_to_different_sha_overlay_and_inherits_min_keys_rev() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path();
+        fs::create_dir_all(data_dir.join("blobs")).unwrap();
+        let kp = HybridKeyPair::generate(Some("t".into())).unwrap();
+        let base_url = "https://packs.example.com";
+
+        let mk_blob = |content: &[u8]| -> (String, u64) {
+            let sha = hex::encode(Sha256::digest(content));
+            fs::write(data_dir.join("blobs").join(&sha), content).unwrap();
+            (sha, content.len() as u64)
+        };
+        let (sha_base, sz_base) = mk_blob(b"shared-base-jar");
+        let (sha_alt, sz_alt) = mk_blob(b"different-overlay-jar");
+
+        // Publish a live `full` variant with min_keys_revision = 4
+        let live_full = ManifestPayload {
+            schema: 2,
+            pack: "demo".into(),
+            variant: "full".into(),
+            revision: 1,
+            generated: "2026-01-01T00:00:00Z".into(),
+            expires: None,
+            files: vec![ManifestFileEntry {
+                path: "mods/foo.jar".into(),
+                sha256: sha_base.clone(),
+                size: sz_base,
+                url: format!("{base_url}/files/{sha_base}"),
+                disabled: false,
+            }],
+            clean: vec!["mods".into()],
+            min_keys_revision: Some(4),
+            min_client_revision: Some(2),
+        };
+        let mf_bytes = serde_json::to_vec_pretty(&live_full).unwrap();
+        let mf_env = sign_envelope(&mf_bytes, CTX_MANIFEST, &[&kp]).unwrap();
+        fs::create_dir_all(data_dir.join("packs/demo/full")).unwrap();
+        fs::write(data_dir.join("packs/demo/full/manifest.json"), serde_json::to_vec_pretty(&mf_env).unwrap()).unwrap();
+
+        let mut idx_vars = BTreeMap::new();
+        idx_vars.insert(
+            "full".into(),
+            IndexVariantInfo {
+                url: format!("{base_url}/packs/demo/full/manifest.json"),
+                files: 1,
+                bytes: sz_base,
+                revision: Some(1),
+                manifest_sha256: Some(hex::encode(Sha256::digest(&mf_bytes))),
+                mrpack: None,
+                mrpack_sha256: None,
+                prism: None,
+                prism_sha256: None,
+            },
+        );
+        let idx = IndexPayload {
+            schema: 2,
+            revision: 1,
+            generated: "2026-01-01T00:00:00Z".into(),
+            expires: None,
+            installer: None,
+            installer_sha256: None,
+            packs: vec![IndexPackInfo {
+                name: "demo".into(),
+                minecraft: Some("1.21.1".into()),
+                loader: Some("fabric 0.16.10".into()),
+                description: None,
+                variants: idx_vars,
+            }],
+        };
+        let idx_env = sign_envelope(&serde_json::to_vec_pretty(&idx).unwrap(), CTX_INDEX, &[&kp]).unwrap();
+        fs::write(data_dir.join("packs/index.json"), serde_json::to_vec_pretty(&idx_env).unwrap()).unwrap();
+
+        // Draft adds a NEW `lite` variant that overlays mods/foo.jar with a DIFFERENT SHA disabled JAR (environment: None)
+        let mut variants = BTreeMap::new();
+        variants.insert("full".into(), DraftVariant::default());
+        variants.insert(
+            "lite".into(),
+            DraftVariant {
+                extends: None,
+                exclude: vec![],
+                overlays: vec![DraftFile {
+                    path: "mods/foo.jar".into(),
+                    sha256: sha_alt,
+                    size: sz_alt,
+                    url: None,
+                    source: "blob".into(),
+                    title: None,
+                    modrinth_project_id: None,
+                    modrinth_version_id: None,
+                    environment: None,
+                    disabled: true,
+                }],
+                clean: None,
+                disable_excluded_mods: false,
+            },
+        );
+        let draft = DraftPack {
+            name: "demo".into(),
+            minecraft: Some("1.21.1".into()),
+            loader: Some("fabric 0.16.10".into()),
+            description: None,
+            clean: vec!["mods".into()],
+            expires_days: None,
+            min_client_revision: Some(2),
+            files: vec![DraftFile {
+                path: "mods/foo.jar".into(),
+                sha256: sha_base,
+                size: sz_base,
+                url: None,
+                source: "blob".into(),
+                title: None,
+                modrinth_project_id: None,
+                modrinth_version_id: None,
+                environment: Some("*".into()),
+                disabled: false,
+            }],
+            variants,
+        };
+        let res = export_unsigned_from_draft_with_mode(&draft, data_dir, base_url, "alice", false).unwrap();
+        assert!(
+            !res.warnings.iter().any(|w| w.contains("[lite]") && w.contains("not client-only")),
+            "different-SHA disabled overlay with unknown env should not inherit base env warning: {:?}",
+            res.warnings
+        );
+        let lite = res.proposal.manifests.iter().find(|m| m.variant == "lite").unwrap();
+        assert_eq!(
+            lite.payload.min_keys_revision,
+            Some(4),
+            "new variant should inherit pack-wide live min_keys_revision"
+        );
     }
 }

@@ -272,17 +272,29 @@ pub fn check_mods(
 ) -> Vec<String> {
     let mut warnings = Vec::new();
 
-    // Baseline universe of all jars across variants (preferring `full` first, plus union)
+    // Baseline universe of all jars across variants (preferring `full`, else the largest variant, plus union)
+    let primary_variant: Option<&str> = if variant_files.contains_key("full") {
+        Some("full")
+    } else {
+        variant_files
+            .iter()
+            .max_by(|(a_name, a_files), (b_name, b_files)| {
+                a_files.len().cmp(&b_files.len()).then_with(|| b_name.cmp(a_name))
+            })
+            .map(|(k, _)| k.as_str())
+    };
     let mut full_like: BTreeMap<String, (String, PathBuf)> = BTreeMap::new();
-    if let Some(full_files) = variant_files.get("full") {
-        for (k, bf) in full_files {
+    if let Some(pvn) = primary_variant
+        && let Some(primary_files) = variant_files.get(pvn)
+    {
+        for (k, bf) in primary_files {
             full_like
                 .entry(k.clone())
                 .or_insert_with(|| (bf.path.clone(), bf.disk_path.clone()));
         }
     }
     for (vname, files) in variant_files {
-        if vname == "full" {
+        if primary_variant == Some(vname.as_str()) {
             continue;
         }
         for (k, bf) in files {
@@ -292,12 +304,49 @@ pub fn check_mods(
         }
     }
 
+    let mut path_meta_cache: HashMap<PathBuf, Option<ModMeta>> = HashMap::new();
     let mut meta_map: HashMap<String, ModMeta> = HashMap::new();
     for (k, (p, f)) in &full_like {
-        if p.to_ascii_lowercase().ends_with(".jar")
-            && let Some(m) = read_mod_metadata(f)
+        if p.to_ascii_lowercase().ends_with(".jar") {
+            let m = path_meta_cache
+                .entry(f.clone())
+                .or_insert_with(|| read_mod_metadata(f))
+                .clone();
+            if let Some(meta) = m {
+                meta_map.insert(k.clone(), meta);
+            }
+        }
+    }
+
+    // For omitted entries, ensure an alphabetically-earlier client-only overlay cannot mask a
+    // non-client-only copy enabled in another variant (especially when no `full` variant exists).
+    let mut omitted_meta_map: HashMap<String, ModMeta> = meta_map.clone();
+    for (k, (p, _)) in &full_like {
+        if !p.to_ascii_lowercase().ends_with(".jar") {
+            continue;
+        }
+        if omitted_meta_map
+            .get(k)
+            .is_some_and(|m| !m.environment.eq_ignore_ascii_case("client"))
         {
-            meta_map.insert(k.clone(), m);
+            continue;
+        }
+        for files in variant_files.values() {
+            let Some(bf) = files.get(k) else {
+                continue;
+            };
+            if bf.disabled {
+                continue;
+            }
+            let m = path_meta_cache
+                .entry(bf.disk_path.clone())
+                .or_insert_with(|| read_mod_metadata(&bf.disk_path));
+            if let Some(meta) = m
+                && !meta.environment.eq_ignore_ascii_case("client")
+            {
+                omitted_meta_map.insert(k.clone(), meta.clone());
+                break;
+            }
         }
     }
 
@@ -312,13 +361,13 @@ pub fn check_mods(
             if !p.to_ascii_lowercase().ends_with(".jar") {
                 continue;
             }
-            let own_meta;
             let meta_ref = match disabled_bf {
-                Some(bf) if &bf.disk_path != full_disk_path => {
-                    own_meta = read_mod_metadata(&bf.disk_path);
-                    own_meta.as_ref()
-                }
-                _ => meta_map.get(k),
+                Some(bf) if &bf.disk_path != full_disk_path => path_meta_cache
+                    .entry(bf.disk_path.clone())
+                    .or_insert_with(|| read_mod_metadata(&bf.disk_path))
+                    .as_ref(),
+                Some(_) => meta_map.get(k),
+                None => omitted_meta_map.get(k),
             };
             if let Some(m) = meta_ref {
                 match m.loader {
@@ -517,6 +566,54 @@ mod tests {
         assert!(
             warns.iter().any(|w| w.contains("[lite] mods/foo.jar is not client-only")),
             "expected non-client-only warning for lite despite alpha overlay, got: {warns:?}"
+        );
+    }
+
+    #[test]
+    fn check_mods_omitted_warns_without_full_variant_despite_earlier_client_overlay() {
+        let dir = tempfile::tempdir().unwrap();
+        let client_stub = dir.path().join("foo-client-stub.jar");
+        let shared_mod = dir.path().join("foo-shared.jar");
+        let core_mod = dir.path().join("core.jar");
+        write_fabric_jar(&client_stub, "foo", "client", &[]);
+        write_fabric_jar(&shared_mod, "foo", "*", &[]);
+        write_fabric_jar(&core_mod, "core", "*", &[]);
+
+        // No `full` variant; `alpha` (alphabetically first) overlays a client-only stub,
+        // `standard` has the shared JAR, and `lite` omits `mods/foo.jar`.
+        let mut alpha = BTreeMap::new();
+        alpha.insert(
+            "mods/core.jar".into(),
+            BuiltFile { path: "mods/core.jar".into(), disk_path: core_mod.clone(), disabled: false },
+        );
+        alpha.insert(
+            "mods/foo.jar".into(),
+            BuiltFile { path: "mods/foo.jar".into(), disk_path: client_stub, disabled: false },
+        );
+        let mut standard = BTreeMap::new();
+        standard.insert(
+            "mods/core.jar".into(),
+            BuiltFile { path: "mods/core.jar".into(), disk_path: core_mod.clone(), disabled: false },
+        );
+        standard.insert(
+            "mods/foo.jar".into(),
+            BuiltFile { path: "mods/foo.jar".into(), disk_path: shared_mod, disabled: false },
+        );
+        let mut lite = BTreeMap::new();
+        lite.insert(
+            "mods/core.jar".into(),
+            BuiltFile { path: "mods/core.jar".into(), disk_path: core_mod, disabled: false },
+        );
+
+        let mut all = BTreeMap::new();
+        all.insert("alpha".into(), alpha);
+        all.insert("standard".into(), standard);
+        all.insert("lite".into(), lite);
+
+        let warns = check_mods(&all);
+        assert!(
+            warns.iter().any(|w| w.contains("[lite] mods/foo.jar is not client-only")),
+            "expected non-client-only warning for omitted mod in lite despite alpha stub, got: {warns:?}"
         );
     }
 }
