@@ -11,7 +11,7 @@ use crate::publish::{
     IndexPackInfo, IndexPayload, IndexVariantInfo, ManifestFileEntry, ManifestPayload,
     compute_preview_disabled_states, compute_preview_url_changes,
     compute_variant_preview_warnings_with_pack_pins,
-    diff_files, infer_base_url_from_index,
+    diff_files, extract_local_blob_url_sha, infer_base_url_from_index,
     is_local_blob_url, iso_now_plus_days, pack_live_pins_from_disk, read_existing_index,
     read_existing_manifest,
 };
@@ -864,7 +864,18 @@ fn verify_bundle_reader<R: Read + Seek>(
         // Check every local blob referenced by this manifest exists in bundle OR data/blobs/ with matching size
         let inferred_base = infer_base_url_from_index(&index_payload, &pack, &variant);
         for f in &payload.files {
-            if is_local_blob_url(&f.url, &f.sha256, inferred_base.as_deref()) {
+            let local_url_sha = extract_local_blob_url_sha(&f.url, inferred_base.as_deref(), None);
+            if let Some(ref url_sha) = local_url_sha
+                && url_sha != &f.sha256
+            {
+                return Err(format!(
+                    "{pack}/{variant}: local blob URL for '{}' references sha256 '{url_sha}' instead of '{}'",
+                    f.path, f.sha256
+                ));
+            }
+            if local_url_sha.is_some()
+                || (inferred_base.is_none() && is_local_blob_url(&f.url, &f.sha256, None))
+            {
                 referenced_local_blobs.insert(f.sha256.clone());
                 let disk_path = blobs_dir.join(&f.sha256);
                 if let Ok(meta) = fs::metadata(&disk_path)
@@ -1621,7 +1632,18 @@ pub fn apply_commit_request_with_policy(
 
         let inferred_base = infer_base_url_from_index(&index_payload, &m.pack, &m.variant);
         for f in &payload.files {
-            if is_local_blob_url(&f.url, &f.sha256, inferred_base.as_deref()) {
+            let local_url_sha = extract_local_blob_url_sha(&f.url, inferred_base.as_deref(), None);
+            if let Some(ref url_sha) = local_url_sha
+                && url_sha != &f.sha256
+            {
+                return Err(format!(
+                    "{}/{}: local blob URL for '{}' references sha256 '{url_sha}' instead of '{}'",
+                    m.pack, m.variant, f.path, f.sha256
+                ));
+            }
+            if local_url_sha.is_some()
+                || (inferred_base.is_none() && is_local_blob_url(&f.url, &f.sha256, None))
+            {
                 let bpath = blobs_dir.join(&f.sha256);
                 let dpath = draft_blobs_dir.join(&f.sha256);
                 if let Ok(meta) = fs::metadata(&bpath)
@@ -3562,6 +3584,133 @@ mod tests {
             cvp.warnings.iter().any(|w| w.contains("min_client_revision") && w.contains("3 -> (none)")),
             "expected commit min_client_revision downgrade warning on renamed variant, got: {:?}",
             cvp.warnings
+        );
+    }
+
+    #[test]
+    fn bundle_and_commit_reject_mismatched_local_blob_url_sha() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path();
+        let kp = HybridKeyPair::generate(Some("test".into())).unwrap();
+        let pub_keys = vec![kp.to_public().unwrap()];
+        let policy = TrustPolicy::Static(&pub_keys);
+        let base_url = "https://packs.example.com";
+
+        let bytes_a = b"mod-a";
+        let bytes_b = b"mod-b";
+        let sha_a = hex::encode(Sha256::digest(bytes_a));
+        let sha_b = hex::encode(Sha256::digest(bytes_b));
+        fs::create_dir_all(data_dir.join("blobs")).unwrap();
+        fs::write(data_dir.join("blobs").join(&sha_a), bytes_a).unwrap();
+        fs::write(data_dir.join("blobs").join(&sha_b), bytes_b).unwrap();
+
+        let mf = ManifestPayload {
+            schema: 2,
+            pack: "demo".into(),
+            variant: "lite".into(),
+            revision: 1,
+            generated: "2026-01-01T00:00:00Z".into(),
+            expires: None,
+            files: vec![ManifestFileEntry {
+                path: "mods/mismatched.jar".into(),
+                sha256: sha_a.clone(),
+                size: bytes_a.len() as u64,
+                url: format!("{base_url}/files/{sha_b}"),
+                disabled: true,
+            }],
+            clean: vec!["mods".into()],
+            min_keys_revision: None,
+            min_client_revision: None,
+        };
+        let mf_bytes = serde_json::to_vec_pretty(&mf).unwrap();
+        let mf_sha = hex::encode(Sha256::digest(&mf_bytes));
+        let mf_env = sign_envelope(&mf_bytes, CTX_MANIFEST, &[&kp]).unwrap();
+
+        let mut vars = BTreeMap::new();
+        vars.insert(
+            "lite".into(),
+            IndexVariantInfo {
+                url: format!("{base_url}/packs/demo/lite/manifest.json"),
+                files: 1,
+                bytes: bytes_a.len() as u64,
+                revision: Some(1),
+                manifest_sha256: Some(mf_sha),
+                mrpack: None,
+                mrpack_sha256: None,
+                prism: None,
+                prism_sha256: None,
+            },
+        );
+        let idx = IndexPayload {
+            schema: 2,
+            revision: 1,
+            generated: "2026-01-01T00:00:00Z".into(),
+            expires: None,
+            packs: vec![IndexPackInfo {
+                name: "demo".into(),
+                minecraft: Some("1.21.1".into()),
+                loader: Some("fabric 0.16.10".into()),
+                description: None,
+                variants: vars,
+            }],
+            installer: None,
+            installer_sha256: None,
+        };
+        let idx_env = sign_envelope(&serde_json::to_vec_pretty(&idx).unwrap(), CTX_INDEX, &[&kp]).unwrap();
+
+        // 1. Bundle preview must reject mismatched local /files/<sha_b> URL
+        let bundle_path = dir.path().join("bad-local-sha.psbundle");
+        {
+            let f = File::create(&bundle_path).unwrap();
+            let mut zw = zip::ZipWriter::new(f);
+            let opts = zip::write::SimpleFileOptions::default();
+            let meta = BundleMeta {
+                format: BUNDLE_FORMAT.into(),
+                action: "publish".into(),
+                base_url: base_url.into(),
+                created_at: "2026-01-01T00:00:00Z".into(),
+                removed_variants: vec![],
+                removed_packs: vec![],
+            };
+            zw.start_file("bundle.json", opts).unwrap();
+            zw.write_all(&serde_json::to_vec_pretty(&meta).unwrap()).unwrap();
+            zw.start_file("packs/index.json", opts).unwrap();
+            zw.write_all(&serde_json::to_vec_pretty(&idx_env).unwrap()).unwrap();
+            zw.start_file("packs/demo/lite/manifest.json", opts).unwrap();
+            zw.write_all(&serde_json::to_vec_pretty(&mf_env).unwrap()).unwrap();
+            zw.finish().unwrap();
+        }
+        let err_bundle = preview_psbundle_file_with_policy(&bundle_path, data_dir, &policy, None, false).unwrap_err();
+        assert!(
+            err_bundle.contains("references sha256") && err_bundle.contains(&sha_b) && err_bundle.contains(&sha_a),
+            "expected bundle preview to reject mismatched local /files/<sha>, got: {err_bundle}"
+        );
+
+        // 2. Direct commit must also reject mismatched local /files/<sha_b> URL
+        let commit_req = PublishCommitRequest {
+            action: "publish".into(),
+            index_envelope: idx_env,
+            manifests: vec![SignedManifestCommit {
+                pack: "demo".into(),
+                variant: "lite".into(),
+                envelope: mf_env,
+            }],
+            removed_variants: vec![],
+            removed_packs: vec![],
+        };
+        let err_commit = apply_commit_request_with_policy(
+            commit_req,
+            data_dir,
+            &policy,
+            None,
+            "cli-token",
+            "alice",
+            false,
+        )
+        .unwrap_err();
+        assert!(
+            err_commit.contains("references sha256") && err_commit.contains(&sha_b) && err_commit.contains(&sha_a),
+            "expected commit to reject mismatched local /files/<sha>, got: {err_commit}"
         );
     }
 }

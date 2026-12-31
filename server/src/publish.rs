@@ -299,6 +299,45 @@ pub(crate) fn infer_base_url_from_index(
     })
 }
 
+/// If `url` points to a `/files/<hash>` path on this server (`base_url`, or `expected_origin`
+/// when `base_url` is unknown), returns `<hash>` so callers can detect mismatched
+/// `/files/<wrong_sha>` URLs rather than treating them as external URLs.
+pub(crate) fn extract_local_blob_url_sha(
+    url: &str,
+    base_url: Option<&str>,
+    expected_origin: Option<&str>,
+) -> Option<String> {
+    let u = url::Url::parse(url).ok()?;
+    if u.query().is_some() || u.fragment().is_some() {
+        return None;
+    }
+    let u_orig = crate::storage::canonical_origin_key(url)?;
+    if let Some(base) = base_url.map(|b| b.trim().trim_end_matches('/')).filter(|b| !b.is_empty()) {
+        let b = url::Url::parse(base).ok()?;
+        let b_orig = crate::storage::canonical_origin_key(base)?;
+        if u_orig != b_orig || u.username() != b.username() || u.password() != b.password() {
+            return None;
+        }
+        let b_path = b.path().trim_end_matches('/');
+        let prefix = format!("{b_path}/files/");
+        let rest = u.path().strip_prefix(&prefix)?;
+        if !rest.is_empty() && !rest.contains('/') {
+            return Some(rest.to_string());
+        }
+        return None;
+    }
+    if let Some(exp_orig) = expected_origin.and_then(crate::storage::canonical_origin_key) {
+        if u_orig != exp_orig || !u.username().is_empty() || u.password().is_some() {
+            return None;
+        }
+        let (_, rest) = u.path().rsplit_once("/files/")?;
+        if !rest.is_empty() && !rest.contains('/') {
+            return Some(rest.to_string());
+        }
+    }
+    None
+}
+
 /// Returns true if `url` points to a local blob served by this server (`/files/<sha256>`).
 /// When `base_url` is known, normalizes and compares against `<base_url>/files/<sha256>` so
 /// external mirror URLs that happen to end with `/files/<sha256>` are not misclassified as local
@@ -371,10 +410,59 @@ fn should_report_url_change(old_sha: &str, new_sha: &str, old_url: &str, new_url
     }
 }
 
+static STEM_SUFFIX_RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+    regex::Regex::new(r"(?i)([-_+.\s]+(fabric|neoforge|forge|quilt|mc\d[\d.]*|v?\d[\d.+a-z-]*))+$")
+        .unwrap()
+});
+
+struct PathParts<'a> {
+    entry: &'a ManifestFileEntry,
+    dir_lower: String,
+    base_lower: String,
+    ext_lower: String,
+    stem: String,
+    matched: bool,
+    case_only: bool,
+}
+
+fn split_manifest_path(entry: &ManifestFileEntry) -> PathParts<'_> {
+    let s = entry.path.as_str();
+    let (dir, name) = match s.rfind('/') {
+        Some(idx) => (&s[..=idx], &s[idx + 1..]),
+        None => ("", s),
+    };
+    let (base, ext) = match name.rfind('.') {
+        Some(dot) if dot > 0 => (&name[..dot], &name[dot..]),
+        _ => (name, ""),
+    };
+    let base_lower = base.to_ascii_lowercase();
+    let stripped = STEM_SUFFIX_RE.replace(&base_lower, "");
+    let trimmed = stripped.trim_end_matches(|c: char| matches!(c, '-' | '_' | '+' | '.') || c.is_whitespace());
+    let stem = if trimmed.is_empty() {
+        base_lower.clone()
+    } else {
+        trimmed.to_string()
+    };
+    PathParts {
+        entry,
+        dir_lower: dir.to_ascii_lowercase(),
+        base_lower,
+        ext_lower: ext.to_ascii_lowercase(),
+        stem,
+        matched: false,
+        case_only: false,
+    }
+}
+
+fn common_prefix_chars(a: &str, b: &str) -> usize {
+    a.chars().zip(b.chars()).take_while(|(ca, cb)| ca == cb).count()
+}
+
 /// Computes source URL changes keyed by manifest file path (`path -> [old_url, new_url]`) for
-/// updated entries (and case-only renamed entries): reports any URL change when SHA-256 is
-/// unchanged, and cross-origin source changes when SHA-256 changed (avoiding noise on routine
-/// same-origin `/files/<old_sha>` -> `/files/<new_sha>` or same-CDN version updates).
+/// updated entries and paired replacements (case-only renames, versioned stem replacements, and
+/// 1-for-1 same-directory swaps, matching Admin UI `classifyVariantDiff`): reports any URL change
+/// when SHA-256 is unchanged, and cross-origin source changes when SHA-256 changed (avoiding noise
+/// on routine same-origin `/files/<old_sha>` -> `/files/<new_sha>` or same-CDN version updates).
 pub(crate) fn compute_preview_url_changes(
     old: Option<&ManifestPayload>,
     new_files: &[ManifestFileEntry],
@@ -387,16 +475,6 @@ pub(crate) fn compute_preview_url_changes(
         .files
         .iter()
         .map(|e| (e.path.as_str(), (e.sha256.as_str(), e.url.as_str())))
-        .collect();
-    let old_by_lower: HashMap<String, (&str, &str, &str)> = prev
-        .files
-        .iter()
-        .map(|e| {
-            (
-                e.path.to_ascii_lowercase(),
-                (e.path.as_str(), e.sha256.as_str(), e.url.as_str()),
-            )
-        })
         .collect();
     let new_entries: HashMap<&str, (&str, &str)> = new_files
         .iter()
@@ -411,15 +489,104 @@ pub(crate) fn compute_preview_url_changes(
             out.insert(p.clone(), [ou.to_string(), nu.to_string()]);
         }
     }
-    for e in new_files {
-        if old_entries.contains_key(e.path.as_str()) {
+
+    // Collect added/removed entries in deterministic path order (matching diff_files / classifyVariantDiff)
+    let mut rem_meta: Vec<PathParts<'_>> = prev
+        .files
+        .iter()
+        .filter(|e| !new_entries.contains_key(e.path.as_str()))
+        .map(split_manifest_path)
+        .collect();
+    rem_meta.sort_by(|a, b| a.entry.path.cmp(&b.entry.path));
+    let mut add_meta: Vec<PathParts<'_>> = new_files
+        .iter()
+        .filter(|e| !old_entries.contains_key(e.path.as_str()))
+        .map(split_manifest_path)
+        .collect();
+    add_meta.sort_by(|a, b| a.entry.path.cmp(&b.entry.path));
+
+    let mut pairs: Vec<(&ManifestFileEntry, &ManifestFileEntry)> = Vec::new();
+
+    // Pass 0: exact case-only path renames first
+    let mut add_by_lower: HashMap<String, usize> = HashMap::with_capacity(add_meta.len());
+    for (ai, a) in add_meta.iter().enumerate() {
+        add_by_lower.entry(a.entry.path.to_ascii_lowercase()).or_insert(ai);
+    }
+    for r in &mut rem_meta {
+        if let Some(&ai) = add_by_lower.get(&r.entry.path.to_ascii_lowercase())
+            && !add_meta[ai].matched
+        {
+            r.matched = true;
+            r.case_only = true;
+            add_meta[ai].matched = true;
+            add_meta[ai].case_only = true;
+            pairs.push((r.entry, add_meta[ai].entry));
+        }
+    }
+
+    // Pass 1: same directory (case-insensitive), same extension, and normalized stem
+    for r in &mut rem_meta {
+        if r.matched {
             continue;
         }
-        if let Some(&(old_path, old_sha, old_url)) = old_by_lower.get(&e.path.to_ascii_lowercase())
-            && old_path != e.path
-            && should_report_url_change(old_sha, &e.sha256, old_url, &e.url)
+        let mut best_idx: Option<usize> = None;
+        let mut best_score: usize = 0;
+        for (ai, a) in add_meta.iter().enumerate() {
+            if a.matched {
+                continue;
+            }
+            if a.dir_lower != r.dir_lower || a.ext_lower != r.ext_lower || a.stem != r.stem {
+                continue;
+            }
+            let score = common_prefix_chars(&r.base_lower, &a.base_lower);
+            if best_idx.is_none() || score > best_score {
+                best_score = score;
+                best_idx = Some(ai);
+            }
+        }
+        if let Some(ai) = best_idx {
+            r.matched = true;
+            add_meta[ai].matched = true;
+            pairs.push((r.entry, add_meta[ai].entry));
+        }
+    }
+
+    // Pass 2: pure 1-for-1 non-case-only same-directory/extension swap
+    let mut total_rem_by_dir: HashMap<(String, String), usize> = HashMap::new();
+    let mut total_add_by_dir: HashMap<(String, String), usize> = HashMap::new();
+    for r in &rem_meta {
+        if !r.case_only {
+            *total_rem_by_dir
+                .entry((r.dir_lower.clone(), r.ext_lower.clone()))
+                .or_insert(0) += 1;
+        }
+    }
+    for a in &add_meta {
+        if !a.case_only {
+            *total_add_by_dir
+                .entry((a.dir_lower.clone(), a.ext_lower.clone()))
+                .or_insert(0) += 1;
+        }
+    }
+    for r in &mut rem_meta {
+        if r.matched {
+            continue;
+        }
+        let key = (r.dir_lower.clone(), r.ext_lower.clone());
+        if total_rem_by_dir.get(&key) == Some(&1) && total_add_by_dir.get(&key) == Some(&1)
+            && let Some(ai) = add_meta
+                .iter()
+                .position(|a| !a.matched && a.dir_lower == r.dir_lower && a.ext_lower == r.ext_lower)
         {
-            out.insert(e.path.clone(), [old_url.to_string(), e.url.clone()]);
+            r.matched = true;
+            add_meta[ai].matched = true;
+            pairs.push((r.entry, add_meta[ai].entry));
+        }
+    }
+
+    for (old_e, new_e) in pairs {
+        if should_report_url_change(&old_e.sha256, &new_e.sha256, &old_e.url, &new_e.url) {
+            out.insert(new_e.path.clone(), [old_e.url.clone(), new_e.url.clone()]);
         }
     }
     out
@@ -1593,5 +1760,126 @@ mod tests {
             &sha,
             Some("https://packs.example.com")
         ));
+    }
+
+    #[test]
+    fn extract_local_blob_url_sha_handles_subpath_origin_and_mismatched_sha() {
+        let sha_a = "a".repeat(64);
+        let sha_b = "b".repeat(64);
+        assert_eq!(
+            extract_local_blob_url_sha(
+                &format!("https://PACKS.EXAMPLE.COM:443/files/{sha_b}"),
+                Some("https://packs.example.com/"),
+                None,
+            ),
+            Some(sha_b.clone())
+        );
+        assert_eq!(
+            extract_local_blob_url_sha(
+                &format!("https://packs.example.com/packsync/files/{sha_b}"),
+                Some("https://PACKS.EXAMPLE.COM:443/packsync"),
+                None,
+            ),
+            Some(sha_b.clone())
+        );
+        assert_eq!(
+            extract_local_blob_url_sha(
+                &format!("https://packs.example.com/files/{sha_a}"),
+                Some("https://packs.example.com/packsync"),
+                None,
+            ),
+            None,
+            "different subpath must not match local base_url"
+        );
+        assert_eq!(
+            extract_local_blob_url_sha(
+                &format!("https://mirror.example.com/files/{sha_a}"),
+                Some("https://packs.example.com"),
+                None,
+            ),
+            None
+        );
+        assert_eq!(
+            extract_local_blob_url_sha(
+                &format!("https://PACKS.EXAMPLE.COM:443/files/{sha_b}"),
+                None,
+                Some("https://packs.example.com"),
+            ),
+            Some(sha_b)
+        );
+        assert_eq!(
+            extract_local_blob_url_sha(
+                &format!("https://packs.example.com:8443/files/{sha_a}"),
+                None,
+                Some("https://packs.example.com"),
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn preview_url_changes_surfaces_versioned_and_1for1_replacement_url_changes() {
+        let sha_old = "a".repeat(64);
+        let sha_new = "b".repeat(64);
+        let old_cdn = "https://cdn.modrinth.com/data/iris/versions/1/iris-1.8.0.jar".to_string();
+        let new_cdn = "https://cdn.modrinth.com/data/iris/versions/2/iris-1.8.1.jar".to_string();
+        let evil_url = "https://evil.example.com/iris-1.8.1.jar".to_string();
+        let old_local = format!("https://packs.example.com/files/{sha_old}");
+        let new_local = format!("https://packs.example.com/files/{sha_new}");
+
+        let mk = |path: &str, sha: &str, url: &str, disabled: bool| ManifestFileEntry {
+            path: path.into(),
+            sha256: sha.into(),
+            size: 10,
+            url: url.into(),
+            disabled,
+        };
+        let old = ManifestPayload {
+            schema: 2,
+            pack: "demo".into(),
+            variant: "lite".into(),
+            revision: 1,
+            generated: "2026-01-01T00:00:00Z".into(),
+            expires: None,
+            files: vec![
+                // Same-origin versioned bump -> must NOT flag
+                mk("mods/sodium-0.6.0.jar", &sha_old, &old_cdn, false),
+                // Cross-origin versioned bump -> MUST flag
+                mk("mods/iris-1.8.0.jar", &sha_old, &old_cdn, true),
+                // Case-only rename in config/ alongside an unrelated 1-for-1 swap in config/
+                mk("config/Main.json", &sha_old, &old_local, false),
+                mk("config/old-theme.json", &sha_old, &old_local, false),
+            ],
+            clean: vec!["mods".into()],
+            min_keys_revision: None,
+            min_client_revision: None,
+        };
+        let new_files = vec![
+            mk("mods/sodium-0.6.1.jar", &sha_new, &new_cdn, false),
+            mk("mods/iris-1.8.1.jar", &sha_new, &evil_url, true),
+            mk("config/main.json", &sha_new, &new_local, false),
+            mk("config/new-palette.json", &sha_new, &evil_url, false),
+        ];
+        let (_added, updated, _removed) = diff_files(Some(&old), &new_files);
+        let urls = compute_preview_url_changes(Some(&old), &new_files, &updated);
+
+        assert!(
+            !urls.contains_key("mods/sodium-0.6.1.jar"),
+            "same-origin versioned bump must not flag URL change: {urls:?}"
+        );
+        assert_eq!(
+            urls.get("mods/iris-1.8.1.jar"),
+            Some(&[old_cdn, evil_url.clone()]),
+            "cross-origin versioned replacement must surface URL change: {urls:?}"
+        );
+        assert!(
+            !urls.contains_key("config/main.json"),
+            "same-origin case-only rename must not flag URL change: {urls:?}"
+        );
+        assert_eq!(
+            urls.get("config/new-palette.json"),
+            Some(&[old_local, evil_url]),
+            "Pass 2 1-for-1 swap must still pair alongside a case-only rename in the same dir: {urls:?}"
+        );
     }
 }

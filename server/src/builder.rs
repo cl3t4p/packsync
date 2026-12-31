@@ -492,13 +492,21 @@ pub fn import_live_pack_to_draft_with_base_url(
         manifests.insert(vn.clone(), mf);
     }
 
-    // Use `full` (or the largest variant) as the base file list
+    // Use `full` (or the variant with the most enabled files, then total files, then
+    // alphabetically earliest name) as the base file list so variants with disabled-by-default
+    // mods do not tie with and displace an all-enabled primary variant.
     let base_vn = if manifests.contains_key("full") {
         "full".to_string()
     } else {
         manifests
             .iter()
-            .max_by_key(|(_, m)| m.files.len())
+            .max_by(|(a_name, a_mf), (b_name, b_mf)| {
+                let a_en = a_mf.files.iter().filter(|f| !f.disabled).count();
+                let b_en = b_mf.files.iter().filter(|f| !f.disabled).count();
+                a_en.cmp(&b_en)
+                    .then_with(|| a_mf.files.len().cmp(&b_mf.files.len()))
+                    .then_with(|| b_name.cmp(a_name))
+            })
             .map(|(k, _)| k.clone())
             .ok_or_else(|| "Pack has no variants".to_string())?
     };
@@ -1220,20 +1228,9 @@ where
     let mut variants = BTreeMap::new();
     variants.insert("full".to_string(), DraftVariant::default());
 
-    let existing_min_client_revision = read_existing_index(&data_dir.join("packs/index.json"))
-        .and_then(|idx| idx.packs.into_iter().find(|p| p.name == pack_name))
-        .and_then(|pinfo| {
-            pinfo
-                .variants
-                .keys()
-                .filter_map(|vn| {
-                    read_existing_manifest(
-                        &data_dir.join("packs").join(&pack_name).join(vn).join("manifest.json"),
-                    )
-                    .and_then(|m| m.min_client_revision.filter(|&v| v >= 1))
-                })
-                .max()
-        });
+    let old_index = read_existing_index(&data_dir.join("packs/index.json"));
+    let (_, existing_min_client_revision) =
+        crate::publish::pack_live_pins_from_disk(data_dir, old_index.as_ref(), &pack_name);
 
     let draft = DraftPack {
         name: pack_name,
@@ -1857,39 +1854,80 @@ pub fn export_unsigned_from_draft_with_mode(
         None
     };
 
+    let mut built_variants: BTreeMap<String, (BTreeMap<String, (DraftFile, bool)>, Vec<String>)> =
+        BTreeMap::new();
     for (vn, rv) in &resolved_variants {
-        let files_map = build_draft_variant_files(draft, vn, rv, &mut warnings)?;
+        let mut vw = Vec::new();
+        let fmap = build_draft_variant_files(draft, vn, rv, &mut vw)?;
+        built_variants.insert(vn.clone(), (fmap, vw));
+    }
 
-        let mut env_for_file = |f: &DraftFile| -> Option<String> {
+    let env_for_file =
+        |f: &DraftFile, cache: &mut HashMap<PathBuf, Option<crate::mods::ModMeta>>| -> Option<String> {
             if let Some(ref env) = f.environment
                 && !env.trim().is_empty()
             {
                 return Some(env.clone());
             }
             let disk = resolve_local_blob(f)?;
-            local_mod_meta_cache
+            cache
                 .entry(disk.clone())
                 .or_insert_with(|| crate::mods::read_mod_metadata(&disk))
                 .as_ref()
                 .map(|m| m.environment.clone())
         };
 
+    let base_keys: HashSet<String> = draft
+        .files
+        .iter()
+        .map(|bf| bf.path.to_ascii_lowercase())
+        .collect();
+    // Also track enabled variant-only JAR overlays so sibling variants that omit them get the
+    // same non-client-only warnings as `mods::check_mods` (preferring any non-client-only copy).
+    let mut variant_only_enabled: BTreeMap<String, (String, Option<String>)> = BTreeMap::new();
+    for (fmap, _) in built_variants.values() {
+        for (k, (f, dis)) in fmap {
+            if *dis || base_keys.contains(k) || !k.ends_with(".jar") {
+                continue;
+            }
+            let env = env_for_file(f, &mut local_mod_meta_cache);
+            let is_non_client = env
+                .as_deref()
+                .is_some_and(|e| !e.eq_ignore_ascii_case("client"));
+            match variant_only_enabled.get(k) {
+                None => {
+                    variant_only_enabled.insert(k.clone(), (f.path.clone(), env));
+                }
+                Some((_, prev_env)) => {
+                    let prev_non_client = prev_env
+                        .as_deref()
+                        .is_some_and(|e| !e.eq_ignore_ascii_case("client"));
+                    if !prev_non_client && is_non_client {
+                        variant_only_enabled.insert(k.clone(), (f.path.clone(), env));
+                    }
+                }
+            }
+        }
+    }
+
+    for (vn, rv) in &resolved_variants {
+        let (files_map, exclude_warnings) = built_variants.remove(vn).unwrap();
+        warnings.extend(exclude_warnings);
+
         // Check excluded or disabled-by-default non-client-only JARs after overlays have been applied
-        let mut base_keys: HashSet<String> = HashSet::with_capacity(draft.files.len());
         for bf in &draft.files {
             let k = bf.path.to_ascii_lowercase();
-            base_keys.insert(k.clone());
             if !k.ends_with(".jar") {
                 continue;
             }
             let (is_inactive, eff_env, display_path) = match files_map.get(&k) {
-                None => (true, env_for_file(bf), bf.path.as_str()),
+                None => (true, env_for_file(bf, &mut local_mod_meta_cache), bf.path.as_str()),
                 Some((f, true)) => (
                     true,
                     if f.sha256 == bf.sha256 {
-                        env_for_file(f).or_else(|| env_for_file(bf))
+                        env_for_file(f, &mut local_mod_meta_cache).or_else(|| env_for_file(bf, &mut local_mod_meta_cache))
                     } else {
-                        env_for_file(f)
+                        env_for_file(f, &mut local_mod_meta_cache)
                     },
                     f.path.as_str(),
                 ),
@@ -1910,11 +1948,27 @@ pub fn export_unsigned_from_draft_with_mode(
                 }
             }
         }
+        for (k, (display_path, eff_env)) in &variant_only_enabled {
+            if !files_map.contains_key(k)
+                && let Some(env) = eff_env
+                && !env.eq_ignore_ascii_case("client")
+            {
+                if env.eq_ignore_ascii_case("unknown") {
+                    warnings.push(format!(
+                        "[{vn}] note: {display_path} is a Forge/NeoForge mod without an explicit client-only flag; verify {vn} players can still join the server"
+                    ));
+                } else {
+                    warnings.push(format!(
+                        "[{vn}] {display_path} is not client-only (environment=\"{env}\"): {vn} players may be unable to join the server"
+                    ));
+                }
+            }
+        }
         for (k, (f, dis)) in &files_map {
             if *dis
                 && !base_keys.contains(k)
                 && k.ends_with(".jar")
-                && let Some(env) = env_for_file(f)
+                && let Some(env) = env_for_file(f, &mut local_mod_meta_cache)
                 && !env.eq_ignore_ascii_case("client")
             {
                 if env.eq_ignore_ascii_case("unknown") {
@@ -2197,7 +2251,15 @@ fn classify_manifest_file_hosts(
         } else if crate::publish::is_local_blob_url(&f.url, &f.sha256, Some(base_url)) {
             local_cnt += 1;
         } else if let Ok(u) = url::Url::parse(&f.url) {
-            other_hosts.insert(sanitize_terminal_str(u.host_str().unwrap_or("?")));
+            let host = u.host_str().unwrap_or("?").to_ascii_lowercase();
+            let scheme = u.scheme().to_ascii_lowercase();
+            let label = match u.port() {
+                Some(p) if !((scheme == "https" && p == 443) || (scheme == "http" && p == 80)) => {
+                    format!("{host}:{p}")
+                }
+                _ => host,
+            };
+            other_hosts.insert(sanitize_terminal_str(&label));
         }
     }
     (modrinth_cnt, local_cnt, other_hosts)
@@ -6921,6 +6983,313 @@ Connection: close
                 .any(|w| w.contains("min_client_revision is being lowered/removed (4 -> (none))")),
             "expected min_client_revision downgrade warning via disk scan, got: {:?}",
             resp.warnings
+        );
+    }
+
+    #[test]
+    fn import_live_pack_prefers_enabled_file_count_when_total_files_tie() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path();
+        let kp = crate::crypto::HybridKeyPair::generate(Some("t".into())).unwrap();
+        let base_url = "https://packs.example.com";
+
+        let core_bytes = b"core";
+        let opt_bytes = b"opt";
+        let cfg_main = b"main-cfg";
+        let cfg_potato = b"potato-cfg";
+        let core_sha = hex::encode(Sha256::digest(core_bytes));
+        let opt_sha = hex::encode(Sha256::digest(opt_bytes));
+        let cfg_main_sha = hex::encode(Sha256::digest(cfg_main));
+        let cfg_potato_sha = hex::encode(Sha256::digest(cfg_potato));
+        fs::create_dir_all(data_dir.join("blobs")).unwrap();
+        for (s, b) in [
+            (&core_sha, core_bytes.as_slice()),
+            (&opt_sha, opt_bytes.as_slice()),
+            (&cfg_main_sha, cfg_main.as_slice()),
+            (&cfg_potato_sha, cfg_potato.as_slice()),
+        ] {
+            fs::write(data_dir.join("blobs").join(s), b).unwrap();
+        }
+
+        // No `full` variant: `main` (3 enabled) and `potato` (2 enabled + 1 disabled = 3 total)
+        // tie on total files. `potato` comes alphabetically after `main`, so `max_by_key(files.len)`
+        // previously picked `potato` as the base variant.
+        let mk_entry = |path: &str, sha: &str, sz: usize, dis: bool| ManifestFileEntry {
+            path: path.into(),
+            sha256: sha.into(),
+            size: sz as u64,
+            url: format!("{base_url}/files/{sha}"),
+            disabled: dis,
+        };
+        let main_mf = ManifestPayload {
+            schema: 2,
+            pack: "demo".into(),
+            variant: "main".into(),
+            revision: 1,
+            generated: "2026-01-01T00:00:00Z".into(),
+            expires: None,
+            files: vec![
+                mk_entry("mods/core.jar", &core_sha, core_bytes.len(), false),
+                mk_entry("mods/opt.jar", &opt_sha, opt_bytes.len(), false),
+                mk_entry("config/video.json", &cfg_main_sha, cfg_main.len(), false),
+            ],
+            clean: vec!["mods".into()],
+            min_keys_revision: None,
+            min_client_revision: None,
+        };
+        let potato_mf = ManifestPayload {
+            variant: "potato".into(),
+            files: vec![
+                mk_entry("mods/core.jar", &core_sha, core_bytes.len(), false),
+                mk_entry("mods/opt.jar", &opt_sha, opt_bytes.len(), true),
+                mk_entry("config/video.json", &cfg_potato_sha, cfg_potato.len(), false),
+            ],
+            ..main_mf.clone()
+        };
+
+        let mut vars = BTreeMap::new();
+        for (vn, mf) in [("main", &main_mf), ("potato", &potato_mf)] {
+            let mb = serde_json::to_vec_pretty(mf).unwrap();
+            let env = crate::crypto::sign_envelope(&mb, crate::crypto::CTX_MANIFEST, &[&kp]).unwrap();
+            crate::storage::atomic_write_json(&data_dir.join(format!("packs/demo/{vn}/manifest.json")), &env).unwrap();
+            vars.insert(
+                vn.to_string(),
+                IndexVariantInfo {
+                    url: format!("{base_url}/packs/demo/{vn}/manifest.json"),
+                    files: mf.files.len(),
+                    bytes: mf.files.iter().map(|f| f.size).sum(),
+                    revision: Some(1),
+                    manifest_sha256: Some(hex::encode(Sha256::digest(&mb))),
+                    mrpack: None,
+                    mrpack_sha256: None,
+                    prism: None,
+                    prism_sha256: None,
+                },
+            );
+        }
+        let idx = IndexPayload {
+            schema: 2,
+            revision: 1,
+            generated: "2026-01-01T00:00:00Z".into(),
+            expires: None,
+            packs: vec![IndexPackInfo {
+                name: "demo".into(),
+                minecraft: Some("1.21.1".into()),
+                loader: Some("fabric 0.16.10".into()),
+                description: None,
+                variants: vars,
+            }],
+            installer: None,
+            installer_sha256: None,
+        };
+        let idx_env = crate::crypto::sign_envelope(&serde_json::to_vec_pretty(&idx).unwrap(), crate::crypto::CTX_INDEX, &[&kp]).unwrap();
+        crate::storage::atomic_write_json(&data_dir.join("packs/index.json"), &idx_env).unwrap();
+
+        let draft = import_live_pack_to_draft_with_base_url(data_dir, "demo", Some(base_url)).unwrap();
+        let base_cfg = draft.files.iter().find(|f| f.path == "config/video.json").unwrap();
+        assert_eq!(
+            base_cfg.sha256, cfg_main_sha,
+            "all-enabled `main` variant must be selected as base over disabled-heavy `potato`"
+        );
+        assert!(draft.variants["main"].overlays.is_empty());
+        assert!(!draft.variants["main"].disable_excluded_mods);
+        assert!(draft.variants["potato"].disable_excluded_mods);
+        assert_eq!(draft.variants["potato"].exclude, vec!["mods/opt.jar".to_string()]);
+        assert_eq!(draft.variants["potato"].overlays.len(), 1);
+        assert_eq!(draft.variants["potato"].overlays[0].sha256, cfg_potato_sha);
+    }
+
+    #[test]
+    fn mrpack_import_preserves_live_min_client_revision_via_disk_scan_when_index_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path();
+        let kp = crate::crypto::HybridKeyPair::generate(Some("t".into())).unwrap();
+
+        // Publish live variant on disk with min_client_revision = 6, without packs/index.json
+        let sha = "a".repeat(64);
+        let live_mf = ManifestPayload {
+            schema: 2,
+            pack: "demo".into(),
+            variant: "lite".into(),
+            revision: 1,
+            generated: "2026-01-01T00:00:00Z".into(),
+            expires: None,
+            files: vec![ManifestFileEntry {
+                path: "mods/core.jar".into(),
+                sha256: sha.clone(),
+                size: 5,
+                url: format!("https://packs.example.com/files/{sha}"),
+                disabled: false,
+            }],
+            clean: vec!["mods".into()],
+            min_keys_revision: None,
+            min_client_revision: Some(6),
+        };
+        let env = crate::crypto::sign_envelope(&serde_json::to_vec_pretty(&live_mf).unwrap(), crate::crypto::CTX_MANIFEST, &[&kp]).unwrap();
+        crate::storage::atomic_write_json(&data_dir.join("packs/demo/lite/manifest.json"), &env).unwrap();
+
+        // Build a minimal .mrpack targeting pack name "demo"
+        let mrpack_path = dir.path().join("demo.mrpack");
+        {
+            let f = File::create(&mrpack_path).unwrap();
+            let mut zw = zip::ZipWriter::new(f);
+            let opts = zip::write::SimpleFileOptions::default();
+            let mr_idx = serde_json::json!({
+                "formatVersion": 1,
+                "game": "minecraft",
+                "name": "demo",
+                "dependencies": { "minecraft": "1.21.1", "fabric-loader": "0.16.10" },
+                "files": []
+            });
+            zw.start_file("modrinth.index.json", opts).unwrap();
+            zw.write_all(mr_idx.to_string().as_bytes()).unwrap();
+            zw.start_file("overrides/config/test.json", opts).unwrap();
+            zw.write_all(b"{}").unwrap();
+            zw.finish().unwrap();
+        }
+
+        let quota_lock = std::sync::Mutex::new(());
+        let res = import_mrpack_file_to_draft(&mrpack_path, data_dir, Some("demo"), 1024 * 1024, &quota_lock).unwrap();
+        assert_eq!(
+            res.draft.min_client_revision,
+            Some(6),
+            "expected .mrpack import to preserve live min_client_revision via disk scan when index.json is missing"
+        );
+    }
+
+    #[test]
+    fn draft_export_warns_when_variant_only_enabled_mod_is_omitted_by_sibling() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path();
+        let core_bytes = b"core";
+        let shared_ov_bytes = b"shared-ov";
+        let opt_dis_bytes = b"opt-dis";
+        let core_sha = hex::encode(Sha256::digest(core_bytes));
+        let shared_ov_sha = hex::encode(Sha256::digest(shared_ov_bytes));
+        let opt_dis_sha = hex::encode(Sha256::digest(opt_dis_bytes));
+        fs::create_dir_all(data_dir.join("blobs")).unwrap();
+        fs::write(data_dir.join("blobs").join(&core_sha), core_bytes).unwrap();
+        fs::write(data_dir.join("blobs").join(&shared_ov_sha), shared_ov_bytes).unwrap();
+        fs::write(data_dir.join("blobs").join(&opt_dis_sha), opt_dis_bytes).unwrap();
+
+        let mk_df = |path: &str, sha: &str, sz: usize, env: &str, dis: bool| DraftFile {
+            path: path.into(),
+            sha256: sha.into(),
+            size: sz as u64,
+            url: None,
+            source: "blob".into(),
+            title: None,
+            modrinth_project_id: None,
+            modrinth_version_id: None,
+            environment: Some(env.into()),
+            disabled: dis,
+        };
+
+        let mut variants = BTreeMap::new();
+        // `full` adds a non-client-only enabled variant-only overlay `mods/server-sync.jar`
+        variants.insert(
+            "full".into(),
+            DraftVariant {
+                overlays: vec![mk_df("mods/server-sync.jar", &shared_ov_sha, shared_ov_bytes.len(), "*", false)],
+                ..Default::default()
+            },
+        );
+        // `lite` omits `mods/server-sync.jar`, and adds a client-only disabled variant-only overlay
+        variants.insert(
+            "lite".into(),
+            DraftVariant {
+                overlays: vec![mk_df("mods/lite-opt.jar", &opt_dis_sha, opt_dis_bytes.len(), "client", true)],
+                ..Default::default()
+            },
+        );
+
+        let draft = DraftPack {
+            name: "demo".into(),
+            minecraft: Some("1.21.1".into()),
+            loader: Some("fabric 0.16.10".into()),
+            description: None,
+            clean: vec!["mods".into()],
+            expires_days: None,
+            min_client_revision: Some(2),
+            files: vec![mk_df("mods/core.jar", &core_sha, core_bytes.len(), "*", false)],
+            variants,
+        };
+
+        let resp = export_unsigned_from_draft_with_mode(
+            &draft,
+            data_dir,
+            "https://packs.example.com",
+            "tester",
+            false,
+        )
+        .unwrap();
+        assert!(
+            resp.warnings.iter().any(|w| w.contains("[lite] mods/server-sync.jar is not client-only")),
+            "expected omitted enabled variant-only non-client-only mod to warn sibling variant, got: {:?}",
+            resp.warnings
+        );
+        assert!(
+            !resp.warnings.iter().any(|w| w.contains("[full] mods/lite-opt.jar")),
+            "disabled-only variant overlay must not warn sibling variant: {:?}",
+            resp.warnings
+        );
+    }
+
+    #[test]
+    fn classify_manifest_file_hosts_preserves_non_default_port_and_versioned_url_diff() {
+        let sha_a = "a".repeat(64);
+        let sha_b = "b".repeat(64);
+        let mk = |path: &str, sha: &str, url: String| ManifestFileEntry {
+            path: path.into(),
+            sha256: sha.into(),
+            size: 10,
+            url,
+            disabled: false,
+        };
+        let files = vec![
+            mk("mods/nondef.jar", &sha_a, format!("https://PACKS.EXAMPLE.COM:8443/files/{sha_a}")),
+            mk("mods/mirror.jar", &sha_a, format!("https://MIRROR.EXAMPLE.COM:443/files/{sha_a}")),
+        ];
+        let (mr_cnt, local_cnt, other_hosts) =
+            classify_manifest_file_hosts(&files, "https://packs.example.com");
+        assert_eq!(mr_cnt, 0);
+        assert_eq!(local_cnt, 0);
+        assert!(
+            other_hosts.contains("packs.example.com:8443"),
+            "non-default port must be preserved in other_hosts: {other_hosts:?}"
+        );
+        assert!(
+            other_hosts.contains("mirror.example.com"),
+            "default port host should be normalized to lowercase host only: {other_hosts:?}"
+        );
+
+        // Also verify format_sign_proposal_file_diffs surfaces cross-origin URL change on versioned replacement
+        let old = ManifestPayload {
+            schema: 2,
+            pack: "demo".into(),
+            variant: "lite".into(),
+            revision: 1,
+            generated: "2026-01-01T00:00:00Z".into(),
+            expires: None,
+            files: vec![mk(
+                "mods/iris-1.8.0.jar",
+                &sha_a,
+                "https://cdn.modrinth.com/data/iris/versions/1/iris-1.8.0.jar".into(),
+            )],
+            clean: vec!["mods".into()],
+            min_keys_revision: None,
+            min_client_revision: None,
+        };
+        let new_files = vec![mk(
+            "mods/iris-1.8.1.jar",
+            &sha_b,
+            "https://evil.example.com/iris-1.8.1.jar".into(),
+        )];
+        let (lines, _) = format_sign_proposal_file_diffs(Some(&old), &new_files);
+        let added_line = lines.iter().find(|l| l.contains("mods/iris-1.8.1.jar")).unwrap();
+        assert!(
+            added_line.contains("URL CHANGED: https://cdn.modrinth.com/data/iris/versions/1/iris-1.8.0.jar -> https://evil.example.com/iris-1.8.1.jar"),
+            "expected versioned cross-origin replacement to emit URL CHANGED: {added_line}"
         );
     }
 }

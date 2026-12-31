@@ -280,14 +280,19 @@ pub fn check_mods(
 ) -> Vec<String> {
     let mut warnings = Vec::new();
 
-    // Baseline universe of all jars across variants (preferring `full`, else the largest variant, plus union)
+    // Baseline universe of all jars across variants (preferring `full`, else the variant with
+    // the most enabled files, then total files, then alphabetically earliest name, plus union)
     let primary_variant: Option<&str> = if variant_files.contains_key("full") {
         Some("full")
     } else {
         variant_files
             .iter()
             .max_by(|(a_name, a_files), (b_name, b_files)| {
-                a_files.len().cmp(&b_files.len()).then_with(|| b_name.cmp(a_name))
+                let a_en = a_files.values().filter(|bf| !bf.disabled).count();
+                let b_en = b_files.values().filter(|bf| !bf.disabled).count();
+                a_en.cmp(&b_en)
+                    .then_with(|| a_files.len().cmp(&b_files.len()))
+                    .then_with(|| b_name.cmp(a_name))
             })
             .map(|(k, _)| k.as_str())
     };
@@ -857,6 +862,51 @@ mod tests {
         assert!(
             complete.iter().any(|w| w.contains("'fabric-api-base'") && w.contains("disabled by default")),
             "complete set should report disabled JiJ dep: {complete:?}"
+        );
+    }
+
+    #[test]
+    fn check_mods_prefers_enabled_file_count_over_alphabetical_disabled_variant() {
+        let dir = tempfile::tempdir().unwrap();
+        let core = dir.path().join("core.jar");
+        let shared = dir.path().join("shared.jar");
+        write_fabric_jar(&core, "core", "*", &[]);
+        write_fabric_jar(&shared, "shared", "*", &[]);
+
+        // No `full` variant; `alpha` ties in total files (2) with `standard` (2),
+        // but `alpha` has 1 disabled file while `standard` has 2 enabled files.
+        let mut alpha = BTreeMap::new();
+        alpha.insert(
+            "mods/core.jar".into(),
+            BuiltFile { path: "mods/core.jar".into(), disk_path: core.clone(), disabled: false },
+        );
+        alpha.insert(
+            "mods/shared.jar".into(),
+            BuiltFile { path: "mods/SHARED_ALPHA.jar".into(), disk_path: shared.clone(), disabled: true },
+        );
+        let mut standard = BTreeMap::new();
+        standard.insert(
+            "mods/core.jar".into(),
+            BuiltFile { path: "mods/core.jar".into(), disk_path: core.clone(), disabled: false },
+        );
+        standard.insert(
+            "mods/shared.jar".into(),
+            BuiltFile { path: "mods/Shared.jar".into(), disk_path: shared, disabled: false },
+        );
+        let mut stripped = BTreeMap::new();
+        stripped.insert(
+            "mods/core.jar".into(),
+            BuiltFile { path: "mods/core.jar".into(), disk_path: core, disabled: false },
+        );
+        let mut all = BTreeMap::new();
+        all.insert("alpha".into(), alpha);
+        all.insert("standard".into(), standard);
+        all.insert("stripped".into(), stripped);
+
+        let warns = check_mods(&all);
+        assert!(
+            warns.iter().any(|w| w.contains("[stripped] mods/Shared.jar is not client-only")),
+            "expected all-enabled `standard` variant to win tie over disabled-heavy `alpha`, got: {warns:?}"
         );
     }
 }

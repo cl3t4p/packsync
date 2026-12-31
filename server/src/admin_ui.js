@@ -984,8 +984,8 @@ function classifyVariantDiff(addedList, updatedList, removedList) {
   const updated = Array.isArray(updatedList) ? [...updatedList] : [];
   const removed = Array.isArray(removedList) ? [...removedList] : [];
 
-  const remMeta = removed.map((p, i) => ({ idx: i, ...splitFilePath(p), matched: false }));
-  const addMeta = added.map((p, i) => ({ idx: i, ...splitFilePath(p), matched: false }));
+  const remMeta = removed.map((p, i) => ({ idx: i, ...splitFilePath(p), matched: false, caseOnly: false }));
+  const addMeta = added.map((p, i) => ({ idx: i, ...splitFilePath(p), matched: false, caseOnly: false }));
   const replaced = [];
 
   // Pass 0: pair exact case-only path renames first (matching computeFileListDiff and Rust
@@ -999,7 +999,9 @@ function classifyVariantDiff(addedList, updatedList, removedList) {
     const a = addByLower.get(r.path.toLowerCase());
     if (a && !a.matched) {
       r.matched = true;
+      r.caseOnly = true;
       a.matched = true;
+      a.caseOnly = true;
       replaced.push({ from: r.path, to: a.path });
     }
   }
@@ -1026,14 +1028,16 @@ function classifyVariantDiff(addedList, updatedList, removedList) {
     }
   }
 
-  // Pass 2: pure 1-for-1 same-directory/extension swap (e.g. +1 -1 replacing one file with another)
+  // Pass 2: pure 1-for-1 non-case-only same-directory/extension swap (matching computeFileListDiff)
   const totalRemByDir = new Map();
   const totalAddByDir = new Map();
   for (const r of remMeta) {
+    if (r.caseOnly) continue;
     const key = r.dir.toLowerCase() + '|' + r.ext;
     totalRemByDir.set(key, (totalRemByDir.get(key) || 0) + 1);
   }
   for (const a of addMeta) {
+    if (a.caseOnly) continue;
     const key = a.dir.toLowerCase() + '|' + a.ext;
     totalAddByDir.set(key, (totalAddByDir.get(key) || 0) + 1);
   }
