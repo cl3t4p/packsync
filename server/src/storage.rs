@@ -765,6 +765,7 @@ pub fn verify_data_report_with_root(
                 let inferred_base = parsed_index
                     .as_ref()
                     .and_then(|idx| crate::publish::infer_base_url_from_index(idx, pack, variant));
+                let expected_orig_norm = expected_origin.and_then(canonical_origin_key);
                 let mut file_count = 0usize;
                 let mut total_bytes = 0u64;
                 if let Some(files) = val.get("files").and_then(Value::as_array) {
@@ -774,9 +775,15 @@ pub fn verify_data_report_with_root(
                         let sha = item.get("sha256").and_then(Value::as_str).unwrap_or("");
                         let url = item.get("url").and_then(Value::as_str).unwrap_or("");
                         total_bytes = total_bytes.saturating_add(item.get("size").and_then(Value::as_u64).unwrap_or(0));
-                        if crate::publish::is_local_blob_url(url, sha, inferred_base.as_deref())
-                            && !verified_blobs.contains(sha)
-                        {
+                        let is_local = if inferred_base.is_some() {
+                            crate::publish::is_local_blob_url(url, sha, inferred_base.as_deref())
+                        } else if let Some(ref exp_orig) = expected_orig_norm {
+                            url.ends_with(&format!("/files/{sha}"))
+                                && canonical_origin_key(url).as_deref() == Some(exp_orig.as_str())
+                        } else {
+                            crate::publish::is_local_blob_url(url, sha, None)
+                        };
+                        if is_local && !verified_blobs.contains(sha) {
                             errors.push(format!(
                                 "{pack}/{variant} references missing or corrupt local blob {sha}"
                             ));
@@ -1496,6 +1503,83 @@ mod tests {
         assert!(
             !rep2.errors.iter().any(|e| e.contains(&ext_sha)),
             "must not flag external mirror URL {ext_sha} as local blob: {:?}",
+            rep2.errors
+        );
+    }
+
+    #[test]
+    fn verify_uses_expected_origin_fallback_when_index_missing_and_normalizes_host_case() {
+        let dir = tempfile::tempdir().unwrap();
+        let kp = crate::crypto::HybridKeyPair::generate(Some("t".into())).unwrap();
+        let local_bytes = b"local-mod";
+        let local_sha = hex::encode(Sha256::digest(local_bytes));
+        let ext_sha = "f".repeat(64);
+        fs::create_dir_all(dir.path().join("blobs")).unwrap();
+        fs::write(dir.path().join("blobs").join(&local_sha), local_bytes).unwrap();
+
+        // No packs/index.json on disk; verify must fall back to expected_origin so external
+        // `/files/<sha>` mirrors are not flagged as missing local blobs while local blobs are checked.
+        let mf = serde_json::json!({
+            "schema": 2,
+            "pack": "demo",
+            "variant": "lite",
+            "revision": 1,
+            "generated": "2026-01-01T00:00:00Z",
+            "files": [
+                {
+                    "path": "mods/local.jar",
+                    "sha256": local_sha,
+                    "size": local_bytes.len(),
+                    "url": format!("https://PACKS.EXAMPLE.COM:443/files/{local_sha}")
+                },
+                {
+                    "path": "mods/ext.jar",
+                    "sha256": ext_sha,
+                    "size": 99,
+                    "url": format!("https://mirror.example.com/files/{ext_sha}"),
+                    "disabled": true
+                }
+            ],
+            "clean": ["mods"]
+        });
+        let mf_env = crate::crypto::sign_envelope(
+            &serde_json::to_vec_pretty(&mf).unwrap(),
+            crate::crypto::CTX_MANIFEST,
+            &[&kp],
+        )
+        .unwrap();
+        atomic_write_json(&dir.path().join("packs/demo/lite/manifest.json"), &mf_env).unwrap();
+
+        let rep = verify_data_report_with_root(
+            dir.path(),
+            None,
+            Some("https://packs.example.com"),
+            true,
+        )
+        .unwrap();
+        assert!(
+            rep.ok,
+            "external /files/<sha> mirror should be allowed via expected_origin fallback: {:?}",
+            rep.errors
+        );
+
+        fs::remove_file(dir.path().join("blobs").join(&local_sha)).unwrap();
+        let rep2 = verify_data_report_with_root(
+            dir.path(),
+            None,
+            Some("https://packs.example.com"),
+            true,
+        )
+        .unwrap();
+        assert!(!rep2.ok);
+        assert!(
+            rep2.errors.iter().any(|e| e.contains(&local_sha)),
+            "missing local blob with uppercase host/:443 must still be caught: {:?}",
+            rep2.errors
+        );
+        assert!(
+            !rep2.errors.iter().any(|e| e.contains(&ext_sha)),
+            "external mirror must not be flagged as local blob: {:?}",
             rep2.errors
         );
     }

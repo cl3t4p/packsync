@@ -994,7 +994,7 @@ function classifyVariantDiff(addedList, updatedList, removedList) {
     let bestScore = -1;
     for (const a of addMeta) {
       if (a.matched) continue;
-      if (a.dir !== r.dir || a.ext !== r.ext) continue;
+      if (a.dir.toLowerCase() !== r.dir.toLowerCase() || a.ext !== r.ext) continue;
       if (a.stem !== r.stem) continue;
       const score = commonPrefixLen(r.base.toLowerCase(), a.base.toLowerCase());
       if (score > bestScore) {
@@ -1013,18 +1013,18 @@ function classifyVariantDiff(addedList, updatedList, removedList) {
   const totalRemByDir = new Map();
   const totalAddByDir = new Map();
   for (const r of remMeta) {
-    const key = r.dir + '|' + r.ext;
+    const key = r.dir.toLowerCase() + '|' + r.ext;
     totalRemByDir.set(key, (totalRemByDir.get(key) || 0) + 1);
   }
   for (const a of addMeta) {
-    const key = a.dir + '|' + a.ext;
+    const key = a.dir.toLowerCase() + '|' + a.ext;
     totalAddByDir.set(key, (totalAddByDir.get(key) || 0) + 1);
   }
   for (const r of remMeta) {
     if (r.matched) continue;
-    const key = r.dir + '|' + r.ext;
+    const key = r.dir.toLowerCase() + '|' + r.ext;
     if (totalRemByDir.get(key) === 1 && totalAddByDir.get(key) === 1) {
-      const a = addMeta.find(x => !x.matched && (x.dir + '|' + x.ext) === key);
+      const a = addMeta.find(x => !x.matched && (x.dir.toLowerCase() + '|' + x.ext) === key);
       if (a) {
         r.matched = true;
         a.matched = true;
@@ -1104,7 +1104,8 @@ function renderVariantAuditTableBadges(v) {
 
 function renderVariantWarningsAlert(v) {
   if (!v || !Array.isArray(v.warnings) || !v.warnings.length) return '';
-  return `<div class="alert warn" style="margin:0.45rem 0"><b>Warnings:</b><ul style="margin:0.25rem 0 0 1.1rem">${v.warnings.map(w => `<li>${esc(w)}</li>`).join('')}</ul></div>`;
+  const hasDowngrade = v.warnings.some(w => /lowered\/removed|weakened/i.test(String(w)));
+  return `<div class="alert ${hasDowngrade ? 'err' : 'warn'}" style="margin:0.45rem 0"><b>Warnings:</b><ul style="margin:0.25rem 0 0 1.1rem">${v.warnings.map(w => `<li>${esc(w)}</li>`).join('')}</ul></div>`;
 }
 
 function formatDisabledStateBadge(tag) {
@@ -1823,7 +1824,9 @@ function computeFileListDiff(oldFiles, newFiles) {
       const disChanged = Boolean(of.disabled) !== Boolean(nf.disabled);
       const oldUrl = normalizedDraftFileUrl(of);
       const newUrl = normalizedDraftFileUrl(nf);
-      const urlChanged = oldUrl !== newUrl;
+      const urlChanged = !shaChanged
+        ? oldUrl !== newUrl
+        : draftFileUrlSourceOrigin(oldUrl) !== draftFileUrlSourceOrigin(newUrl);
       if (shaChanged || disChanged || urlChanged) {
         updated.push({
           path: nf.path,
@@ -1872,7 +1875,7 @@ function computeFileListDiff(oldFiles, newFiles) {
     let bestScore = -1;
     for (const a of addMeta) {
       if (a.matched) continue;
-      if (a.dir !== r.dir || a.ext !== r.ext || a.stem !== r.stem) continue;
+      if (a.dir.toLowerCase() !== r.dir.toLowerCase() || a.ext !== r.ext || a.stem !== r.stem) continue;
       if (r.f.modrinth_project_id && a.f.modrinth_project_id && r.f.modrinth_project_id !== a.f.modrinth_project_id) continue;
       const score = commonPrefixLen(r.base.toLowerCase(), a.base.toLowerCase());
       if (score > bestScore) { bestScore = score; best = a; }
@@ -1887,13 +1890,13 @@ function computeFileListDiff(oldFiles, newFiles) {
   // Pass 2: pure 1-for-1 same-directory/extension swap only when total raw removed & added in that dir+ext are both 1
   const totalRemByDir = new Map();
   const totalAddByDir = new Map();
-  for (const r of remMeta) { const k = r.dir + '|' + r.ext; totalRemByDir.set(k, (totalRemByDir.get(k) || 0) + 1); }
-  for (const a of addMeta) { const k = a.dir + '|' + a.ext; totalAddByDir.set(k, (totalAddByDir.get(k) || 0) + 1); }
+  for (const r of remMeta) { const k = r.dir.toLowerCase() + '|' + r.ext; totalRemByDir.set(k, (totalRemByDir.get(k) || 0) + 1); }
+  for (const a of addMeta) { const k = a.dir.toLowerCase() + '|' + a.ext; totalAddByDir.set(k, (totalAddByDir.get(k) || 0) + 1); }
   for (const r of remMeta) {
     if (r.matched) continue;
-    const k = r.dir + '|' + r.ext;
+    const k = r.dir.toLowerCase() + '|' + r.ext;
     if (totalRemByDir.get(k) === 1 && totalAddByDir.get(k) === 1) {
-      const a = addMeta.find(x => !x.matched && (x.dir + '|' + x.ext) === k);
+      const a = addMeta.find(x => !x.matched && (x.dir.toLowerCase() + '|' + x.ext) === k);
       if (a && !(r.f.modrinth_project_id && a.f.modrinth_project_id && r.f.modrinth_project_id !== a.f.modrinth_project_id)) {
         r.matched = true;
         a.matched = true;

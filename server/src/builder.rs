@@ -507,17 +507,10 @@ pub fn import_live_pack_to_draft_with_base_url(
     let norm_base: Option<String> = public_base_url
         .map(|u| u.trim().trim_end_matches('/').to_string())
         .filter(|u| !u.is_empty())
-        .or_else(|| {
-            pinfo.variants.get(&base_vn).and_then(|vi| {
-                vi.url
-                    .strip_suffix(&format!("/packs/{pack_name}/{base_vn}/manifest.json"))
-                    .map(|base| base.trim_end_matches('/').to_string())
-                    .filter(|base| !base.is_empty())
-            })
-        });
+        .or_else(|| crate::publish::infer_base_url_from_index(&idx, pack_name, &base_vn));
     let is_local_entry = |e: &ManifestFileEntry| -> bool {
-        if let Some(ref base) = norm_base {
-            e.url == format!("{base}/files/{}", e.sha256)
+        if norm_base.is_some() {
+            crate::publish::is_local_blob_url(&e.url, &e.sha256, norm_base.as_deref())
         } else {
             e.url.ends_with(&format!("/files/{}", e.sha256))
                 && blobs_dir.join(&e.sha256).is_file()
@@ -3234,10 +3227,24 @@ pub fn run_sign_proposal(opts: SignProposalOptions<'_>) -> Result<(), String> {
                                                             .as_deref()
                                                             .map(|s| !s.eq_ignore_ascii_case(&live_sha))
                                                             .unwrap_or(false);
-                                                    if idx_mismatch {
+                                                    if check_known_manifest_revision(
+                                                        srv,
+                                                        &m.pack,
+                                                        existing_vn,
+                                                        parsed.revision,
+                                                    )
+                                                    .is_err()
+                                                        || idx_mismatch
+                                                    {
                                                         unverified = true;
                                                         None
                                                     } else {
+                                                        record_known_manifest_revision(
+                                                            srv,
+                                                            &m.pack,
+                                                            existing_vn,
+                                                            parsed.revision,
+                                                        );
                                                         Some(parsed)
                                                     }
                                                 }
@@ -6405,6 +6412,314 @@ Connection: close
             insecure_dev: true,
         })
         .expect("expected --yes auto-sign to succeed when renamed variant preserves pack live pins");
+
+        stop.store(true, std::sync::atomic::Ordering::Release);
+        let _ = srv_handle.join();
+    }
+
+    #[test]
+    fn import_live_pack_normalizes_base_url_and_falls_back_to_index_inference() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path();
+        let kp = crate::crypto::HybridKeyPair::generate(Some("t".into())).unwrap();
+
+        let local_bytes = b"local-jar-bytes";
+        let local_sha = hex::encode(Sha256::digest(local_bytes));
+        let ext_sha = "d".repeat(64);
+        fs::create_dir_all(data_dir.join("blobs")).unwrap();
+        fs::write(data_dir.join("blobs").join(&local_sha), local_bytes).unwrap();
+        // Also place ext_sha on disk to prove we rely on normalized base_url, not disk presence
+        fs::write(data_dir.join("blobs").join(&ext_sha), b"ext").unwrap();
+
+        let mf = ManifestPayload {
+            schema: 2,
+            pack: "demo".into(),
+            variant: "full".into(),
+            revision: 1,
+            generated: "2026-01-01T00:00:00Z".into(),
+            expires: None,
+            files: vec![
+                ManifestFileEntry {
+                    path: "mods/local.jar".into(),
+                    sha256: local_sha.clone(),
+                    size: local_bytes.len() as u64,
+                    url: format!("https://PACKS.EXAMPLE.COM:443/files/{local_sha}"),
+                    disabled: false,
+                },
+                ManifestFileEntry {
+                    path: "mods/mirror.jar".into(),
+                    sha256: ext_sha.clone(),
+                    size: 3,
+                    url: format!("https://mirror.example.com/files/{ext_sha}"),
+                    disabled: true,
+                },
+            ],
+            clean: vec!["mods".into()],
+            min_keys_revision: None,
+            min_client_revision: None,
+        };
+        let mf_bytes = serde_json::to_vec_pretty(&mf).unwrap();
+        let mf_env = crate::crypto::sign_envelope(&mf_bytes, crate::crypto::CTX_MANIFEST, &[&kp]).unwrap();
+        crate::storage::atomic_write_json(&data_dir.join("packs/demo/full/manifest.json"), &mf_env).unwrap();
+
+        // Variant URL is non-standard so index inference must fall back to installer URL
+        let mut vars = BTreeMap::new();
+        vars.insert(
+            "full".into(),
+            IndexVariantInfo {
+                url: "https://packs.example.com/custom/demo-full.json".into(),
+                files: 2,
+                bytes: local_bytes.len() as u64 + 3,
+                revision: Some(1),
+                manifest_sha256: Some(hex::encode(Sha256::digest(&mf_bytes))),
+                mrpack: None,
+                mrpack_sha256: None,
+                prism: None,
+                prism_sha256: None,
+            },
+        );
+        let idx = IndexPayload {
+            schema: 2,
+            revision: 1,
+            generated: "2026-01-01T00:00:00Z".into(),
+            expires: None,
+            packs: vec![IndexPackInfo {
+                name: "demo".into(),
+                minecraft: Some("1.21.1".into()),
+                loader: Some("fabric 0.16.10".into()),
+                description: None,
+                variants: vars,
+            }],
+            installer: Some("https://packs.example.com/packsync-installer.jar".into()),
+            installer_sha256: None,
+        };
+        let idx_env = crate::crypto::sign_envelope(
+            &serde_json::to_vec_pretty(&idx).unwrap(),
+            crate::crypto::CTX_INDEX,
+            &[&kp],
+        )
+        .unwrap();
+        crate::storage::atomic_write_json(&data_dir.join("packs/index.json"), &idx_env).unwrap();
+
+        let draft = import_live_pack_to_draft(data_dir, "demo").unwrap();
+        let local_f = draft.files.iter().find(|f| f.path == "mods/local.jar").unwrap();
+        assert_eq!(local_f.source, "blob", "uppercase host/:443 local URL must normalize to blob");
+        assert!(local_f.url.is_none());
+        let mirror_f = draft.files.iter().find(|f| f.path == "mods/mirror.jar").unwrap();
+        assert_eq!(mirror_f.source, "external", "external /files/<sha> must stay external");
+        assert_eq!(mirror_f.url.as_deref(), Some(format!("https://mirror.example.com/files/{ext_sha}").as_str()));
+    }
+
+    #[test]
+    fn run_sign_proposal_blocks_auto_sign_on_sibling_variant_rollback_in_legacy_index() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let dir = tempfile::tempdir().unwrap();
+        let kp = crate::crypto::HybridKeyPair::generate(Some("t".into())).unwrap();
+        let mod_sha = "b".repeat(64);
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base_url = format!("http://{addr}");
+
+        // Workstation previously verified demo/lite at revision 3
+        crate::storage::record_known_manifest_revision(&base_url, "demo", "lite", 3);
+
+        // Compromised server serves a validly-signed OLDER revision 1 of demo/lite (before pins existed)
+        let rolled_back_mf = ManifestPayload {
+            schema: 2,
+            pack: "demo".into(),
+            variant: "lite".into(),
+            revision: 1,
+            generated: "2026-01-01T00:00:00Z".into(),
+            expires: None,
+            files: vec![ManifestFileEntry {
+                path: "mods/core.jar".into(),
+                sha256: mod_sha.clone(),
+                size: 10,
+                url: format!("{base_url}/files/{mod_sha}"),
+                disabled: false,
+            }],
+            clean: vec!["mods".into()],
+            min_keys_revision: None,
+            min_client_revision: None,
+        };
+        let rolled_back_env_json = serde_json::to_string(
+            &crate::crypto::sign_envelope(
+                &serde_json::to_vec_pretty(&rolled_back_mf).unwrap(),
+                crate::crypto::CTX_MANIFEST,
+                &[&kp],
+            )
+            .unwrap(),
+        )
+        .unwrap();
+
+        // Legacy index omits revision and manifest_sha256 on variant entries
+        let mut live_vars = BTreeMap::new();
+        live_vars.insert(
+            "lite".into(),
+            IndexVariantInfo {
+                url: format!("{base_url}/packs/demo/lite/manifest.json"),
+                files: 1,
+                bytes: 10,
+                revision: None,
+                manifest_sha256: None,
+                mrpack: None,
+                mrpack_sha256: None,
+                prism: None,
+                prism_sha256: None,
+            },
+        );
+        let live_idx = IndexPayload {
+            schema: 2,
+            revision: 1,
+            generated: "2026-01-01T00:00:00Z".into(),
+            expires: None,
+            packs: vec![IndexPackInfo {
+                name: "demo".into(),
+                minecraft: Some("1.21.1".into()),
+                loader: Some("fabric 0.16.10".into()),
+                description: None,
+                variants: live_vars,
+            }],
+            installer: None,
+            installer_sha256: None,
+        };
+        let live_idx_env_json = serde_json::to_string(
+            &crate::crypto::sign_envelope(
+                &serde_json::to_vec_pretty(&live_idx).unwrap(),
+                crate::crypto::CTX_INDEX,
+                &[&kp],
+            )
+            .unwrap(),
+        )
+        .unwrap();
+
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_srv = stop.clone();
+        let srv_handle = std::thread::spawn(move || {
+            listener.set_nonblocking(true).unwrap();
+            while !stop_srv.load(std::sync::atomic::Ordering::Acquire) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let mut buf = [0u8; 4096];
+                        let n = stream.read(&mut buf).unwrap_or(0);
+                        let req = String::from_utf8_lossy(&buf[..n]);
+                        let path = req
+                            .lines()
+                            .next()
+                            .and_then(|l| l.split_whitespace().nth(1))
+                            .unwrap_or("");
+                        let (status, body) = match path {
+                            "/packs/index.json" => ("200 OK", live_idx_env_json.as_str()),
+                            "/packs/demo/lite/manifest.json" => ("200 OK", rolled_back_env_json.as_str()),
+                            _ => ("404 Not Found", "{}"),
+                        };
+                        let resp = format!(
+                            "HTTP/1.1 {status}
+Content-Type: application/json
+Content-Length: {}
+Connection: close
+
+{body}",
+                            body.len()
+                        );
+                        let _ = stream.write_all(resp.as_bytes());
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let new_mf = ManifestPayload {
+            schema: 2,
+            pack: "demo".into(),
+            variant: "lite2".into(),
+            revision: 1,
+            generated: "2026-01-02T00:00:00Z".into(),
+            expires: None,
+            files: vec![ManifestFileEntry {
+                path: "mods/core.jar".into(),
+                sha256: mod_sha.clone(),
+                size: 10,
+                url: format!("{base_url}/files/{mod_sha}"),
+                disabled: false,
+            }],
+            clean: vec!["mods".into()],
+            min_keys_revision: None,
+            min_client_revision: None,
+        };
+        let new_mf_bytes = serde_json::to_vec_pretty(&new_mf).unwrap();
+        let mut vars = BTreeMap::new();
+        vars.insert(
+            "lite2".into(),
+            IndexVariantInfo {
+                url: format!("{base_url}/packs/demo/lite2/manifest.json"),
+                files: 1,
+                bytes: 10,
+                revision: Some(1),
+                manifest_sha256: Some(hex::encode(Sha256::digest(&new_mf_bytes))),
+                mrpack: None,
+                mrpack_sha256: None,
+                prism: None,
+                prism_sha256: None,
+            },
+        );
+        let prop = UnsignedReleaseProposal {
+            format: UNSIGNED_FORMAT.into(),
+            action: "publish".into(),
+            created_at: "2026-01-02T00:00:00Z".into(),
+            created_by: "tester".into(),
+            base_url: base_url.clone(),
+            index_payload: IndexPayload {
+                schema: 2,
+                revision: 2,
+                generated: "2026-01-02T00:00:00Z".into(),
+                expires: None,
+                packs: vec![IndexPackInfo {
+                    name: "demo".into(),
+                    minecraft: Some("1.21.1".into()),
+                    loader: Some("fabric 0.16.10".into()),
+                    description: None,
+                    variants: vars,
+                }],
+                installer: None,
+                installer_sha256: None,
+            },
+            manifests: vec![UnsignedManifestProposal {
+                pack: "demo".into(),
+                variant: "lite2".into(),
+                payload: new_mf,
+            }],
+            removed_variants: vec![("demo".into(), "lite".into())],
+            removed_packs: vec![],
+        };
+        let prop_path = dir.path().join("rollback-sibling.psunsigned");
+        fs::write(&prop_path, serde_json::to_vec_pretty(&prop).unwrap()).unwrap();
+
+        let err = run_sign_proposal(SignProposalOptions {
+            input: prop_path,
+            out_bundle: Some(dir.path().join("out.psbundle")),
+            push: false,
+            token: None,
+            signers: vec![&kp],
+            trusted_policy: None,
+            client_jar: None,
+            server_override: Some(base_url),
+            yes: true,
+            allow_index_changes: false,
+            insecure_dev: true,
+        })
+        .unwrap_err();
+        assert!(
+            err.contains("refusing to auto-sign (--yes)"),
+            "expected sibling variant rollback under legacy index to block --yes auto-sign, got: {err}"
+        );
 
         stop.store(true, std::sync::atomic::Ordering::Release);
         let _ = srv_handle.join();

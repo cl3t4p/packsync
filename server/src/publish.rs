@@ -300,13 +300,19 @@ pub(crate) fn infer_base_url_from_index(
 }
 
 /// Returns true if `url` points to a local blob served by this server (`/files/<sha256>`).
-/// When `base_url` is known, requires an exact `<base_url>/files/<sha256>` match so external
-/// mirror URLs that happen to end with `/files/<sha256>` are not misclassified as local blobs.
+/// When `base_url` is known, normalizes and compares against `<base_url>/files/<sha256>` so
+/// external mirror URLs that happen to end with `/files/<sha256>` are not misclassified as local
+/// blobs, while host casing or explicit default ports (`:443` / `:80`) still match.
 pub(crate) fn is_local_blob_url(url: &str, sha256: &str, base_url: Option<&str>) -> bool {
+    let suffix = format!("/files/{sha256}");
     if let Some(base) = base_url.map(|b| b.trim().trim_end_matches('/')).filter(|b| !b.is_empty()) {
-        url == format!("{base}/files/{sha256}")
+        let expected = format!("{base}{suffix}");
+        match (url::Url::parse(url), url::Url::parse(&expected)) {
+            (Ok(u), Ok(e)) => u == e,
+            _ => url == expected,
+        }
     } else {
-        url.ends_with(&format!("/files/{sha256}"))
+        url.ends_with(&suffix)
     }
 }
 
@@ -349,8 +355,26 @@ pub(crate) fn pack_live_pins_from_disk(
     (max_keys, max_client)
 }
 
+fn should_report_url_change(old_sha: &str, new_sha: &str, old_url: &str, new_url: &str) -> bool {
+    if old_url == new_url {
+        return false;
+    }
+    if old_sha == new_sha {
+        return true;
+    }
+    match (
+        crate::storage::canonical_origin_key(old_url),
+        crate::storage::canonical_origin_key(new_url),
+    ) {
+        (Some(a), Some(b)) => a != b,
+        _ => true,
+    }
+}
+
 /// Computes source URL changes keyed by manifest file path (`path -> [old_url, new_url]`) for
-/// updated entries (and case-only renamed entries) whose download URL changed.
+/// updated entries (and case-only renamed entries): reports any URL change when SHA-256 is
+/// unchanged, and cross-origin source changes when SHA-256 changed (avoiding noise on routine
+/// same-origin `/files/<old_sha>` -> `/files/<new_sha>` or same-CDN version updates).
 pub(crate) fn compute_preview_url_changes(
     old: Option<&ManifestPayload>,
     new_files: &[ManifestFileEntry],
@@ -359,35 +383,41 @@ pub(crate) fn compute_preview_url_changes(
     let Some(prev) = old else {
         return BTreeMap::new();
     };
-    let old_urls: HashMap<&str, &str> = prev
+    let old_entries: HashMap<&str, (&str, &str)> = prev
         .files
         .iter()
-        .map(|e| (e.path.as_str(), e.url.as_str()))
+        .map(|e| (e.path.as_str(), (e.sha256.as_str(), e.url.as_str())))
         .collect();
-    let old_by_lower: HashMap<String, (&str, &str)> = prev
+    let old_by_lower: HashMap<String, (&str, &str, &str)> = prev
         .files
         .iter()
-        .map(|e| (e.path.to_ascii_lowercase(), (e.path.as_str(), e.url.as_str())))
+        .map(|e| {
+            (
+                e.path.to_ascii_lowercase(),
+                (e.path.as_str(), e.sha256.as_str(), e.url.as_str()),
+            )
+        })
         .collect();
-    let new_urls: HashMap<&str, &str> = new_files
+    let new_entries: HashMap<&str, (&str, &str)> = new_files
         .iter()
-        .map(|e| (e.path.as_str(), e.url.as_str()))
+        .map(|e| (e.path.as_str(), (e.sha256.as_str(), e.url.as_str())))
         .collect();
     let mut out = BTreeMap::new();
     for p in updated {
-        if let (Some(&ou), Some(&nu)) = (old_urls.get(p.as_str()), new_urls.get(p.as_str()))
-            && ou != nu
+        if let (Some(&(old_sha, ou)), Some(&(new_sha, nu))) =
+            (old_entries.get(p.as_str()), new_entries.get(p.as_str()))
+            && should_report_url_change(old_sha, new_sha, ou, nu)
         {
             out.insert(p.clone(), [ou.to_string(), nu.to_string()]);
         }
     }
     for e in new_files {
-        if old_urls.contains_key(e.path.as_str()) {
+        if old_entries.contains_key(e.path.as_str()) {
             continue;
         }
-        if let Some(&(old_path, old_url)) = old_by_lower.get(&e.path.to_ascii_lowercase())
+        if let Some(&(old_path, old_sha, old_url)) = old_by_lower.get(&e.path.to_ascii_lowercase())
             && old_path != e.path
-            && old_url != e.url
+            && should_report_url_change(old_sha, &e.sha256, old_url, &e.url)
         {
             out.insert(e.path.clone(), [old_url.to_string(), e.url.clone()]);
         }
@@ -1479,5 +1509,89 @@ mod tests {
         let urls = compute_preview_url_changes(Some(&old), &new_files, &updated);
         assert_eq!(urls.get("mods/iris.jar"), Some(&[old_url, new_url]));
         assert!(!urls.contains_key("mods/same.jar"));
+    }
+
+    #[test]
+    fn preview_url_changes_ignores_same_origin_content_updates_and_surfaces_cross_origin_and_same_sha() {
+        let sha_old = "a".repeat(64);
+        let sha_new = "b".repeat(64);
+        let old_local = format!("https://packs.example.com/files/{sha_old}");
+        let new_local = format!("https://packs.example.com/files/{sha_new}");
+        let old_cdn = "https://cdn.modrinth.com/data/abc/versions/1/mod.jar".to_string();
+        let new_cdn = "https://cdn.modrinth.com/data/abc/versions/2/mod.jar".to_string();
+        let mirror_same_sha = format!("https://mirror.example.com/files/{sha_old}");
+
+        let mk = |path: &str, sha: &str, url: &str| ManifestFileEntry {
+            path: path.into(),
+            sha256: sha.into(),
+            size: 10,
+            url: url.into(),
+            disabled: false,
+        };
+        let old = ManifestPayload {
+            schema: 2,
+            pack: "demo".into(),
+            variant: "lite".into(),
+            revision: 1,
+            generated: "2026-01-01T00:00:00Z".into(),
+            expires: None,
+            files: vec![
+                mk("config/local.json", &sha_old, &old_local),
+                mk("mods/cdn-update.jar", &sha_old, &old_cdn),
+                mk("mods/origin-switch.jar", &sha_old, &old_local),
+                mk("mods/same-sha-swap.jar", &sha_old, &old_local),
+                mk("mods/CaseLocal.jar", &sha_old, &old_local),
+                mk("mods/CaseSwitch.jar", &sha_old, &old_local),
+            ],
+            clean: vec!["mods".into()],
+            min_keys_revision: None,
+            min_client_revision: None,
+        };
+        let new_files = vec![
+            mk("config/local.json", &sha_new, &new_local),
+            mk("mods/cdn-update.jar", &sha_new, &new_cdn),
+            mk("mods/origin-switch.jar", &sha_new, &new_cdn),
+            mk("mods/same-sha-swap.jar", &sha_old, &mirror_same_sha),
+            mk("mods/caselocal.jar", &sha_new, &new_local),
+            mk("mods/caseswitch.jar", &sha_new, &new_cdn),
+        ];
+        let (_added, updated, _removed) = diff_files(Some(&old), &new_files);
+        let urls = compute_preview_url_changes(Some(&old), &new_files, &updated);
+
+        assert!(
+            !urls.contains_key("config/local.json"),
+            "routine local blob content update must not be flagged as URL change: {urls:?}"
+        );
+        assert!(
+            !urls.contains_key("mods/cdn-update.jar"),
+            "same-origin CDN version update must not be flagged as URL change: {urls:?}"
+        );
+        assert!(
+            !urls.contains_key("mods/caselocal.jar"),
+            "same-origin case-only rename content update must not be flagged as URL change: {urls:?}"
+        );
+        assert_eq!(urls.get("mods/origin-switch.jar"), Some(&[old_local.clone(), new_cdn.clone()]));
+        assert_eq!(urls.get("mods/same-sha-swap.jar"), Some(&[old_local.clone(), mirror_same_sha]));
+        assert_eq!(urls.get("mods/caseswitch.jar"), Some(&[old_local, new_cdn]));
+    }
+
+    #[test]
+    fn is_local_blob_url_normalizes_host_case_and_default_port() {
+        let sha = "c".repeat(64);
+        assert!(is_local_blob_url(
+            &format!("https://PACKS.EXAMPLE.COM:443/files/{sha}"),
+            &sha,
+            Some("https://packs.example.com/")
+        ));
+        assert!(is_local_blob_url(
+            &format!("https://packs.example.com/packsync/files/{sha}"),
+            &sha,
+            Some("https://PACKS.EXAMPLE.COM:443/packsync")
+        ));
+        assert!(!is_local_blob_url(
+            &format!("https://mirror.example.com/files/{sha}"),
+            &sha,
+            Some("https://packs.example.com")
+        ));
     }
 }
