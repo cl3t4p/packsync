@@ -641,30 +641,12 @@ async function handleBundleFile(file) {
       ${p.has_installer_jar ? '<div class="alert info"><b>Installer update:</b> This bundle replaces <code>packsync-installer.jar</code> (SHA-256 verified against signed <code>index.json</code>).</div>' : ''}
       ${p.launcher_bundles ? `<div class="alert info"><b>Launcher bundles:</b> Includes <b>${p.launcher_bundles}</b> verified <code>.mrpack</code> / Prism <code>.zip</code> archive(s).</div>` : ''}
       ${p.variants.map(v => {
-        const pinBits = [];
-        if (v.old_min_keys_revision != null || v.min_keys_revision != null) {
-          const changed = v.old_min_keys_revision !== v.min_keys_revision;
-          const lbl = changed
-            ? `Min Keys Rev: ${esc(v.old_min_keys_revision ?? '(none)')} &rarr; ${esc(v.min_keys_revision ?? '(none)')}`
-            : `Min Keys Rev: ${esc(v.min_keys_revision)}`;
-          const downgraded = v.old_min_keys_revision != null && (v.min_keys_revision == null || v.min_keys_revision < v.old_min_keys_revision);
-          pinBits.push(`<span class="pill ${downgraded ? 'err' : (changed ? 'warn' : '')}">${lbl}</span>`);
-        }
-        if (v.old_min_client_revision != null || v.min_client_revision != null) {
-          const changed = v.old_min_client_revision !== v.min_client_revision;
-          const lbl = changed
-            ? `Min Client Rev: ${esc(v.old_min_client_revision ?? '(none)')} &rarr; ${esc(v.min_client_revision ?? '(none)')}`
-            : `Min Client Rev: ${esc(v.min_client_revision)}`;
-          const downgraded = v.old_min_client_revision != null && (v.min_client_revision == null || v.min_client_revision < v.old_min_client_revision);
-          pinBits.push(`<span class="pill ${downgraded ? 'err' : (changed ? 'warn' : '')}">${lbl}</span>`);
-        }
-        const warnHtml = (Array.isArray(v.warnings) && v.warnings.length)
-          ? `<div class="alert warn" style="margin:0.45rem 0"><b>Warnings:</b><ul style="margin:0.25rem 0 0 1.1rem">${v.warnings.map(w => `<li>${esc(w)}</li>`).join('')}</ul></div>`
-          : '';
+        const pinsHtml = renderVariantPinPills(v);
+        const warnHtml = renderVariantWarningsAlert(v);
         return `
         <div class="card-inset">
           <div class="card-head" style="margin-bottom:0.4rem">
-            <span><b>${esc(v.pack)} / ${esc(v.variant)}</b>${pinBits.length ? ' ' + pinBits.join(' ') : ''}</span>
+            <span><b>${esc(v.pack)} / ${esc(v.variant)}</b>${pinsHtml ? ' ' + pinsHtml : ''}</span>
             <span>rev ${v.old_revision} &rarr; <b>rev ${v.new_revision}</b> · ${v.file_count} files (${fmtBytes(v.total_bytes)})</span>
           </div>
           ${warnHtml}
@@ -1078,10 +1060,42 @@ function renderDiffSummaryBadges(diff) {
   return bits.length ? bits.join(' ') : '<span class="muted">no file changes</span>';
 }
 
+function renderVariantPinPills(v) {
+  if (!v || typeof v !== 'object') return '';
+  const pinBits = [];
+  const oldK = v.old_min_keys_revision ?? null;
+  const newK = v.min_keys_revision ?? null;
+  if (oldK !== null || newK !== null) {
+    const changed = oldK !== newK;
+    const lbl = changed
+      ? `Min Keys Rev: ${esc(oldK ?? '(none)')} &rarr; ${esc(newK ?? '(none)')}`
+      : `Min Keys Rev: ${esc(newK)}`;
+    const downgraded = oldK !== null && (newK === null || newK < oldK);
+    pinBits.push(`<span class="pill ${downgraded ? 'err' : (changed ? 'warn' : '')}">${lbl}</span>`);
+  }
+  const oldC = v.old_min_client_revision ?? null;
+  const newC = v.min_client_revision ?? null;
+  if (oldC !== null || newC !== null) {
+    const changed = oldC !== newC;
+    const lbl = changed
+      ? `Min Client Rev: ${esc(oldC ?? '(none)')} &rarr; ${esc(newC ?? '(none)')}`
+      : `Min Client Rev: ${esc(newC)}`;
+    const downgraded = oldC !== null && (newC === null || newC < oldC);
+    pinBits.push(`<span class="pill ${downgraded ? 'err' : (changed ? 'warn' : '')}">${lbl}</span>`);
+  }
+  return pinBits.join(' ');
+}
+
+function renderVariantWarningsAlert(v) {
+  if (!v || !Array.isArray(v.warnings) || !v.warnings.length) return '';
+  return `<div class="alert warn" style="margin:0.45rem 0"><b>Warnings:</b><ul style="margin:0.25rem 0 0 1.1rem">${v.warnings.map(w => `<li>${esc(w)}</li>`).join('')}</ul></div>`;
+}
+
 function formatDisabledStateBadge(tag) {
   if (tag === 'enabled->disabled') return ' <span class="pill warn">enabled &rarr; disabled by default</span>';
   if (tag === 'disabled->enabled') return ' <span class="pill warn">disabled &rarr; enabled by default</span>';
   if (tag === 'disabled') return ' <span class="pill warn">disabled by default</span>';
+  if (tag === 'was-disabled') return ' <span class="pill">was disabled by default</span>';
   return '';
 }
 
@@ -1116,7 +1130,10 @@ function renderDiffFileList(diff, emptyMsg = 'No file changes', disabledStates =
     const badge = states ? formatDisabledStateBadge(states[x]) : '';
     items.push(`<div class="diff-upd">~ ${esc(x)}${badge}</div>`);
   }
-  for (const x of diff.removed) items.push(`<div class="diff-rem">- ${esc(x)}</div>`);
+  for (const x of diff.removed) {
+    const badge = states ? formatDisabledStateBadge(states[x]) : '';
+    items.push(`<div class="diff-rem">- ${esc(x)}${badge}</div>`);
+  }
   if (!items.length) return `<div class="muted">${esc(emptyMsg)}</div>`;
   return `<div class="diff-list">${items.join('')}</div>`;
 }
@@ -1392,19 +1409,20 @@ function openAuditModal(idx) {
               v.file_count != null ? `${esc(v.file_count)} files` : null,
               v.total_bytes != null ? fmtBytes(Number(v.total_bytes)) : null,
               v.expires ? `expires ${esc(fmtTime(v.expires))}` : null,
-              v.min_keys_revision != null ? `min keys rev ${esc(v.min_keys_revision)}` : null,
-              v.min_client_revision != null ? `min client rev ${esc(v.min_client_revision)}` : null,
             ].filter(Boolean).join(' · ');
+            const pinsHtml = renderVariantPinPills(v);
+            const warnHtml = renderVariantWarningsAlert(v);
             return `
               <div class="card-inset">
                 <div class="card-head" style="margin-bottom:0.45rem">
                   <div>
-                    <b>${esc(v.pack)} / ${esc(v.variant)}</b>
+                    <b>${esc(v.pack)} / ${esc(v.variant)}</b>${pinsHtml ? ' ' + pinsHtml : ''}
                     <div class="muted" style="font-size:0.8rem">${metaBits}</div>
                     ${v.signer_key_id ? `<div class="muted" style="font-size:0.78rem;margin-top:0.2rem">Signed by ${signerName ? `<b>${esc(signerName)}</b> ` : ''}<button type="button" class="key-chip" data-copy="${esc(v.signer_key_id)}" data-copy-label="Copied Key ID">${esc(v.signer_key_id.slice(0, 12))}…</button></div>` : ''}
                   </div>
                   <div>${renderDiffSummaryBadges(diff)}</div>
                 </div>
+                ${warnHtml}
                 ${renderDiffFileList(diff, 'No file changes (metadata/revision bump only)', v.disabled_states)}
               </div>
             `;
@@ -1422,15 +1440,18 @@ function openAuditModal(idx) {
       const vars = (pinfo && pinfo.variants) || {};
       for (const [vname, v] of Object.entries(vars)) {
         const diff = classifyVariantDiff(v.added, v.updated, v.removed);
+        const pinsHtml = renderVariantPinPills(v);
+        const warnHtml = renderVariantWarningsAlert(v);
         packCards.push(`
           <div class="card-inset">
             <div class="card-head" style="margin-bottom:0.45rem">
               <div>
-                <b>${esc(pname)} / ${esc(vname)}</b>
+                <b>${esc(pname)} / ${esc(vname)}</b>${pinsHtml ? ' ' + pinsHtml : ''}
                 <span class="muted" style="margin-left:0.45rem;font-size:0.82rem">rev ${esc(v.revision)} · ${esc(v.files)} files</span>
               </div>
               <div>${renderDiffSummaryBadges(diff)}</div>
             </div>
+            ${warnHtml}
             ${renderDiffFileList(diff, 'No file changes (metadata/revision bump only)', v.disabled_states)}
           </div>
         `);
@@ -1728,11 +1749,22 @@ function computeFileListDiff(oldFiles, newFiles) {
   const rawAdded = [];
   const rawRemoved = [];
   const updated = [];
+  const replaced = [];
 
   for (const [k, nf] of newMap.entries()) {
     const of = oldMap.get(k);
     if (!of) {
       rawAdded.push(nf);
+    } else if (of.path !== nf.path) {
+      replaced.push({
+        from: of.path,
+        to: nf.path,
+        oldSize: of.size || 0,
+        newSize: nf.size || 0,
+        oldDisabled: Boolean(of.disabled),
+        newDisabled: Boolean(nf.disabled),
+        file: nf,
+      });
     } else if ((of.sha256 || '') !== (nf.sha256 || '') || Boolean(of.disabled) !== Boolean(nf.disabled)) {
       updated.push({
         path: nf.path,
@@ -1752,7 +1784,6 @@ function computeFileListDiff(oldFiles, newFiles) {
   // Match replacements by Modrinth project_id first when available
   const matchedRem = new Set();
   const matchedAdd = new Set();
-  const replaced = [];
   for (let ri = 0; ri < rawRemoved.length; ri++) {
     const rf = rawRemoved[ri];
     if (!rf.modrinth_project_id) continue;
@@ -1835,7 +1866,7 @@ function computeFileListDiff(oldFiles, newFiles) {
   replaced.sort((a, b) => a.to.localeCompare(b.to));
   const added = addMeta.filter(a => !a.matched).map(a => ({ path: a.path, size: a.f.size || 0, disabled: Boolean(a.f.disabled), file: a.f }))
     .sort((a, b) => a.path.localeCompare(b.path));
-  const removed = remMeta.filter(r => !r.matched).map(r => ({ path: r.path, size: r.f.size || 0, file: r.f }))
+  const removed = remMeta.filter(r => !r.matched).map(r => ({ path: r.path, size: r.f.size || 0, disabled: Boolean(r.f.disabled), file: r.f }))
     .sort((a, b) => a.path.localeCompare(b.path));
   updated.sort((a, b) => a.path.localeCompare(b.path));
 
@@ -1938,7 +1969,8 @@ function renderRichFileDiffList(diff, emptyMsg = 'No file changes') {
     items.push(`<div class="diff-upd">~ ${esc(x.path)}${sizeNote}${stateNote}</div>`);
   }
   for (const x of diff.removed) {
-    items.push(`<div class="diff-rem">- ${esc(x.path)}${x.size ? ` <span class="muted">(${fmtBytes(x.size)})</span>` : ''}</div>`);
+    const disBadge = (x.disabled || (x.file && x.file.disabled)) ? ' <span class="pill">was disabled by default</span>' : '';
+    items.push(`<div class="diff-rem">- ${esc(x.path)}${x.size ? ` <span class="muted">(${fmtBytes(x.size)})</span>` : ''}${disBadge}</div>`);
   }
   if (!items.length) return `<div class="muted">${esc(emptyMsg)}</div>`;
   return `<div class="diff-list diff-scroll">${items.join('')}</div>`;
@@ -2724,7 +2756,7 @@ function renderVariantChips(vn) {
     let title;
     if (ctrl.ownOvIdx >= 0) {
       const ov = (v.overlays || [])[ctrl.ownOvIdx];
-      const sameAsBase = ov && ov.sha256 === f.sha256;
+      const sameAsBase = ov && ov.sha256 === f.sha256 && ov.path === f.path;
       title = asDisabled
         ? (sameAsBase && !ctrl.parentOv && !ctrl.ownGlob && !ctrl.parentEx
           ? 'Disabled by default via variant overlay — click to re-enable'
@@ -2749,7 +2781,9 @@ function renderVariantChips(vn) {
     } else {
       title = 'Included and enabled in this variant';
     }
-    return `<button type="button" class="mod-toggle ${cls}" title="${esc(title)}" data-action="toggle-variant-exclude" data-variant="${esc(vn)}" data-path="${esc(f.path)}">${esc(f.path)}${asDisabled ? '.disabled' : ''}</button>`;
+    const effEntry = effectiveMap.get(pl);
+    const displayPath = effEntry ? effEntry.path : f.path;
+    return `<button type="button" class="mod-toggle ${cls}" title="${esc(title)}" data-action="toggle-variant-exclude" data-variant="${esc(vn)}" data-path="${esc(f.path)}">${esc(displayPath)}${asDisabled ? '.disabled' : ''}</button>`;
   }).join('');
 }
 
@@ -2926,6 +2960,7 @@ function toggleVariantExclude(vn, path) {
     const ownOv = v.overlays[ctrl.ownOvIdx];
     const baseFile = (DRAFT.files || []).find(f => f.path.toLowerCase() === pl);
     if (ownOv && ownOv.disabled && baseFile && ownOv.sha256 === baseFile.sha256
+        && ownOv.path === baseFile.path
         && !ctrl.parentOv && !ctrl.ownGlob && !ctrl.parentEx) {
       v.overlays.splice(ctrl.ownOvIdx, 1);
       if (ctrl.directExIdx >= 0) v.exclude = ex.filter(x => x.toLowerCase() !== pl);

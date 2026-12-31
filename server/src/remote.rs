@@ -9,8 +9,8 @@ use crate::packages::{
 };
 use crate::publish::{
     IndexPackInfo, IndexPayload, IndexVariantInfo, ManifestFileEntry, ManifestPayload,
-    compute_preview_disabled_states, diff_files, iso_now_plus_days, read_existing_index,
-    read_existing_manifest,
+    compute_preview_disabled_states, compute_variant_preview_warnings, diff_files,
+    iso_now_plus_days, read_existing_index, read_existing_manifest,
 };
 use crate::storage::{
     AuditLogEntry, DRAFT_BLOBS_DIR, PublishLock, append_audit_log, atomic_write_json,
@@ -98,41 +98,6 @@ pub struct VariantPreview {
     pub warnings: Vec<String>,
 }
 
-fn compute_variant_preview_warnings(
-    old: Option<&ManifestPayload>,
-    new_payload: &ManifestPayload,
-) -> Vec<String> {
-    let mut warnings = Vec::new();
-    if let Some(prev) = old {
-        if let Some(prev_keys) = prev.min_keys_revision
-            && new_payload.min_keys_revision.is_none_or(|cur| cur < prev_keys)
-        {
-            let new_disp = new_payload
-                .min_keys_revision
-                .map_or_else(|| "(none)".to_string(), |v| v.to_string());
-            warnings.push(format!(
-                "min_keys_revision is being lowered/removed ({prev_keys} -> {new_disp}); freeze-defense pin weakened!"
-            ));
-        }
-        if let Some(prev_client) = prev.min_client_revision
-            && new_payload.min_client_revision.is_none_or(|cur| cur < prev_client)
-        {
-            let new_disp = new_payload
-                .min_client_revision
-                .map_or_else(|| "(none)".to_string(), |v| v.to_string());
-            warnings.push(format!(
-                "min_client_revision is being lowered/removed ({prev_client} -> {new_disp}); older clients may be allowed to sync this variant"
-            ));
-        }
-    }
-    if new_payload.files.iter().any(|e| e.disabled) && new_payload.min_client_revision.is_none() {
-        warnings.push(
-            "manifest contains disabled-by-default mods (requires packsync-core v2.3.0+); older clients will install them enabled unless min_client_revision is set or clients self-update first"
-                .to_string(),
-        );
-    }
-    warnings
-}
 
 #[derive(Debug, Clone, Serialize)]
 pub struct ReleasePreview {
@@ -2172,33 +2137,6 @@ fn prepare_offline_release(
                 &removed,
             );
 
-            if let Some(ref prev) = old_remote {
-                if let Some(prev_keys) = prev.min_keys_revision
-                    && pack.min_keys_revision.is_none_or(|cur| cur < prev_keys)
-                {
-                    let new_disp = pack
-                        .min_keys_revision
-                        .map_or_else(|| "(none)".to_string(), |v| v.to_string());
-                    eprintln!(
-                        "  WARNING: [{name}/{vn}] min_keys_revision is being lowered/removed ({prev_keys} -> {new_disp}); freeze-defense pin weakened!"
-                    );
-                }
-                if let Some(prev_client) = prev.min_client_revision
-                    && pack.min_client_revision.is_none_or(|cur| cur < prev_client)
-                {
-                    let new_disp = pack
-                        .min_client_revision
-                        .map_or_else(|| "(none)".to_string(), |v| v.to_string());
-                    eprintln!(
-                        "  WARNING: [{name}/{vn}] min_client_revision is being lowered/removed ({prev_client} -> {new_disp}); older clients may be allowed to sync this variant"
-                    );
-                }
-            }
-            if entries.iter().any(|e| e.disabled) && pack.min_client_revision.is_none() {
-                eprintln!(
-                    "  WARNING: [{name}/{vn}] manifest contains disabled-by-default mods (requires packsync-core v2.3.0+); older clients will install them enabled unless min_client_revision is set or clients self-update first"
-                );
-            }
             let payload = ManifestPayload {
                 schema: 2,
                 pack: name.clone(),
@@ -2211,6 +2149,9 @@ fn prepare_offline_release(
                 min_keys_revision: pack.min_keys_revision,
                 min_client_revision: pack.min_client_revision,
             };
+            for w in compute_variant_preview_warnings(old_remote.as_ref(), &payload) {
+                eprintln!("  WARNING: [{name}/{vn}] {w}");
+            }
             let payload_bytes = serde_json::to_vec_pretty(&payload)
                 .map_err(|e| format!("serialize manifest {name}/{vn}: {e}"))?;
             let envelope = sign_envelope(&payload_bytes, CTX_MANIFEST, signers)?;
@@ -2240,7 +2181,11 @@ fn prepare_offline_release(
                 println!("      ~ {p}{tag}");
             }
             for p in &removed {
-                println!("      - {p}");
+                let tag = match disabled_states.get(p.as_str()).map(String::as_str) {
+                    Some("was-disabled") => "  [was disabled by default]",
+                    _ => "",
+                };
+                println!("      - {p}{tag}");
             }
 
             let manifest_sha256 = hex::encode(Sha256::digest(&payload_bytes));

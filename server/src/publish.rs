@@ -263,6 +263,44 @@ pub(crate) fn compute_preview_disabled_states(
     out
 }
 
+/// Computes human-readable warnings for a manifest update (freeze-defense pin downgrades/removals
+/// and disabled-by-default mods emitted without `min_client_revision`).
+pub(crate) fn compute_variant_preview_warnings(
+    old: Option<&ManifestPayload>,
+    new_payload: &ManifestPayload,
+) -> Vec<String> {
+    let mut warnings = Vec::new();
+    if let Some(prev) = old {
+        if let Some(prev_keys) = prev.min_keys_revision
+            && new_payload.min_keys_revision.is_none_or(|cur| cur < prev_keys)
+        {
+            let new_disp = new_payload
+                .min_keys_revision
+                .map_or_else(|| "(none)".to_string(), |v| v.to_string());
+            warnings.push(format!(
+                "min_keys_revision is being lowered/removed ({prev_keys} -> {new_disp}); freeze-defense pin weakened!"
+            ));
+        }
+        if let Some(prev_client) = prev.min_client_revision
+            && new_payload.min_client_revision.is_none_or(|cur| cur < prev_client)
+        {
+            let new_disp = new_payload
+                .min_client_revision
+                .map_or_else(|| "(none)".to_string(), |v| v.to_string());
+            warnings.push(format!(
+                "min_client_revision is being lowered/removed ({prev_client} -> {new_disp}); older clients may be allowed to sync this variant"
+            ));
+        }
+    }
+    if new_payload.files.iter().any(|e| e.disabled) && new_payload.min_client_revision.is_none() {
+        warnings.push(
+            "manifest contains disabled-by-default mods (requires packsync-core v2.3.0+); older clients will install them enabled unless min_client_revision is set or clients self-update first"
+                .to_string(),
+        );
+    }
+    warnings
+}
+
 pub const MAX_EXPIRES_DAYS: u64 = 3650; // 10 years
 
 pub fn validate_expires_days(days: Option<u64>) -> Result<(), String> {
@@ -478,35 +516,6 @@ pub fn run_publish(opts: PublishOptions<'_>) -> Result<(), String> {
             let disabled_states =
                 compute_preview_disabled_states(old.as_ref(), &entries, &added, &updated, &removed);
 
-            if let Some(ref prev) = old {
-                if let Some(prev_keys) = prev.min_keys_revision
-                    && plan.pack.min_keys_revision.is_none_or(|cur| cur < prev_keys)
-                {
-                    let new_disp = plan
-                        .pack
-                        .min_keys_revision
-                        .map_or_else(|| "(none)".to_string(), |v| v.to_string());
-                    eprintln!(
-                        "  WARNING: [{name}/{vn}] min_keys_revision is being lowered/removed ({prev_keys} -> {new_disp}); freeze-defense pin weakened!"
-                    );
-                }
-                if let Some(prev_client) = prev.min_client_revision
-                    && plan.pack.min_client_revision.is_none_or(|cur| cur < prev_client)
-                {
-                    let new_disp = plan
-                        .pack
-                        .min_client_revision
-                        .map_or_else(|| "(none)".to_string(), |v| v.to_string());
-                    eprintln!(
-                        "  WARNING: [{name}/{vn}] min_client_revision is being lowered/removed ({prev_client} -> {new_disp}); older clients may be allowed to sync this variant"
-                    );
-                }
-            }
-            if entries.iter().any(|e| e.disabled) && plan.pack.min_client_revision.is_none() {
-                eprintln!(
-                    "  WARNING: [{name}/{vn}] manifest contains disabled-by-default mods (requires packsync-core v2.3.0+); older clients will install them enabled unless min_client_revision is set or clients self-update first"
-                );
-            }
             let payload = ManifestPayload {
                 schema: 2,
                 pack: name.clone(),
@@ -519,6 +528,10 @@ pub fn run_publish(opts: PublishOptions<'_>) -> Result<(), String> {
                 min_keys_revision: plan.pack.min_keys_revision,
                 min_client_revision: plan.pack.min_client_revision,
             };
+            let variant_warnings = compute_variant_preview_warnings(old.as_ref(), &payload);
+            for w in &variant_warnings {
+                eprintln!("  WARNING: [{name}/{vn}] {w}");
+            }
             let payload_bytes = serde_json::to_vec_pretty(&payload)
                 .map_err(|e| format!("serialize manifest {name}/{vn}: {e}"))?;
             let envelope = sign_envelope(&payload_bytes, CTX_MANIFEST, &opts.signers)?;
@@ -550,7 +563,11 @@ pub fn run_publish(opts: PublishOptions<'_>) -> Result<(), String> {
                 println!("      ~ {p}{tag}");
             }
             for p in &removed {
-                println!("      - {p}");
+                let tag = match disabled_states.get(p.as_str()).map(String::as_str) {
+                    Some("was-disabled") => "  [was disabled by default]",
+                    _ => "",
+                };
+                println!("      - {p}{tag}");
             }
 
             let manifest_sha256 = {
@@ -611,6 +628,21 @@ pub fn run_publish(opts: PublishOptions<'_>) -> Result<(), String> {
             audit_v.insert("removed".into(), json!(removed));
             if !disabled_states.is_empty() {
                 audit_v.insert("disabled_states".into(), json!(disabled_states));
+            }
+            if let Some(old_mk) = old.as_ref().and_then(|m| m.min_keys_revision) {
+                audit_v.insert("old_min_keys_revision".into(), json!(old_mk));
+            }
+            if let Some(mk) = payload.min_keys_revision {
+                audit_v.insert("min_keys_revision".into(), json!(mk));
+            }
+            if let Some(old_mc) = old.as_ref().and_then(|m| m.min_client_revision) {
+                audit_v.insert("old_min_client_revision".into(), json!(old_mc));
+            }
+            if let Some(mc) = payload.min_client_revision {
+                audit_v.insert("min_client_revision".into(), json!(mc));
+            }
+            if !variant_warnings.is_empty() {
+                audit_v.insert("warnings".into(), json!(variant_warnings));
             }
             audit_variants.insert(vn.clone(), serde_json::Value::Object(audit_v));
         }
@@ -1036,6 +1068,98 @@ mod tests {
         assert!(
             !data_dir.join("packs/ok-pack").exists(),
             "earlier pack manifests must not be written when a later pack fails Phase 1 validation"
+        );
+    }
+
+    #[test]
+    fn run_publish_records_pins_and_warnings_in_audit_log() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("pack");
+        let data_dir = dir.path().join("data");
+        fs::create_dir_all(src.join("mods")).unwrap();
+        fs::write(src.join("mods/core.jar"), b"core").unwrap();
+        fs::write(src.join("mods/opt.jar"), b"opt").unwrap();
+
+        let write_pack = |min_keys: Option<u64>, min_client: Option<u64>| {
+            let mut obj = serde_json::Map::new();
+            obj.insert("name".into(), json!("demo"));
+            obj.insert("include".into(), json!(["mods"]));
+            obj.insert("clean".into(), json!(["mods"]));
+            obj.insert(
+                "variants".into(),
+                json!({
+                    "lite": {
+                        "exclude": ["mods/opt.jar"],
+                        "disable_excluded_mods": true
+                    }
+                }),
+            );
+            if let Some(v) = min_keys {
+                obj.insert("min_keys_revision".into(), json!(v));
+            }
+            if let Some(v) = min_client {
+                obj.insert("min_client_revision".into(), json!(v));
+            }
+            fs::write(
+                src.join("pack.json"),
+                serde_json::to_string_pretty(&serde_json::Value::Object(obj)).unwrap(),
+            )
+            .unwrap();
+        };
+
+        let kp = HybridKeyPair::generate(Some("test".into())).unwrap();
+        let pub_keys = vec![kp.to_public().unwrap()];
+
+        // Rev 1: pins set (min_keys=3, min_client=2)
+        write_pack(Some(3), Some(2));
+        run_publish(PublishOptions {
+            sources: vec![src.clone()],
+            data_dir: data_dir.clone(),
+            public_base_url: "https://packs.example.com".into(),
+            signers: vec![&kp],
+            trusted_keys: Some(&pub_keys),
+            client_jar: None,
+            dry_run: false,
+            index_expires_days: None,
+            insecure_dev: false,
+        })
+        .unwrap();
+
+        // Rev 2: lower min_keys_revision (3 -> 1) and remove min_client_revision (2 -> none) while disabled mod remains
+        write_pack(Some(1), None);
+        run_publish(PublishOptions {
+            sources: vec![src.clone()],
+            data_dir: data_dir.clone(),
+            public_base_url: "https://packs.example.com".into(),
+            signers: vec![&kp],
+            trusted_keys: Some(&pub_keys),
+            client_jar: None,
+            dry_run: false,
+            index_expires_days: None,
+            insecure_dev: false,
+        })
+        .unwrap();
+
+        let log_raw = fs::read_to_string(data_dir.join("publish.log")).unwrap();
+        let last_line = log_raw.lines().last().unwrap();
+        let entry: serde_json::Value = serde_json::from_str(last_line).unwrap();
+        let lite = &entry["details"]["packs"]["demo"]["variants"]["lite"];
+        assert_eq!(lite["old_min_keys_revision"].as_u64(), Some(3));
+        assert_eq!(lite["min_keys_revision"].as_u64(), Some(1));
+        assert_eq!(lite["old_min_client_revision"].as_u64(), Some(2));
+        assert!(lite.get("min_client_revision").is_none());
+        let warns = lite["warnings"].as_array().unwrap();
+        assert!(
+            warns.iter().any(|w| w.as_str().unwrap_or("").contains("min_keys_revision") && w.as_str().unwrap_or("").contains("3 -> 1")),
+            "expected min_keys downgrade warning in audit log, got: {warns:?}"
+        );
+        assert!(
+            warns.iter().any(|w| w.as_str().unwrap_or("").contains("min_client_revision") && w.as_str().unwrap_or("").contains("2 -> (none)")),
+            "expected min_client removal warning in audit log, got: {warns:?}"
+        );
+        assert!(
+            warns.iter().any(|w| w.as_str().unwrap_or("").contains("disabled-by-default mods")),
+            "expected disabled-without-min_client warning in audit log, got: {warns:?}"
         );
     }
 }

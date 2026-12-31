@@ -492,10 +492,27 @@ pub fn import_live_pack_to_draft(data_dir: &Path, pack_name: &str) -> Result<Dra
             .ok_or_else(|| "Pack has no variants".to_string())?
     };
 
+    let blobs_dir = data_dir.join("blobs");
+    let mut local_env_cache: HashMap<String, Option<String>> = HashMap::new();
     let mut base_files_map: BTreeMap<String, DraftFile> = BTreeMap::new();
-    let to_draft_file = |e: &ManifestFileEntry, disabled: bool| -> DraftFile {
+    let mut to_draft_file = |e: &ManifestFileEntry, disabled: bool| -> DraftFile {
         let is_local = e.url.ends_with(&format!("/files/{}", e.sha256));
         let is_modrinth = is_modrinth_cdn_url(&e.url);
+        let environment = if is_local && e.path.to_ascii_lowercase().ends_with(".jar") {
+            local_env_cache
+                .entry(e.sha256.clone())
+                .or_insert_with(|| {
+                    let bpath = blobs_dir.join(&e.sha256);
+                    if bpath.is_file() {
+                        crate::mods::read_mod_metadata(&bpath).map(|m| m.environment)
+                    } else {
+                        None
+                    }
+                })
+                .clone()
+        } else {
+            None
+        };
         DraftFile {
             path: e.path.clone(),
             sha256: e.sha256.clone(),
@@ -511,9 +528,14 @@ pub fn import_live_pack_to_draft(data_dir: &Path, pack_name: &str) -> Result<Dra
             title: None,
             modrinth_project_id: None,
             modrinth_version_id: None,
-            environment: None,
+            environment,
             disabled,
         }
+    };
+    let entry_same_source = |entry: &ManifestFileEntry, bf: &DraftFile| -> bool {
+        let is_local = entry.url.ends_with(&format!("/files/{}", entry.sha256));
+        let entry_url = if is_local { None } else { Some(entry.url.as_str()) };
+        entry_url == bf.url.as_deref()
     };
 
     for f in &manifests[&base_vn].files {
@@ -523,19 +545,22 @@ pub fn import_live_pack_to_draft(data_dir: &Path, pack_name: &str) -> Result<Dra
     let clean = manifests[&base_vn].clean.clone();
     let mut variants = BTreeMap::new();
     for (vn, mf) in &manifests {
-        let mf_map: HashMap<String, &ManifestFileEntry> = mf
+        let mf_map: BTreeMap<String, &ManifestFileEntry> = mf
             .files
             .iter()
             .map(|e| (e.path.to_ascii_lowercase(), e))
             .collect();
         // Only enable `disable_excluded_mods` if the variant has base mod JARs disabled with the
-        // same SHA-256 AND does not completely omit any other base mod JAR (otherwise excluding
-        // those omitted mod JARs would re-introduce them as `disabled: true` on re-export).
+        // same SHA-256, path casing, and source URL AND does not completely omit any other base mod
+        // JAR (otherwise excluding omitted mod JARs would re-introduce them as `disabled: true`).
         let has_disabled_base_mod = base_files_map.iter().any(|(k, bf)| {
             crate::validate::is_mod_jar(&bf.path)
-                && mf_map
-                    .get(k)
-                    .is_some_and(|e| e.disabled && e.sha256 == bf.sha256 && e.path == bf.path)
+                && mf_map.get(k).is_some_and(|e| {
+                    e.disabled
+                        && e.sha256 == bf.sha256
+                        && e.path == bf.path
+                        && entry_same_source(e, bf)
+                })
         });
         let has_omitted_base_mod = base_files_map
             .iter()
@@ -551,13 +576,18 @@ pub fn import_live_pack_to_draft(data_dir: &Path, pack_name: &str) -> Result<Dra
                         && crate::validate::is_mod_jar(&bf.path)
                         && entry.sha256 == bf.sha256
                         && entry.path == bf.path
+                        && entry_same_source(entry, bf)
                     {
                         exclude.push(bf.path.clone());
                     } else {
                         overlays.push(to_draft_file(entry, true));
                     }
                 }
-                Some(entry) if entry.sha256 != bf.sha256 || entry.path != bf.path => {
+                Some(entry)
+                    if entry.sha256 != bf.sha256
+                        || entry.path != bf.path
+                        || !entry_same_source(entry, bf) =>
+                {
                     overlays.push(to_draft_file(entry, false));
                 }
                 _ => {}
@@ -1795,9 +1825,36 @@ pub fn export_unsigned_from_draft_with_mode(
     let mut warnings = Vec::new();
     let mut manifests = Vec::new();
     let mut var_infos = BTreeMap::new();
+    let mut local_mod_meta_cache: HashMap<PathBuf, Option<crate::mods::ModMeta>> = HashMap::new();
+    let resolve_local_blob = |f: &DraftFile| -> Option<PathBuf> {
+        if f.url.as_deref().is_some_and(|u| !u.is_empty()) {
+            return None;
+        }
+        let bpath = blobs_dir.join(&f.sha256);
+        if bpath.is_file() {
+            return Some(bpath);
+        }
+        let dpath = draft_blobs_dir.join(&f.sha256);
+        if dpath.is_file() {
+            return Some(dpath);
+        }
+        None
+    };
 
     for (vn, rv) in &resolved_variants {
         let files_map = build_draft_variant_files(draft, vn, rv, &mut warnings)?;
+
+        let mut env_for_file = |f: &DraftFile| -> Option<String> {
+            if let Some(ref env) = f.environment {
+                return Some(env.clone());
+            }
+            let disk = resolve_local_blob(f)?;
+            local_mod_meta_cache
+                .entry(disk.clone())
+                .or_insert_with(|| crate::mods::read_mod_metadata(&disk))
+                .as_ref()
+                .map(|m| m.environment.clone())
+        };
 
         // Check excluded or disabled-by-default non-client-only JARs after overlays have been applied
         let mut base_keys: HashSet<String> = HashSet::with_capacity(draft.files.len());
@@ -1808,13 +1865,13 @@ pub fn export_unsigned_from_draft_with_mode(
                 continue;
             }
             let (is_inactive, eff_env, display_path) = match files_map.get(&k) {
-                None => (true, bf.environment.as_deref(), bf.path.as_str()),
+                None => (true, env_for_file(bf), bf.path.as_str()),
                 Some((f, true)) => (
                     true,
                     if f.sha256 == bf.sha256 {
-                        f.environment.as_deref().or(bf.environment.as_deref())
+                        env_for_file(f).or_else(|| env_for_file(bf))
                     } else {
-                        f.environment.as_deref()
+                        env_for_file(f)
                     },
                     f.path.as_str(),
                 ),
@@ -1833,7 +1890,7 @@ pub fn export_unsigned_from_draft_with_mode(
             if *dis
                 && !base_keys.contains(k)
                 && k.ends_with(".jar")
-                && let Some(ref env) = f.environment
+                && let Some(env) = env_for_file(f)
                 && !env.eq_ignore_ascii_case("client")
             {
                 warnings.push(format!(
@@ -1841,6 +1898,31 @@ pub fn export_unsigned_from_draft_with_mode(
                     f.path
                 ));
             }
+        }
+
+        // Check mod dependencies across readable local JAR blobs (warn on disabled-by-default deps,
+        // and on missing deps too when every JAR in this variant is available locally).
+        let mut local_jar_entries: Vec<(&str, PathBuf, bool)> = Vec::new();
+        let mut all_jars_local = true;
+        for (f, dis) in files_map.values() {
+            if !f.path.to_ascii_lowercase().ends_with(".jar") {
+                continue;
+            }
+            if let Some(disk) = resolve_local_blob(f) {
+                local_jar_entries.push((f.path.as_str(), disk, *dis));
+            } else {
+                all_jars_local = false;
+            }
+        }
+        if !local_jar_entries.is_empty() {
+            warnings.extend(crate::mods::check_variant_local_dependencies(
+                vn,
+                local_jar_entries
+                    .iter()
+                    .map(|(rp, dp, dis)| (*rp, dp.as_path(), *dis)),
+                all_jars_local,
+                &mut local_mod_meta_cache,
+            ));
         }
 
         if files_map.is_empty() && !rv.clean.is_empty() {
@@ -3008,7 +3090,9 @@ pub fn run_sign_proposal(opts: SignProposalOptions<'_>) -> Result<(), String> {
             }
         }
         for p in &removed {
-            println!("      - {}", sanitize_terminal_str(p));
+            let was_dis = old_meta.get(p.as_str()).map(|x| x.3).unwrap_or(false);
+            let dis_tag = if was_dis { "  [was disabled by default]" } else { "" };
+            println!("      - {}{}", sanitize_terminal_str(p), dis_tag);
         }
     }
     if !prop.removed_variants.is_empty() {
@@ -4937,6 +5021,276 @@ mod tests {
             lite.payload.min_keys_revision,
             Some(4),
             "new variant should inherit pack-wide live min_keys_revision"
+        );
+    }
+
+    #[test]
+    fn import_live_pack_preserves_url_diffs_deterministic_overlays_and_local_env() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path();
+        let kp = crate::crypto::HybridKeyPair::generate(Some("test".into())).unwrap();
+        let base_url = "https://packs.example.com";
+
+        let make_fabric_jar_bytes = |id: &str, env: &str, depends: &[&str]| -> Vec<u8> {
+            let mut cur = std::io::Cursor::new(Vec::new());
+            {
+                let mut zw = zip::ZipWriter::new(&mut cur);
+                zw.start_file("fabric.mod.json", zip::write::SimpleFileOptions::default())
+                    .unwrap();
+                let deps_obj: serde_json::Map<String, Value> = depends
+                    .iter()
+                    .map(|d| ((*d).to_string(), Value::String("*".into())))
+                    .collect();
+                let meta = serde_json::json!({
+                    "schemaVersion": 1,
+                    "id": id,
+                    "environment": env,
+                    "depends": deps_obj,
+                });
+                use std::io::Write;
+                zw.write_all(meta.to_string().as_bytes()).unwrap();
+                zw.finish().unwrap();
+            }
+            cur.into_inner()
+        };
+
+        let shared_bytes = make_fabric_jar_bytes("sharedmod", "*", &[]);
+        let shared_sha = hex::encode(Sha256::digest(&shared_bytes));
+        let shared_sz = shared_bytes.len() as u64;
+        let extra_a = b"extra-a";
+        let extra_a_sha = hex::encode(Sha256::digest(extra_a));
+        let extra_z = b"extra-z";
+        let extra_z_sha = hex::encode(Sha256::digest(extra_z));
+
+        fs::create_dir_all(data_dir.join("blobs")).unwrap();
+        fs::write(data_dir.join("blobs").join(&shared_sha), &shared_bytes).unwrap();
+        fs::write(data_dir.join("blobs").join(&extra_a_sha), extra_a).unwrap();
+        fs::write(data_dir.join("blobs").join(&extra_z_sha), extra_z).unwrap();
+
+        let local_shared_url = format!("{base_url}/files/{shared_sha}");
+        let cdn_shared_url = "https://cdn.modrinth.com/data/abc/versions/1/shared.jar".to_string();
+
+        let write_mf = |vn: &str, files: Vec<ManifestFileEntry>| {
+            let mf = ManifestPayload {
+                schema: 2,
+                pack: "demo".into(),
+                variant: vn.into(),
+                revision: 1,
+                generated: "2026-01-01T00:00:00Z".into(),
+                expires: None,
+                files,
+                clean: vec!["mods".into()],
+                min_keys_revision: None,
+                min_client_revision: Some(2),
+            };
+            let env = sign_envelope(&serde_json::to_vec_pretty(&mf).unwrap(), CTX_MANIFEST, &[&kp]).unwrap();
+            let vdir = data_dir.join("packs/demo").join(vn);
+            fs::create_dir_all(&vdir).unwrap();
+            fs::write(vdir.join("manifest.json"), serde_json::to_vec_pretty(&env).unwrap()).unwrap();
+        };
+
+        write_mf(
+            "full",
+            vec![ManifestFileEntry {
+                path: "mods/shared.jar".into(),
+                sha256: shared_sha.clone(),
+                size: shared_sz,
+                url: local_shared_url.clone(),
+                disabled: false,
+            }],
+        );
+        // `lite` has the same path+SHA as `full`, but served from Modrinth CDN, plus two variant-only overlays
+        write_mf(
+            "lite",
+            vec![
+                ManifestFileEntry {
+                    path: "mods/shared.jar".into(),
+                    sha256: shared_sha.clone(),
+                    size: shared_sz,
+                    url: cdn_shared_url.clone(),
+                    disabled: true,
+                },
+                ManifestFileEntry {
+                    path: "mods/zeta.jar".into(),
+                    sha256: extra_z_sha.clone(),
+                    size: extra_z.len() as u64,
+                    url: format!("{base_url}/files/{extra_z_sha}"),
+                    disabled: true,
+                },
+                ManifestFileEntry {
+                    path: "mods/alpha.jar".into(),
+                    sha256: extra_a_sha.clone(),
+                    size: extra_a.len() as u64,
+                    url: format!("{base_url}/files/{extra_a_sha}"),
+                    disabled: true,
+                },
+            ],
+        );
+
+        let mut var_infos = BTreeMap::new();
+        for vn in ["full", "lite"] {
+            var_infos.insert(
+                vn.to_string(),
+                IndexVariantInfo {
+                    url: format!("{base_url}/packs/demo/{vn}/manifest.json"),
+                    files: 1,
+                    bytes: shared_sz,
+                    revision: Some(1),
+                    manifest_sha256: None,
+                    mrpack: None,
+                    mrpack_sha256: None,
+                    prism: None,
+                    prism_sha256: None,
+                },
+            );
+        }
+        let idx = IndexPayload {
+            schema: 2,
+            revision: 1,
+            generated: "2026-01-01T00:00:00Z".into(),
+            expires: None,
+            installer: None,
+            installer_sha256: None,
+            packs: vec![IndexPackInfo {
+                name: "demo".into(),
+                minecraft: Some("1.21.1".into()),
+                loader: Some("fabric 0.16.10".into()),
+                description: None,
+                variants: var_infos,
+            }],
+        };
+        let idx_env = sign_envelope(&serde_json::to_vec_pretty(&idx).unwrap(), CTX_INDEX, &[&kp]).unwrap();
+        fs::write(data_dir.join("packs/index.json"), serde_json::to_vec_pretty(&idx_env).unwrap()).unwrap();
+
+        let draft = import_live_pack_to_draft(data_dir, "demo").unwrap();
+        // Local JAR blob populates environment metadata
+        assert_eq!(draft.files[0].environment.as_deref(), Some("*"));
+        // Deterministic overlay ordering: base-matching overlay (`mods/shared.jar`) then sorted variant-only overlays (`alpha`, `zeta`)
+        let lite_ov_paths: Vec<&str> = draft.variants["lite"].overlays.iter().map(|o| o.path.as_str()).collect();
+        assert_eq!(lite_ov_paths, vec!["mods/shared.jar", "mods/alpha.jar", "mods/zeta.jar"]);
+
+        // Re-exporting preserves lite's CDN URL on mods/shared.jar
+        let exp = export_unsigned_from_draft_with_mode(&draft, data_dir, base_url, "alice", false).unwrap();
+        let lite_mf = exp.proposal.manifests.iter().find(|m| m.variant == "lite").unwrap();
+        let shared_entry = lite_mf.payload.files.iter().find(|f| f.path == "mods/shared.jar").unwrap();
+        assert_eq!(shared_entry.url, cdn_shared_url);
+        assert!(shared_entry.disabled);
+    }
+
+    #[test]
+    fn draft_export_checks_local_disabled_dependencies_and_local_blob_env_fallback() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path();
+        let base_url = "https://packs.example.com";
+
+        let make_fabric_jar = |id: &str, env: &str, depends: &[&str]| -> (String, u64) {
+            let mut cur = std::io::Cursor::new(Vec::new());
+            {
+                let mut zw = zip::ZipWriter::new(&mut cur);
+                zw.start_file("fabric.mod.json", zip::write::SimpleFileOptions::default())
+                    .unwrap();
+                let deps_obj: serde_json::Map<String, Value> = depends
+                    .iter()
+                    .map(|d| ((*d).to_string(), Value::String("*".into())))
+                    .collect();
+                let meta = serde_json::json!({
+                    "schemaVersion": 1,
+                    "id": id,
+                    "environment": env,
+                    "depends": deps_obj,
+                });
+                use std::io::Write;
+                zw.write_all(meta.to_string().as_bytes()).unwrap();
+                zw.finish().unwrap();
+            }
+            let bytes = cur.into_inner();
+            let sha = hex::encode(Sha256::digest(&bytes));
+            let sz = bytes.len() as u64;
+            fs::create_dir_all(data_dir.join(DRAFT_BLOBS_DIR)).unwrap();
+            fs::write(data_dir.join(DRAFT_BLOBS_DIR).join(&sha), &bytes).unwrap();
+            (sha, sz)
+        };
+
+        let (iris_sha, iris_sz) = make_fabric_jar("iris", "client", &["sodium", "cdnlib"]);
+        let (sodium_sha, sodium_sz) = make_fabric_jar("sodium", "*", &[]);
+        let cdn_sha = "c".repeat(64);
+
+        let mut variants = BTreeMap::new();
+        variants.insert(
+            "lite".into(),
+            DraftVariant {
+                extends: None,
+                exclude: vec!["mods/sodium.jar".into()],
+                overlays: vec![],
+                clean: None,
+                disable_excluded_mods: true,
+            },
+        );
+        let draft = DraftPack {
+            name: "demo".into(),
+            minecraft: Some("1.21.1".into()),
+            loader: Some("fabric 0.16.10".into()),
+            description: None,
+            clean: vec!["mods".into()],
+            expires_days: None,
+            min_client_revision: Some(2),
+            files: vec![
+                DraftFile {
+                    path: "mods/iris.jar".into(),
+                    sha256: iris_sha,
+                    size: iris_sz,
+                    url: None,
+                    source: "blob".into(),
+                    title: None,
+                    modrinth_project_id: None,
+                    modrinth_version_id: None,
+                    environment: None,
+                    disabled: false,
+                },
+                DraftFile {
+                    path: "mods/sodium.jar".into(),
+                    sha256: sodium_sha,
+                    size: sodium_sz,
+                    url: None,
+                    source: "blob".into(),
+                    title: None,
+                    modrinth_project_id: None,
+                    modrinth_version_id: None,
+                    // Intentionally None to verify disk metadata fallback
+                    environment: None,
+                    disabled: false,
+                },
+                DraftFile {
+                    path: "mods/cdnlib.jar".into(),
+                    sha256: cdn_sha,
+                    size: 123,
+                    url: Some("https://cdn.modrinth.com/data/x/versions/1/cdnlib.jar".into()),
+                    source: "modrinth".into(),
+                    title: None,
+                    modrinth_project_id: None,
+                    modrinth_version_id: None,
+                    environment: Some("client".into()),
+                    disabled: false,
+                },
+            ],
+            variants,
+        };
+
+        let res = export_unsigned_from_draft_with_mode(&draft, data_dir, base_url, "alice", false).unwrap();
+        assert!(
+            res.warnings.iter().any(|w| w.contains("[lite] mods/sodium.jar is not client-only")),
+            "expected local blob env fallback warning for sodium, got: {:?}",
+            res.warnings
+        );
+        assert!(
+            res.warnings.iter().any(|w| w.contains("[lite] mods/iris.jar depends on 'sodium', which is disabled by default")),
+            "expected disabled-by-default dependency warning, got: {:?}",
+            res.warnings
+        );
+        assert!(
+            !res.warnings.iter().any(|w| w.contains("cdnlib")),
+            "hybrid draft with CDN JAR must not false-positive on missing CDN dep: {:?}",
+            res.warnings
         );
     }
 }

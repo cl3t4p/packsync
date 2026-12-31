@@ -369,12 +369,13 @@ pub fn check_mods(
                 Some(_) => meta_map.get(k),
                 None => omitted_meta_map.get(k),
             };
+            let display_path = disabled_bf.map_or(p.as_str(), |bf| bf.path.as_str());
             if let Some(m) = meta_ref {
                 match m.loader {
                     ModLoader::FabricQuilt => {
                         if !m.environment.eq_ignore_ascii_case("client") {
                             warnings.push(format!(
-                                "[{vname}] {p} is not client-only (environment=\"{}\"): {vname} players may be unable to join the server",
+                                "[{vname}] {display_path} is not client-only (environment=\"{}\"): {vname} players may be unable to join the server",
                                 m.environment
                             ));
                         }
@@ -382,7 +383,7 @@ pub fn check_mods(
                     ModLoader::ForgeNeoForge => {
                         if !m.environment.eq_ignore_ascii_case("client") {
                             warnings.push(format!(
-                                "[{vname}] note: {p} is a Forge/NeoForge mod without an explicit client-only flag; verify {vname} players can still join the server"
+                                "[{vname}] note: {display_path} is a Forge/NeoForge mod without an explicit client-only flag; verify {vname} players can still join the server"
                             ));
                         }
                     }
@@ -403,7 +404,10 @@ pub fn check_mods(
                 {
                     meta_map.get(k).cloned()
                 } else {
-                    read_mod_metadata(&bf.disk_path)
+                    path_meta_cache
+                        .entry(bf.disk_path.clone())
+                        .or_insert_with(|| read_mod_metadata(&bf.disk_path))
+                        .clone()
                 };
                 if let Some(meta) = m {
                     if bf.disabled {
@@ -448,6 +452,75 @@ pub fn check_mods(
                         "[{vname}] {p} depends on '{dep}', which is not in this variant"
                     ));
                 }
+            }
+        }
+    }
+
+    warnings
+}
+
+/// Checks mod dependencies for a single variant given readable local JAR paths `(rel_path, disk_path, disabled)`.
+/// When `complete_jar_set` is false (e.g. a Pack Builder draft with external/Modrinth CDN JARs not on disk),
+/// only warns on dependencies satisfied by a mod that is disabled by default in this variant (avoiding
+/// false positives for dependencies provided by remote CDN JARs).
+pub fn check_variant_local_dependencies<'a, I>(
+    vname: &str,
+    entries: I,
+    complete_jar_set: bool,
+    meta_cache: &mut HashMap<PathBuf, Option<ModMeta>>,
+) -> Vec<String>
+where
+    I: IntoIterator<Item = (&'a str, &'a Path, bool)>,
+{
+    let mut warnings = Vec::new();
+    let mut present_ids: HashSet<String> = HashSet::new();
+    let mut disabled_ids: HashSet<String> = HashSet::new();
+    let mut enabled_mods: Vec<(&'a str, ModMeta)> = Vec::new();
+
+    for (rel_path, disk_path, disabled) in entries {
+        if !rel_path.to_ascii_lowercase().ends_with(".jar") {
+            continue;
+        }
+        let m = meta_cache
+            .entry(disk_path.to_path_buf())
+            .or_insert_with(|| read_mod_metadata(disk_path))
+            .clone();
+        if let Some(meta) = m {
+            if disabled {
+                disabled_ids.extend(meta.ids.iter().cloned());
+            } else {
+                present_ids.extend(meta.ids.iter().cloned());
+                enabled_mods.push((rel_path, meta));
+            }
+        }
+    }
+
+    let has_fabric_api = present_ids.contains("fabric-api") || present_ids.contains("fabric");
+    let has_disabled_fabric_api =
+        disabled_ids.contains("fabric-api") || disabled_ids.contains("fabric");
+
+    for (rel_path, meta) in enabled_mods {
+        let mut missing: Vec<&String> = meta
+            .depends
+            .iter()
+            .filter(|d| {
+                !IGNORE_DEPS.contains(&d.as_str())
+                    && !present_ids.contains(*d)
+                    && !(has_fabric_api && d.starts_with("fabric-"))
+            })
+            .collect();
+        missing.sort();
+        for dep in missing {
+            let is_disabled_dep = disabled_ids.contains(dep.as_str())
+                || (has_disabled_fabric_api && dep.starts_with("fabric-"));
+            if is_disabled_dep {
+                warnings.push(format!(
+                    "[{vname}] {rel_path} depends on '{dep}', which is disabled by default in this variant"
+                ));
+            } else if complete_jar_set {
+                warnings.push(format!(
+                    "[{vname}] {rel_path} depends on '{dep}', which is not in this variant"
+                ));
             }
         }
     }
@@ -614,6 +687,70 @@ mod tests {
         assert!(
             warns.iter().any(|w| w.contains("[lite] mods/foo.jar is not client-only")),
             "expected non-client-only warning for omitted mod in lite despite alpha stub, got: {warns:?}"
+        );
+    }
+
+    #[test]
+    fn check_mods_uses_disabled_entry_path_casing_and_local_dep_helper() {
+        let dir = tempfile::tempdir().unwrap();
+        let iris = dir.path().join("iris.jar");
+        let sodium = dir.path().join("sodium.jar");
+        let shared = dir.path().join("shared.jar");
+        write_fabric_jar(&iris, "iris", "client", &["sodium", "cdnlib"]);
+        write_fabric_jar(&sodium, "sodium", "client", &[]);
+        write_fabric_jar(&shared, "shared", "*", &[]);
+
+        let mut full = BTreeMap::new();
+        full.insert(
+            "mods/shared.jar".into(),
+            BuiltFile { path: "mods/Shared.jar".into(), disk_path: shared.clone(), disabled: false },
+        );
+        let mut lite = BTreeMap::new();
+        lite.insert(
+            "mods/shared.jar".into(),
+            BuiltFile { path: "mods/shared.jar".into(), disk_path: shared, disabled: true },
+        );
+        let mut all = BTreeMap::new();
+        all.insert("full".into(), full);
+        all.insert("lite".into(), lite);
+
+        let warns = check_mods(&all);
+        assert!(
+            warns.iter().any(|w| w.contains("[lite] mods/shared.jar is not client-only")),
+            "expected disabled entry's own path casing in warning, got: {warns:?}"
+        );
+
+        let mut cache = HashMap::new();
+        let partial = check_variant_local_dependencies(
+            "lite",
+            [
+                ("mods/iris.jar", iris.as_path(), false),
+                ("mods/sodium.jar", sodium.as_path(), true),
+            ],
+            false,
+            &mut cache,
+        );
+        assert!(
+            partial.iter().any(|w| w.contains("depends on 'sodium', which is disabled by default")),
+            "expected disabled dep warning, got: {partial:?}"
+        );
+        assert!(
+            !partial.iter().any(|w| w.contains("cdnlib")),
+            "incomplete jar set must not false-positive on missing CDN dep: {partial:?}"
+        );
+
+        let complete = check_variant_local_dependencies(
+            "lite",
+            [
+                ("mods/iris.jar", iris.as_path(), false),
+                ("mods/sodium.jar", sodium.as_path(), true),
+            ],
+            true,
+            &mut cache,
+        );
+        assert!(
+            complete.iter().any(|w| w.contains("depends on 'cdnlib', which is not in this variant")),
+            "complete jar set should report missing dep: {complete:?}"
         );
     }
 }
