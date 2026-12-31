@@ -2896,8 +2896,9 @@ async fn api_draft_import(
     let user = ident.user.clone();
     let actor = ident.user;
     let insecure_dev = st.insecure_dev;
+    let base_url = auth.cfg.public_base_url.clone();
     let res = tokio::task::spawn_blocking(move || -> Result<DraftPack, (StatusCode, String)> {
-        let draft = builder::import_live_pack_to_draft(&data_dir, &pack)
+        let draft = builder::import_live_pack_to_draft_with_base_url(&data_dir, &pack, Some(&base_url))
             .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
         auth.with_db(|c| builder::save_draft_with_mode(c, &draft, &user, insecure_dev))
             .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
@@ -3409,13 +3410,18 @@ async fn api_download_server_binary(
 /// Returns a read-only `DraftPack` snapshot reconstructed from a live published pack (for Pack Builder diff view).
 async fn api_pack_live_draft(
     State(st): State<Arc<AppState>>,
+    Extension((auth, _)): Extension<(Arc<AuthManager>, AuthIdentity)>,
     AxumPath(pack): AxumPath<String>,
 ) -> Response {
     if !is_valid_pack_name(&pack) {
         return json_error(StatusCode::BAD_REQUEST, "Invalid pack name");
     }
     let data_dir = st.data_dir.clone();
-    let res = tokio::task::spawn_blocking(move || builder::import_live_pack_to_draft(&data_dir, &pack)).await;
+    let base_url = auth.cfg.public_base_url.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        builder::import_live_pack_to_draft_with_base_url(&data_dir, &pack, Some(&base_url))
+    })
+    .await;
     match res {
         Ok(Ok(draft)) => Json(draft).into_response(),
         Ok(Err(e)) => json_error(StatusCode::NOT_FOUND, e),

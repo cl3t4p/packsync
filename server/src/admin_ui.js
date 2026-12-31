@@ -650,7 +650,7 @@ async function handleBundleFile(file) {
             <span>rev ${v.old_revision} &rarr; <b>rev ${v.new_revision}</b> · ${v.file_count} files (${fmtBytes(v.total_bytes)})</span>
           </div>
           ${warnHtml}
-          ${renderDiffFileList(classifyVariantDiff(v.added, v.updated, v.removed), 'No file changes (metadata/revision bump only)', v.disabled_states)}
+          ${renderDiffFileList(classifyVariantDiff(v.added, v.updated, v.removed), 'No file changes (metadata/revision bump only)', v.disabled_states, v.url_changes)}
         </div>
       `;
       }).join('')}
@@ -1060,30 +1060,46 @@ function renderDiffSummaryBadges(diff) {
   return bits.length ? bits.join(' ') : '<span class="muted">no file changes</span>';
 }
 
-function renderVariantPinPills(v) {
+function renderVariantPinPills(v, changesOnly = false) {
   if (!v || typeof v !== 'object') return '';
   const pinBits = [];
   const oldK = v.old_min_keys_revision ?? null;
   const newK = v.min_keys_revision ?? null;
   if (oldK !== null || newK !== null) {
     const changed = oldK !== newK;
-    const lbl = changed
-      ? `Min Keys Rev: ${esc(oldK ?? '(none)')} &rarr; ${esc(newK ?? '(none)')}`
-      : `Min Keys Rev: ${esc(newK)}`;
-    const downgraded = oldK !== null && (newK === null || newK < oldK);
-    pinBits.push(`<span class="pill ${downgraded ? 'err' : (changed ? 'warn' : '')}">${lbl}</span>`);
+    if (!changesOnly || changed) {
+      const lbl = changed
+        ? `Min Keys Rev: ${esc(oldK ?? '(none)')} &rarr; ${esc(newK ?? '(none)')}`
+        : `Min Keys Rev: ${esc(newK)}`;
+      const downgraded = oldK !== null && (newK === null || newK < oldK);
+      pinBits.push(`<span class="pill ${downgraded ? 'err' : (changed ? 'warn' : '')}">${lbl}</span>`);
+    }
   }
   const oldC = v.old_min_client_revision ?? null;
   const newC = v.min_client_revision ?? null;
   if (oldC !== null || newC !== null) {
     const changed = oldC !== newC;
-    const lbl = changed
-      ? `Min Client Rev: ${esc(oldC ?? '(none)')} &rarr; ${esc(newC ?? '(none)')}`
-      : `Min Client Rev: ${esc(newC)}`;
-    const downgraded = oldC !== null && (newC === null || newC < oldC);
-    pinBits.push(`<span class="pill ${downgraded ? 'err' : (changed ? 'warn' : '')}">${lbl}</span>`);
+    if (!changesOnly || changed) {
+      const lbl = changed
+        ? `Min Client Rev: ${esc(oldC ?? '(none)')} &rarr; ${esc(newC ?? '(none)')}`
+        : `Min Client Rev: ${esc(newC)}`;
+      const downgraded = oldC !== null && (newC === null || newC < oldC);
+      pinBits.push(`<span class="pill ${downgraded ? 'err' : (changed ? 'warn' : '')}">${lbl}</span>`);
+    }
   }
   return pinBits.join(' ');
+}
+
+function renderVariantAuditTableBadges(v) {
+  if (!v || typeof v !== 'object') return '';
+  const bits = [];
+  const pinChanges = renderVariantPinPills(v, true);
+  if (pinChanges) bits.push(pinChanges);
+  if (Array.isArray(v.warnings) && v.warnings.length) {
+    const hasDowngrade = v.warnings.some(w => /lowered\/removed|weakened/i.test(String(w)));
+    bits.push(`<span class="pill ${hasDowngrade ? 'err' : 'warn'}" title="${esc(v.warnings.join('\n'))}">${v.warnings.length} warning${v.warnings.length === 1 ? '' : 's'}</span>`);
+  }
+  return bits.length ? ' ' + bits.join(' ') : '';
 }
 
 function renderVariantWarningsAlert(v) {
@@ -1118,8 +1134,14 @@ function formatReplacedLineHtml(pair, disabledStates = null) {
   return `<div class="diff-rep">&#8644; <span class="diff-old">${esc(pair.from)}</span><span class="diff-arrow">&rarr;</span><span class="diff-new">${esc(pair.to)}</span>${stateBadge}</div>`;
 }
 
-function renderDiffFileList(diff, emptyMsg = 'No file changes', disabledStates = null) {
+function formatUrlChangeBadge(pair) {
+  if (!Array.isArray(pair) || pair.length !== 2) return '';
+  return ` <span class="pill" title="${esc(String(pair[0]) + ' → ' + String(pair[1]))}">source URL changed</span>`;
+}
+
+function renderDiffFileList(diff, emptyMsg = 'No file changes', disabledStates = null, urlChanges = null) {
   const states = (disabledStates && typeof disabledStates === 'object') ? disabledStates : null;
+  const urls = (urlChanges && typeof urlChanges === 'object') ? urlChanges : null;
   const items = [];
   for (const r of diff.replaced) items.push(formatReplacedLineHtml(r, states));
   for (const x of diff.added) {
@@ -1128,7 +1150,8 @@ function renderDiffFileList(diff, emptyMsg = 'No file changes', disabledStates =
   }
   for (const x of diff.updated) {
     const badge = states ? formatDisabledStateBadge(states[x]) : '';
-    items.push(`<div class="diff-upd">~ ${esc(x)}${badge}</div>`);
+    const urlBadge = urls ? formatUrlChangeBadge(urls[x]) : '';
+    items.push(`<div class="diff-upd">~ ${esc(x)}${badge}${urlBadge}</div>`);
   }
   for (const x of diff.removed) {
     const badge = states ? formatDisabledStateBadge(states[x]) : '';
@@ -1199,7 +1222,7 @@ function renderAuditDetails(e, idx) {
       const vars = pinfo.variants || {};
       for (const [vname, v] of Object.entries(vars)) {
         const diff = classifyVariantDiff(v.added, v.updated, v.removed);
-        lines.push(`<div class="audit-line"><b>${esc(pname)}/${esc(vname)}</b> <span class="muted">rev ${esc(v.revision)} · ${esc(v.files)} files</span> · ${renderDiffSummaryBadges(diff)}</div>`);
+        lines.push(`<div class="audit-line"><b>${esc(pname)}/${esc(vname)}</b> <span class="muted">rev ${esc(v.revision)} · ${esc(v.files)} files</span> · ${renderDiffSummaryBadges(diff)}${renderVariantAuditTableBadges(v)}</div>`);
       }
       if ((pinfo.removed_variants || []).length) {
         lines.push(`<div class="audit-line diff-rem">Removed variants: ${pinfo.removed_variants.map(v => esc(pname + '/' + v)).join(', ')}</div>`);
@@ -1211,7 +1234,7 @@ function renderAuditDetails(e, idx) {
   if (Array.isArray(d.variants) && d.variants.length) {
     for (const v of d.variants) {
       const diff = classifyVariantDiff(v.added, v.updated, v.removed);
-      lines.push(`<div class="audit-line"><b>${esc(v.pack)}/${esc(v.variant)}</b> <span class="muted">rev ${esc(v.old_revision)} &rarr; ${esc(v.new_revision)} · ${esc(v.file_count)} files</span> · ${renderDiffSummaryBadges(diff)}</div>`);
+      lines.push(`<div class="audit-line"><b>${esc(v.pack)}/${esc(v.variant)}</b> <span class="muted">rev ${esc(v.old_revision)} &rarr; ${esc(v.new_revision)} · ${esc(v.file_count)} files</span> · ${renderDiffSummaryBadges(diff)}${renderVariantAuditTableBadges(v)}</div>`);
     }
   }
 
@@ -1423,7 +1446,7 @@ function openAuditModal(idx) {
                   <div>${renderDiffSummaryBadges(diff)}</div>
                 </div>
                 ${warnHtml}
-                ${renderDiffFileList(diff, 'No file changes (metadata/revision bump only)', v.disabled_states)}
+                ${renderDiffFileList(diff, 'No file changes (metadata/revision bump only)', v.disabled_states, v.url_changes)}
               </div>
             `;
           }).join('')}
@@ -1452,7 +1475,7 @@ function openAuditModal(idx) {
               <div>${renderDiffSummaryBadges(diff)}</div>
             </div>
             ${warnHtml}
-            ${renderDiffFileList(diff, 'No file changes (metadata/revision bump only)', v.disabled_states)}
+            ${renderDiffFileList(diff, 'No file changes (metadata/revision bump only)', v.disabled_states, v.url_changes)}
           </div>
         `);
       }
@@ -1761,11 +1784,18 @@ function computeFileListDiff(oldFiles, newFiles) {
     if (!of) {
       rawAdded.push(nf);
     } else if (of.path !== nf.path) {
+      const shaChanged = (of.sha256 || '') !== (nf.sha256 || '');
+      const oldUrl = normalizedDraftFileUrl(of);
+      const newUrl = normalizedDraftFileUrl(nf);
       replaced.push({
         from: of.path,
         to: nf.path,
         oldSize: of.size || 0,
         newSize: nf.size || 0,
+        shaChanged,
+        urlChanged: oldUrl !== newUrl,
+        oldUrl,
+        newUrl,
         oldDisabled: Boolean(of.disabled),
         newDisabled: Boolean(nf.disabled),
         file: nf,
@@ -1964,10 +1994,13 @@ function renderRichFileDiffList(diff, emptyMsg = 'No file changes') {
     const stateBadge = Boolean(r.oldDisabled) !== Boolean(r.newDisabled)
       ? ` <span class="pill warn">${r.newDisabled ? 'enabled &rarr; disabled by default' : 'disabled &rarr; enabled by default'}</span>`
       : (r.newDisabled ? ' <span class="pill warn">disabled by default</span>' : '');
+    const urlBadge = r.urlChanged
+      ? ` <span class="pill" title="${esc((r.oldUrl || 'local blob') + ' → ' + (r.newUrl || 'local blob'))}">source URL changed</span>`
+      : '';
     if (f.dir && f.dir === t.dir) {
-      items.push(`<div class="diff-rep">&#8644; <span class="muted">${esc(f.dir)}</span><span class="diff-old">${esc(f.name)}</span><span class="diff-arrow">&rarr;</span><span class="diff-new">${esc(t.name)}</span>${sz}${stateBadge}</div>`);
+      items.push(`<div class="diff-rep">&#8644; <span class="muted">${esc(f.dir)}</span><span class="diff-old">${esc(f.name)}</span><span class="diff-arrow">&rarr;</span><span class="diff-new">${esc(t.name)}</span>${sz}${stateBadge}${urlBadge}</div>`);
     } else {
-      items.push(`<div class="diff-rep">&#8644; <span class="diff-old">${esc(r.from)}</span><span class="diff-arrow">&rarr;</span><span class="diff-new">${esc(r.to)}</span>${sz}${stateBadge}</div>`);
+      items.push(`<div class="diff-rep">&#8644; <span class="diff-old">${esc(r.from)}</span><span class="diff-arrow">&rarr;</span><span class="diff-new">${esc(r.to)}</span>${sz}${stateBadge}${urlBadge}</div>`);
     }
   }
   for (const x of diff.added) {
@@ -2018,7 +2051,14 @@ function getCurrentFileDiffStatusMap() {
       ? `Source URL: ${x.oldUrl || 'local blob'} → ${x.newUrl || 'local blob'}`
       : `${fmtBytes(x.oldSize)} → ${fmtBytes(x.newSize)}`,
   });
-  for (const r of diff.replaced) out.set(r.to.toLowerCase(), { kind: 'replaced', label: 'REPLACED', cls: 'rep', title: `Replaces ${r.from}` });
+  for (const r of diff.replaced) out.set(r.to.toLowerCase(), {
+    kind: 'replaced',
+    label: 'REPLACED',
+    cls: 'rep',
+    title: r.urlChanged
+      ? `Replaces ${r.from} (Source URL: ${r.oldUrl || 'local blob'} → ${r.newUrl || 'local blob'})`
+      : `Replaces ${r.from}`,
+  });
   return out;
 }
 

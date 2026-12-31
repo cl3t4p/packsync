@@ -9,7 +9,8 @@ use crate::packages::{
 };
 use crate::publish::{
     IndexPackInfo, IndexPayload, IndexVariantInfo, ManifestFileEntry, ManifestPayload,
-    compute_preview_disabled_states, compute_variant_preview_warnings, diff_files,
+    compute_preview_disabled_states, compute_preview_url_changes, compute_variant_preview_warnings,
+    diff_files,
     iso_now_plus_days, read_existing_index, read_existing_manifest,
 };
 use crate::storage::{
@@ -86,6 +87,9 @@ pub struct VariantPreview {
     /// `"disabled"`, `"enabled->disabled"`, `"disabled->enabled"`, or `"was-disabled"`.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub disabled_states: BTreeMap<String, String>,
+    /// Source URL changes keyed by manifest file path (`[old_url, new_url]`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub url_changes: BTreeMap<String, [String; 2]>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub old_min_keys_revision: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -903,6 +907,7 @@ fn verify_bundle_reader<R: Read + Seek>(
         let (added, updated, removed) = diff_files(old.as_ref(), &payload.files);
         let disabled_states =
             compute_preview_disabled_states(old.as_ref(), &payload.files, &added, &updated, &removed);
+        let url_changes = compute_preview_url_changes(old.as_ref(), &payload.files, &updated);
         let warnings = compute_variant_preview_warnings(old.as_ref(), &payload);
         let total_bytes: u64 = payload.files.iter().map(|e| e.size).sum();
         variant_previews.push(VariantPreview {
@@ -919,6 +924,7 @@ fn verify_bundle_reader<R: Read + Seek>(
             updated,
             removed,
             disabled_states,
+            url_changes,
             old_min_keys_revision: old.as_ref().and_then(|m| m.min_keys_revision),
             min_keys_revision: payload.min_keys_revision,
             old_min_client_revision: old.as_ref().and_then(|m| m.min_client_revision),
@@ -1650,6 +1656,7 @@ pub fn apply_commit_request_with_policy(
         let (added, updated, removed) = diff_files(old.as_ref(), &payload.files);
         let disabled_states =
             compute_preview_disabled_states(old.as_ref(), &payload.files, &added, &updated, &removed);
+        let url_changes = compute_preview_url_changes(old.as_ref(), &payload.files, &updated);
         let warnings = compute_variant_preview_warnings(old.as_ref(), &payload);
         let total_bytes: u64 = payload.files.iter().map(|e| e.size).sum();
         key_ids.insert(kid.clone());
@@ -1667,6 +1674,7 @@ pub fn apply_commit_request_with_policy(
             updated,
             removed,
             disabled_states,
+            url_changes,
             old_min_keys_revision: old.as_ref().and_then(|x| x.min_keys_revision),
             min_keys_revision: payload.min_keys_revision,
             old_min_client_revision: old.as_ref().and_then(|x| x.min_client_revision),
@@ -2136,6 +2144,7 @@ fn prepare_offline_release(
                 &updated,
                 &removed,
             );
+            let url_changes = compute_preview_url_changes(old_remote.as_ref(), &entries, &updated);
 
             let payload = ManifestPayload {
                 schema: 2,
@@ -2178,7 +2187,11 @@ fn prepare_offline_release(
                     Some("disabled") => "  [disabled by default]",
                     _ => "",
                 };
-                println!("      ~ {p}{tag}");
+                let url_tag = match url_changes.get(p.as_str()) {
+                    Some([ou, nu]) => format!("  [URL CHANGED: {ou} -> {nu}]"),
+                    None => String::new(),
+                };
+                println!("      ~ {p}{tag}{url_tag}");
             }
             for p in &removed {
                 let tag = match disabled_states.get(p.as_str()).map(String::as_str) {
@@ -3229,6 +3242,47 @@ mod tests {
         assert!(
             warns.iter().any(|w| w.contains("disabled-by-default mods")),
             "expected disabled-without-min_client_revision warning, got: {warns:?}"
+        );
+    }
+
+    #[test]
+    fn preview_url_changes_surfaces_url_only_updates() {
+        let sha_a = "a".repeat(64);
+        let old_url = format!("https://packs.example.com/files/{sha_a}");
+        let new_url = "https://cdn.modrinth.com/data/abc/versions/1/iris.jar".to_string();
+        let old = ManifestPayload {
+            schema: 2,
+            pack: "demo".into(),
+            variant: "lite".into(),
+            revision: 1,
+            generated: "2026-01-01T00:00:00Z".into(),
+            expires: None,
+            files: vec![ManifestFileEntry {
+                path: "mods/iris.jar".into(),
+                sha256: sha_a.clone(),
+                size: 10,
+                url: old_url.clone(),
+                disabled: true,
+            }],
+            clean: vec!["mods".into()],
+            min_keys_revision: None,
+            min_client_revision: Some(2),
+        };
+        let new_files = vec![ManifestFileEntry {
+            path: "mods/iris.jar".into(),
+            sha256: sha_a,
+            size: 10,
+            url: new_url.clone(),
+            disabled: true,
+        }];
+        let (added, updated, removed) = diff_files(Some(&old), &new_files);
+        assert!(added.is_empty());
+        assert!(removed.is_empty());
+        assert_eq!(updated, vec!["mods/iris.jar".to_string()]);
+        let url_changes = compute_preview_url_changes(Some(&old), &new_files, &updated);
+        assert_eq!(
+            url_changes.get("mods/iris.jar"),
+            Some(&[old_url, new_url])
         );
     }
 }

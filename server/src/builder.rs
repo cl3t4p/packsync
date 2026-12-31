@@ -462,6 +462,17 @@ fn validate_draft_basic(draft: &DraftPack, insecure_dev: bool) -> Result<(), Str
 
 /// Imports an already-published pack from `data/packs/<pack>/` into a DraftPack for UI editing.
 pub fn import_live_pack_to_draft(data_dir: &Path, pack_name: &str) -> Result<DraftPack, String> {
+    import_live_pack_to_draft_with_base_url(data_dir, pack_name, None)
+}
+
+/// Imports an already-published pack into a `DraftPack`, using `public_base_url` (or the base URL
+/// inferred from `packs/index.json`) to distinguish this server's local `/files/<sha256>` blobs
+/// from external URLs that happen to end with `/files/<sha256>`.
+pub fn import_live_pack_to_draft_with_base_url(
+    data_dir: &Path,
+    pack_name: &str,
+    public_base_url: Option<&str>,
+) -> Result<DraftPack, String> {
     if !is_valid_pack_name(pack_name) {
         return Err(format!("Invalid pack name '{pack_name}'"));
     }
@@ -493,10 +504,29 @@ pub fn import_live_pack_to_draft(data_dir: &Path, pack_name: &str) -> Result<Dra
     };
 
     let blobs_dir = data_dir.join("blobs");
+    let norm_base: Option<String> = public_base_url
+        .map(|u| u.trim().trim_end_matches('/').to_string())
+        .filter(|u| !u.is_empty())
+        .or_else(|| {
+            pinfo.variants.get(&base_vn).and_then(|vi| {
+                vi.url
+                    .strip_suffix(&format!("/packs/{pack_name}/{base_vn}/manifest.json"))
+                    .map(|base| base.trim_end_matches('/').to_string())
+                    .filter(|base| !base.is_empty())
+            })
+        });
+    let is_local_entry = |e: &ManifestFileEntry| -> bool {
+        if let Some(ref base) = norm_base {
+            e.url == format!("{base}/files/{}", e.sha256)
+        } else {
+            e.url.ends_with(&format!("/files/{}", e.sha256))
+                && blobs_dir.join(&e.sha256).is_file()
+        }
+    };
     let mut local_env_cache: HashMap<String, Option<String>> = HashMap::new();
     let mut base_files_map: BTreeMap<String, DraftFile> = BTreeMap::new();
     let mut to_draft_file = |e: &ManifestFileEntry, disabled: bool| -> DraftFile {
-        let is_local = e.url.ends_with(&format!("/files/{}", e.sha256));
+        let is_local = is_local_entry(e);
         let is_modrinth = is_modrinth_cdn_url(&e.url);
         let environment = if is_local && e.path.to_ascii_lowercase().ends_with(".jar") {
             local_env_cache
@@ -533,7 +563,7 @@ pub fn import_live_pack_to_draft(data_dir: &Path, pack_name: &str) -> Result<Dra
         }
     };
     let entry_same_source = |entry: &ManifestFileEntry, bf: &DraftFile| -> bool {
-        let is_local = entry.url.ends_with(&format!("/files/{}", entry.sha256));
+        let is_local = is_local_entry(entry);
         let entry_url = if is_local { None } else { Some(entry.url.as_str()) };
         entry_url == bf.url.as_deref()
     };
@@ -1811,14 +1841,20 @@ pub fn export_unsigned_from_draft_with_mode(
         .and_then(|oi| oi.packs.iter().find(|p| p.name == draft.name));
     let old_pack_same_env =
         old_pack_live.filter(|op| op.minecraft == draft.minecraft && op.loader == draft.loader);
-    let pack_live_min_keys_rev = old_pack_live.and_then(|op| {
-        op.variants
-            .keys()
-            .filter_map(|v| {
-                read_existing_manifest(&packs_dir.join(&draft.name).join(v).join("manifest.json"))
-                    .and_then(|m| m.min_keys_revision.filter(|&r| r >= 1))
-            })
-            .max()
+    let (pack_live_min_keys_rev, pack_live_min_client_rev) = old_pack_live.map_or((None, None), |op| {
+        let mut max_keys: Option<u64> = None;
+        let mut max_client: Option<u64> = None;
+        for v in op.variants.keys() {
+            if let Some(m) = read_existing_manifest(&packs_dir.join(&draft.name).join(v).join("manifest.json")) {
+                if let Some(rk) = m.min_keys_revision.filter(|&r| r >= 1) {
+                    max_keys = Some(max_keys.map_or(rk, |cur| cur.max(rk)));
+                }
+                if let Some(rc) = m.min_client_revision.filter(|&r| r >= 1) {
+                    max_client = Some(max_client.map_or(rc, |cur| cur.max(rc)));
+                }
+            }
+        }
+        (max_keys, max_client)
     });
 
     let (generated, expires) = iso_now_plus_days(draft.expires_days)?;
@@ -1994,12 +2030,12 @@ pub fn export_unsigned_from_draft_with_mode(
         let next_rev = old_mf.as_ref().map(|m| m.revision + 1).unwrap_or(1);
         let total_bytes: u64 = entries.iter().map(|e| e.size).sum();
 
-        let old_min_client_rev = old_mf
-            .as_ref()
-            .and_then(|m| m.min_client_revision)
-            .filter(|&v| v >= 1);
+        let baseline_min_client_rev = match old_mf.as_ref() {
+            Some(m) => m.min_client_revision.filter(|&v| v >= 1),
+            None => pack_live_min_client_rev,
+        };
         let min_client_revision = draft.min_client_revision.filter(|&v| v >= 1);
-        if let Some(prev_min) = old_min_client_rev
+        if let Some(prev_min) = baseline_min_client_rev
             && min_client_revision.is_none_or(|cur| cur < prev_min)
         {
             let new_disp = min_client_revision
@@ -5421,6 +5457,268 @@ mod tests {
         assert!(
             !res.warnings.iter().any(|w| w.contains("mods/oculus.jar")),
             "Forge mod with displayTest=IGNORE_ALL_VERSION must not warn: {:?}",
+            res.warnings
+        );
+    }
+
+    #[test]
+    fn import_live_pack_distinguishes_external_files_sha_url_from_local_blob() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path();
+        let base_url = "https://packs.example.com";
+        let kp = crate::crypto::HybridKeyPair::generate(Some("t".into())).unwrap();
+
+        let shared_bytes = b"shared-mod-bytes";
+        let shared_sha = hex::encode(Sha256::digest(shared_bytes));
+        let shared_sz = shared_bytes.len() as u64;
+        fs::create_dir_all(data_dir.join("blobs")).unwrap();
+        fs::write(data_dir.join("blobs").join(&shared_sha), shared_bytes).unwrap();
+
+        // External file whose URL also ends with `/files/<sha256>` and is NOT stored in local blobs
+        let ext_sha = "e".repeat(64);
+        let ext_url = format!("https://mirror.example.com/files/{ext_sha}");
+        let mirror_shared_url = format!("https://mirror.example.com/files/{shared_sha}");
+        let local_shared_url = format!("{base_url}/files/{shared_sha}");
+
+        let write_mf = |vn: &str, files: Vec<ManifestFileEntry>| {
+            let mf = ManifestPayload {
+                schema: 2,
+                pack: "demo".into(),
+                variant: vn.into(),
+                revision: 1,
+                generated: "2026-01-01T00:00:00Z".into(),
+                expires: None,
+                files,
+                clean: vec!["mods".into()],
+                min_keys_revision: None,
+                min_client_revision: Some(2),
+            };
+            let bytes = serde_json::to_vec_pretty(&mf).unwrap();
+            let env = crate::crypto::sign_envelope(&bytes, crate::crypto::CTX_MANIFEST, &[&kp]).unwrap();
+            let vdir = data_dir.join("packs/demo").join(vn);
+            fs::create_dir_all(&vdir).unwrap();
+            fs::write(vdir.join("manifest.json"), serde_json::to_vec_pretty(&env).unwrap()).unwrap();
+        };
+
+        write_mf(
+            "full",
+            vec![
+                ManifestFileEntry {
+                    path: "mods/shared.jar".into(),
+                    sha256: shared_sha.clone(),
+                    size: shared_sz,
+                    url: local_shared_url.clone(),
+                    disabled: false,
+                },
+                ManifestFileEntry {
+                    path: "mods/ext.jar".into(),
+                    sha256: ext_sha.clone(),
+                    size: 123,
+                    url: ext_url.clone(),
+                    disabled: false,
+                },
+            ],
+        );
+        write_mf(
+            "lite",
+            vec![
+                ManifestFileEntry {
+                    path: "mods/shared.jar".into(),
+                    sha256: shared_sha.clone(),
+                    size: shared_sz,
+                    url: mirror_shared_url.clone(),
+                    disabled: true,
+                },
+                ManifestFileEntry {
+                    path: "mods/ext.jar".into(),
+                    sha256: ext_sha.clone(),
+                    size: 123,
+                    url: ext_url.clone(),
+                    disabled: false,
+                },
+            ],
+        );
+
+        let mut var_infos = BTreeMap::new();
+        for vn in ["full", "lite"] {
+            var_infos.insert(
+                vn.to_string(),
+                IndexVariantInfo {
+                    url: format!("{base_url}/packs/demo/{vn}/manifest.json"),
+                    files: 2,
+                    bytes: shared_sz + 123,
+                    revision: Some(1),
+                    manifest_sha256: None,
+                    mrpack: None,
+                    mrpack_sha256: None,
+                    prism: None,
+                    prism_sha256: None,
+                },
+            );
+        }
+        let idx = IndexPayload {
+            schema: 2,
+            revision: 1,
+            generated: "2026-01-01T00:00:00Z".into(),
+            expires: None,
+            packs: vec![IndexPackInfo {
+                name: "demo".into(),
+                minecraft: Some("1.21.1".into()),
+                loader: Some("fabric 0.16.10".into()),
+                description: None,
+                variants: var_infos,
+            }],
+            installer: None,
+            installer_sha256: None,
+        };
+        let idx_bytes = serde_json::to_vec_pretty(&idx).unwrap();
+        let idx_env = crate::crypto::sign_envelope(&idx_bytes, crate::crypto::CTX_INDEX, &[&kp]).unwrap();
+        fs::write(data_dir.join("packs/index.json"), serde_json::to_vec_pretty(&idx_env).unwrap()).unwrap();
+
+        for draft in [
+            import_live_pack_to_draft(data_dir, "demo").unwrap(),
+            import_live_pack_to_draft_with_base_url(data_dir, "demo", Some(base_url)).unwrap(),
+        ] {
+            let ext_base = draft.files.iter().find(|f| f.path == "mods/ext.jar").unwrap();
+            assert_eq!(ext_base.url.as_deref(), Some(ext_url.as_str()));
+            assert_eq!(ext_base.source, "external");
+
+            let lite = &draft.variants["lite"];
+            assert!(
+                !lite.disable_excluded_mods,
+                "URL-divergent external /files/<sha> disabled entry must stay an overlay"
+            );
+            let ov = lite.overlays.iter().find(|o| o.path == "mods/shared.jar").unwrap();
+            assert!(ov.disabled);
+            assert_eq!(ov.url.as_deref(), Some(mirror_shared_url.as_str()));
+
+            let exported = export_unsigned_from_draft(&draft, data_dir, base_url, "tester").unwrap();
+            let lite_mf = exported
+                .proposal
+                .manifests
+                .iter()
+                .find(|m| m.variant == "lite")
+                .unwrap();
+            let lite_shared = lite_mf.payload.files.iter().find(|f| f.path == "mods/shared.jar").unwrap();
+            assert_eq!(lite_shared.url, mirror_shared_url);
+            assert!(lite_shared.disabled);
+            let lite_ext = lite_mf.payload.files.iter().find(|f| f.path == "mods/ext.jar").unwrap();
+            assert_eq!(lite_ext.url, ext_url);
+        }
+    }
+
+    #[test]
+    fn draft_export_warns_when_renamed_variant_lowers_or_removes_live_min_client_revision() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path();
+        let base_url = "https://packs.example.com";
+        let kp = crate::crypto::HybridKeyPair::generate(Some("t".into())).unwrap();
+
+        let mod_bytes = b"mod-bytes";
+        let mod_sha = hex::encode(Sha256::digest(mod_bytes));
+        let mod_sz = mod_bytes.len() as u64;
+        fs::create_dir_all(data_dir.join("blobs")).unwrap();
+        fs::write(data_dir.join("blobs").join(&mod_sha), mod_bytes).unwrap();
+
+        let write_mf = |vn: &str, min_client: Option<u64>| {
+            let mf = ManifestPayload {
+                schema: 2,
+                pack: "demo".into(),
+                variant: vn.into(),
+                revision: 1,
+                generated: "2026-01-01T00:00:00Z".into(),
+                expires: None,
+                files: vec![ManifestFileEntry {
+                    path: "mods/core.jar".into(),
+                    sha256: mod_sha.clone(),
+                    size: mod_sz,
+                    url: format!("{base_url}/files/{mod_sha}"),
+                    disabled: false,
+                }],
+                clean: vec!["mods".into()],
+                min_keys_revision: None,
+                min_client_revision: min_client,
+            };
+            let bytes = serde_json::to_vec_pretty(&mf).unwrap();
+            let env = crate::crypto::sign_envelope(&bytes, crate::crypto::CTX_MANIFEST, &[&kp]).unwrap();
+            let vdir = data_dir.join("packs/demo").join(vn);
+            fs::create_dir_all(&vdir).unwrap();
+            fs::write(vdir.join("manifest.json"), serde_json::to_vec_pretty(&env).unwrap()).unwrap();
+        };
+        write_mf("full", None);
+        write_mf("lite", Some(3));
+
+        let mut idx_vars = BTreeMap::new();
+        for vn in ["full", "lite"] {
+            idx_vars.insert(
+                vn.to_string(),
+                IndexVariantInfo {
+                    url: format!("{base_url}/packs/demo/{vn}/manifest.json"),
+                    files: 1,
+                    bytes: mod_sz,
+                    revision: Some(1),
+                    manifest_sha256: None,
+                    mrpack: None,
+                    mrpack_sha256: None,
+                    prism: None,
+                    prism_sha256: None,
+                },
+            );
+        }
+        let idx = IndexPayload {
+            schema: 2,
+            revision: 1,
+            generated: "2026-01-01T00:00:00Z".into(),
+            expires: None,
+            packs: vec![IndexPackInfo {
+                name: "demo".into(),
+                minecraft: Some("1.21.1".into()),
+                loader: Some("fabric 0.16.10".into()),
+                description: None,
+                variants: idx_vars,
+            }],
+            installer: None,
+            installer_sha256: None,
+        };
+        let idx_bytes = serde_json::to_vec_pretty(&idx).unwrap();
+        let idx_env = crate::crypto::sign_envelope(&idx_bytes, crate::crypto::CTX_INDEX, &[&kp]).unwrap();
+        fs::write(data_dir.join("packs/index.json"), serde_json::to_vec_pretty(&idx_env).unwrap()).unwrap();
+
+        let mut variants = BTreeMap::new();
+        variants.insert("full".into(), DraftVariant::default());
+        variants.insert("lite2".into(), DraftVariant::default());
+        let draft = DraftPack {
+            name: "demo".into(),
+            minecraft: Some("1.21.1".into()),
+            loader: Some("fabric 0.16.10".into()),
+            description: None,
+            clean: vec!["mods".into()],
+            expires_days: None,
+            min_client_revision: None,
+            files: vec![DraftFile {
+                path: "mods/core.jar".into(),
+                sha256: mod_sha,
+                size: mod_sz,
+                url: None,
+                source: "blob".into(),
+                title: None,
+                modrinth_project_id: None,
+                modrinth_version_id: None,
+                environment: None,
+                disabled: false,
+            }],
+            variants,
+        };
+
+        let res = export_unsigned_from_draft(&draft, data_dir, base_url, "tester").unwrap();
+        assert!(
+            res.warnings.iter().any(|w| w.contains("[lite2]") && w.contains("min_client_revision is being lowered/removed (3 -> (none))")),
+            "expected renamed/new variant to warn against pack live min_client_revision, got: {:?}",
+            res.warnings
+        );
+        assert!(
+            !res.warnings.iter().any(|w| w.contains("[full]") && w.contains("min_client_revision")),
+            "existing variant that already had None should not emit false downgrade warning: {:?}",
             res.warnings
         );
     }

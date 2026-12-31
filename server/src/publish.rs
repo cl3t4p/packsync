@@ -187,17 +187,17 @@ pub(crate) fn diff_files(
     old: Option<&ManifestPayload>,
     new_files: &[ManifestFileEntry],
 ) -> (Vec<String>, Vec<String>, Vec<String>) {
-    let old_map: HashMap<&str, (&str, bool)> = old
+    let old_map: HashMap<&str, (&str, bool, &str)> = old
         .map(|m| {
             m.files
                 .iter()
-                .map(|e| (e.path.as_str(), (e.sha256.as_str(), e.disabled)))
+                .map(|e| (e.path.as_str(), (e.sha256.as_str(), e.disabled, e.url.as_str())))
                 .collect()
         })
         .unwrap_or_default();
-    let new_map: HashMap<&str, (&str, bool)> = new_files
+    let new_map: HashMap<&str, (&str, bool, &str)> = new_files
         .iter()
-        .map(|e| (e.path.as_str(), (e.sha256.as_str(), e.disabled)))
+        .map(|e| (e.path.as_str(), (e.sha256.as_str(), e.disabled, e.url.as_str())))
         .collect();
 
     let mut added: Vec<String> = new_map
@@ -258,6 +258,36 @@ pub(crate) fn compute_preview_disabled_states(
     for p in removed {
         if old_dis.get(p.as_str()).copied().unwrap_or(false) {
             out.insert(p.clone(), "was-disabled".to_string());
+        }
+    }
+    out
+}
+
+/// Computes source URL changes keyed by manifest file path (`path -> [old_url, new_url]`) for
+/// updated entries whose download URL changed.
+pub(crate) fn compute_preview_url_changes(
+    old: Option<&ManifestPayload>,
+    new_files: &[ManifestFileEntry],
+    updated: &[String],
+) -> BTreeMap<String, [String; 2]> {
+    let Some(prev) = old else {
+        return BTreeMap::new();
+    };
+    let old_urls: HashMap<&str, &str> = prev
+        .files
+        .iter()
+        .map(|e| (e.path.as_str(), e.url.as_str()))
+        .collect();
+    let new_urls: HashMap<&str, &str> = new_files
+        .iter()
+        .map(|e| (e.path.as_str(), e.url.as_str()))
+        .collect();
+    let mut out = BTreeMap::new();
+    for p in updated {
+        if let (Some(&ou), Some(&nu)) = (old_urls.get(p.as_str()), new_urls.get(p.as_str()))
+            && ou != nu
+        {
+            out.insert(p.clone(), [ou.to_string(), nu.to_string()]);
         }
     }
     out
@@ -515,6 +545,7 @@ pub fn run_publish(opts: PublishOptions<'_>) -> Result<(), String> {
             let (added, updated, removed) = diff_files(old.as_ref(), &entries);
             let disabled_states =
                 compute_preview_disabled_states(old.as_ref(), &entries, &added, &updated, &removed);
+            let url_changes = compute_preview_url_changes(old.as_ref(), &entries, &updated);
 
             let payload = ManifestPayload {
                 schema: 2,
@@ -560,7 +591,11 @@ pub fn run_publish(opts: PublishOptions<'_>) -> Result<(), String> {
                     Some("disabled") => "  [disabled by default]",
                     _ => "",
                 };
-                println!("      ~ {p}{tag}");
+                let url_tag = match url_changes.get(p.as_str()) {
+                    Some([ou, nu]) => format!("  [URL CHANGED: {ou} -> {nu}]"),
+                    None => String::new(),
+                };
+                println!("      ~ {p}{tag}{url_tag}");
             }
             for p in &removed {
                 let tag = match disabled_states.get(p.as_str()).map(String::as_str) {
@@ -628,6 +663,9 @@ pub fn run_publish(opts: PublishOptions<'_>) -> Result<(), String> {
             audit_v.insert("removed".into(), json!(removed));
             if !disabled_states.is_empty() {
                 audit_v.insert("disabled_states".into(), json!(disabled_states));
+            }
+            if !url_changes.is_empty() {
+                audit_v.insert("url_changes".into(), json!(url_changes));
             }
             if let Some(old_mk) = old.as_ref().and_then(|m| m.min_keys_revision) {
                 audit_v.insert("old_min_keys_revision".into(), json!(old_mk));

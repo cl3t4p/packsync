@@ -30,7 +30,10 @@ pub enum ModLoader {
 pub struct ModMeta {
     pub loader: ModLoader,
     pub environment: String, // "client", "server", "*", or "unknown"
+    /// All mod IDs provided by this JAR (top-level + nested Jar-in-Jar).
     pub ids: HashSet<String>,
+    /// Top-level mod IDs declared directly by this JAR (excluding nested Jar-in-Jar sub-modules).
+    pub top_level_ids: HashSet<String>,
     pub depends: HashSet<String>,
 }
 
@@ -184,6 +187,7 @@ pub fn read_mod_metadata(jar_path: &Path) -> Option<ModMeta> {
     if let Some(buf) = fabric_buf
         && let Some((env, mut ids, deps, jij)) = parse_fabric_json(&buf)
     {
+        let top_level_ids = ids.clone();
         for jp in jij {
             if budget == 0 || byte_budget == 0 {
                 break;
@@ -203,6 +207,7 @@ pub fn read_mod_metadata(jar_path: &Path) -> Option<ModMeta> {
             loader: ModLoader::FabricQuilt,
             environment: env,
             ids,
+            top_level_ids,
             depends: deps,
         });
     }
@@ -215,6 +220,7 @@ pub fn read_mod_metadata(jar_path: &Path) -> Option<ModMeta> {
     if let Some(buf) = quilt_buf
         && let Some((env, mut ids, deps, jij)) = parse_quilt_json(&buf)
     {
+        let top_level_ids = ids.clone();
         for jp in jij {
             if budget == 0 || byte_budget == 0 {
                 break;
@@ -234,6 +240,7 @@ pub fn read_mod_metadata(jar_path: &Path) -> Option<ModMeta> {
             loader: ModLoader::FabricQuilt,
             environment: env,
             ids,
+            top_level_ids,
             depends: deps,
         });
     }
@@ -257,6 +264,7 @@ pub fn read_mod_metadata(jar_path: &Path) -> Option<ModMeta> {
                         "unknown".into()
                     },
                     ids: HashSet::new(),
+                    top_level_ids: HashSet::new(),
                     depends: HashSet::new(),
                 });
             }
@@ -487,7 +495,16 @@ where
             .clone();
         if let Some(meta) = m {
             if disabled {
-                disabled_ids.extend(meta.ids.iter().cloned());
+                // When remote CDN JARs are absent from local inspection, exclude nested Jar-in-Jar
+                // sub-modules from `disabled_ids` so common JiJ libraries (e.g. fabric-api-base)
+                // bundled inside a disabled mod do not false-positive when an enabled CDN mod
+                // (such as fabric-api) provides them.
+                let dis_src = if complete_jar_set {
+                    &meta.ids
+                } else {
+                    &meta.top_level_ids
+                };
+                disabled_ids.extend(dis_src.iter().cloned());
             } else {
                 present_ids.extend(meta.ids.iter().cloned());
                 enabled_mods.push((rel_path, meta));
@@ -751,6 +768,95 @@ mod tests {
         assert!(
             complete.iter().any(|w| w.contains("depends on 'cdnlib', which is not in this variant")),
             "complete jar set should report missing dep: {complete:?}"
+        );
+    }
+
+    fn write_fabric_jar_with_jij(
+        path: &Path,
+        id: &str,
+        env: &str,
+        depends: &[&str],
+        nested_id: &str,
+    ) {
+        let mut nested_buf = std::io::Cursor::new(Vec::new());
+        {
+            let mut nzw = zip::ZipWriter::new(&mut nested_buf);
+            nzw.start_file("fabric.mod.json", SimpleFileOptions::default())
+                .unwrap();
+            let nmeta = serde_json::json!({
+                "schemaVersion": 1,
+                "id": nested_id,
+                "environment": "*",
+            });
+            nzw.write_all(nmeta.to_string().as_bytes()).unwrap();
+            nzw.finish().unwrap();
+        }
+        let nested_bytes = nested_buf.into_inner();
+
+        let f = File::create(path).unwrap();
+        let mut zw = zip::ZipWriter::new(f);
+        zw.start_file("fabric.mod.json", SimpleFileOptions::default())
+            .unwrap();
+        let deps_obj: serde_json::Map<String, Value> = depends
+            .iter()
+            .map(|d| ((*d).to_string(), Value::String("*".into())))
+            .collect();
+        let meta = serde_json::json!({
+            "schemaVersion": 1,
+            "id": id,
+            "environment": env,
+            "depends": deps_obj,
+            "jars": [{ "file": "META-INF/jars/nested.jar" }],
+        });
+        zw.write_all(meta.to_string().as_bytes()).unwrap();
+        zw.start_file("META-INF/jars/nested.jar", SimpleFileOptions::default())
+            .unwrap();
+        zw.write_all(&nested_bytes).unwrap();
+        zw.finish().unwrap();
+    }
+
+    #[test]
+    fn check_variant_local_dependencies_ignores_nested_jij_disabled_ids_when_incomplete() {
+        let dir = tempfile::tempdir().unwrap();
+        let custom = dir.path().join("custom.jar");
+        let opt = dir.path().join("opt.jar");
+        write_fabric_jar(&custom, "custom", "client", &["fabric-api-base", "optlib"]);
+        write_fabric_jar_with_jij(&opt, "optlib", "client", &[], "fabric-api-base");
+
+        let mut cache = HashMap::new();
+        // Incomplete set (e.g. fabric-api is enabled via Modrinth CDN): warn on top-level disabled
+        // dep `optlib`, but do not false-positive on nested JiJ `fabric-api-base`.
+        let partial = check_variant_local_dependencies(
+            "lite",
+            [
+                ("mods/custom.jar", custom.as_path(), false),
+                ("mods/opt.jar", opt.as_path(), true),
+            ],
+            false,
+            &mut cache,
+        );
+        assert!(
+            partial.iter().any(|w| w.contains("'optlib'") && w.contains("disabled by default")),
+            "expected top-level disabled dep warning, got: {partial:?}"
+        );
+        assert!(
+            !partial.iter().any(|w| w.contains("'fabric-api-base'")),
+            "incomplete set must not false-positive on nested JiJ dep from disabled local jar: {partial:?}"
+        );
+
+        // Complete local set: all JARs are inspected locally, so missing/disabled JiJ dep IS reported.
+        let complete = check_variant_local_dependencies(
+            "lite",
+            [
+                ("mods/custom.jar", custom.as_path(), false),
+                ("mods/opt.jar", opt.as_path(), true),
+            ],
+            true,
+            &mut cache,
+        );
+        assert!(
+            complete.iter().any(|w| w.contains("'fabric-api-base'") && w.contains("disabled by default")),
+            "complete set should report disabled JiJ dep: {complete:?}"
         );
     }
 }
