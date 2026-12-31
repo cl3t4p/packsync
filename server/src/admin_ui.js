@@ -1376,7 +1376,7 @@ function openAuditModal(idx) {
                   </div>
                   <div>${renderDiffSummaryBadges(diff)}</div>
                 </div>
-                ${renderDiffFileList(diff, 'No file changes (metadata/revision bump only)')}
+                ${renderDiffFileList(diff, 'No file changes (metadata/revision bump only)', v.disabled_states)}
               </div>
             `;
           }).join('')}
@@ -1402,7 +1402,7 @@ function openAuditModal(idx) {
               </div>
               <div>${renderDiffSummaryBadges(diff)}</div>
             </div>
-            ${renderDiffFileList(diff, 'No file changes (metadata/revision bump only)')}
+            ${renderDiffFileList(diff, 'No file changes (metadata/revision bump only)', v.disabled_states)}
           </div>
         `);
       }
@@ -1618,9 +1618,13 @@ function globToRegExp(glob) {
       if (atSegStart && norm[i + 2] === '/') {
         re += '(?:[^/]+/)*';
         i += 2;
+        while (norm[i + 1] === '*' && norm[i + 2] === '*' && norm[i + 3] === '/') {
+          i += 3;
+        }
       } else {
         re += '.*';
         i += 1;
+        while (norm[i + 1] === '*') i += 1;
       }
     } else if (ch === '*') {
       re += '[^/]*';
@@ -1636,7 +1640,7 @@ function globToRegExp(glob) {
 }
 
 function globMatchesPath(pattern, relPath) {
-  const p = String(pattern || '').trim();
+  const p = String(pattern || '');
   if (!p) return false;
   const target = String(relPath || '').toLowerCase();
   if (p.toLowerCase() === target) return true;
@@ -2412,12 +2416,22 @@ function syncDraftFromInputs() {
   DRAFT.description = document.getElementById('bDesc').value.trim() || null;
   DRAFT.clean = document.getElementById('bClean').value.split(',').map(s => s.trim()).filter(Boolean);
   const exp = document.getElementById('bExpDays').value.trim();
-  DRAFT.expires_days = exp ? parseInt(exp, 10) : null;
+  DRAFT.expires_days = /^[1-9]\d*$/.test(exp) ? Number(exp) : null;
   const mcr = document.getElementById('bMinClientRev').value.trim();
-  DRAFT.min_client_revision = mcr ? parseInt(mcr, 10) : null;
+  DRAFT.min_client_revision = /^[1-9]\d*$/.test(mcr) ? Number(mcr) : null;
 }
 
 async function saveCurrentDraft(silent = false) {
+  const rawExp = document.getElementById('bExpDays').value.trim();
+  if (rawExp && !/^[1-9]\d*$/.test(rawExp)) {
+    toast('Expiry Days must be a positive whole number (>= 1)', 'err');
+    return false;
+  }
+  const rawMcr = document.getElementById('bMinClientRev').value.trim();
+  if (rawMcr && !/^[1-9]\d*$/.test(rawMcr)) {
+    toast('Min Client Rev must be a positive whole number (>= 1)', 'err');
+    return false;
+  }
   syncDraftFromInputs();
   if (!DRAFT.name) { toast('Pack name is required', 'err'); return false; }
   try {
@@ -2823,6 +2837,9 @@ function addDraftVariant() {
 
 function removeDraftVariant(vn) {
   delete DRAFT.variants[vn];
+  for (const v of Object.values(DRAFT.variants || {})) {
+    if (v && v.extends === vn) v.extends = null;
+  }
   renderDraftVariants();
   renderDraftDiff();
 }

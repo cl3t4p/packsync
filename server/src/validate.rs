@@ -188,14 +188,21 @@ pub fn check_manifest_entry_paths<'a, I>(entries: I) -> Result<(), String>
 where
     I: IntoIterator<Item = (&'a str, bool)>,
 {
-    let mut seen_ci: HashSet<String> = HashSet::new();
+    // Maps lowercase path -> (source_entry_path, is_disabled_sibling)
+    let mut seen_ci: HashMap<String, (String, bool)> = HashMap::new();
     let mut effective_paths: Vec<String> = Vec::new();
     for (p, disabled) in entries {
         check_path(p).map_err(|e| format!("bad path '{p}': {e}"))?;
         let lower = p.to_ascii_lowercase();
-        if !seen_ci.insert(lower.clone()) {
+        if let Some((prev, prev_is_dis)) = seen_ci.get(&lower) {
+            if *prev_is_dis {
+                return Err(format!(
+                    "path '{p}' collides with disabled sibling of '{prev}'"
+                ));
+            }
             return Err(format!("duplicate path '{p}'"));
         }
+        seen_ci.insert(lower.clone(), (p.to_string(), false));
         effective_paths.push(p.to_string());
         if disabled {
             if lower.ends_with(".disabled") {
@@ -206,11 +213,12 @@ where
             let dis_path = format!("{p}.disabled");
             check_path(&dis_path).map_err(|e| format!("bad disabled path '{dis_path}': {e}"))?;
             let dis_lower = dis_path.to_ascii_lowercase();
-            if !seen_ci.insert(dis_lower) {
+            if let Some((prev, _)) = seen_ci.get(&dis_lower) {
                 return Err(format!(
-                    "disabled path '{dis_path}' collides with another entry"
+                    "disabled path '{dis_path}' collides with another entry ('{prev}')"
                 ));
             }
+            seen_ci.insert(dis_lower, (p.to_string(), true));
             effective_paths.push(dis_path);
         }
     }
@@ -237,9 +245,19 @@ pub fn glob_to_regex(glob: &str) -> Result<Regex, String> {
             if at_seg_start && i + 2 < chars.len() && chars[i + 2] == '/' {
                 out.push_str("(?:[^/]+/)*");
                 i += 3;
+                while i + 2 < chars.len()
+                    && chars[i] == '*'
+                    && chars[i + 1] == '*'
+                    && chars[i + 2] == '/'
+                {
+                    i += 3;
+                }
             } else {
                 out.push_str(".*");
                 i += 2;
+                while i < chars.len() && chars[i] == '*' {
+                    i += 1;
+                }
             }
         } else if chars[i] == '*' {
             out.push_str("[^/]*");
@@ -674,6 +692,11 @@ mod tests {
         assert!(rx5.is_match("foobar/bar.jar"));
         assert!(rx5.is_match("foo/sub/bar.jar"));
         assert!(!rx5.is_match("fooxbar.jar"));
+
+        let rx6 = glob_to_regex("mods/**/**/iris-*.jar").unwrap();
+        assert!(rx6.is_match("mods/iris-1.8.jar"));
+        assert!(rx6.is_match("mods/a/b/iris-1.8.jar"));
+        assert!(!rx6.is_match("mods-extra/iris-1.8.jar"));
     }
 
     #[test]
@@ -837,7 +860,7 @@ mod tests {
             ("mods/iris.jar.disabled", false),
         ])
         .unwrap_err();
-        assert!(err2.contains("duplicate") || err2.contains("collides"), "got: {err2}");
+        assert!(err2.contains("collides"), "expected collision error regardless of order, got: {err2}");
         let err3 = check_manifest_entry_paths([
             ("mods/iris.jar.disabled", false),
             ("mods/iris.jar", true),

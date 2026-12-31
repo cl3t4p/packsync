@@ -262,6 +262,124 @@ pub fn delete_draft(conn: &Connection, name: &str) -> Result<bool, String> {
     Ok(n > 0)
 }
 
+#[derive(Clone)]
+struct ResolvedDraftVariant {
+    exclude: Vec<String>,
+    overlays: Vec<DraftFile>,
+    clean: Vec<String>,
+    disable_excluded_mods: bool,
+}
+
+fn resolve_draft_variants(
+    draft: &DraftPack,
+) -> Result<BTreeMap<String, ResolvedDraftVariant>, String> {
+    let mut raw_variants = draft.variants.clone();
+    if raw_variants.is_empty() {
+        raw_variants.insert("full".to_string(), DraftVariant::default());
+    }
+
+    let mut resolved: HashMap<String, ResolvedDraftVariant> = HashMap::new();
+    fn resolve_one(
+        vn: &str,
+        stack: &mut Vec<String>,
+        raw: &BTreeMap<String, DraftVariant>,
+        draft: &DraftPack,
+        out: &mut HashMap<String, ResolvedDraftVariant>,
+    ) -> Result<ResolvedDraftVariant, String> {
+        if let Some(r) = out.get(vn) {
+            return Ok(r.clone());
+        }
+        if stack.iter().any(|s| s == vn) {
+            stack.push(vn.to_string());
+            return Err(format!("extends cycle: {}", stack.join(" -> ")));
+        }
+        let v = raw
+            .get(vn)
+            .ok_or_else(|| format!("variant extends unknown variant '{vn}'"))?;
+        stack.push(vn.to_string());
+        let parent = if let Some(ref p) = v.extends {
+            resolve_one(p, stack, raw, draft, out)?
+        } else {
+            ResolvedDraftVariant {
+                exclude: Vec::new(),
+                overlays: Vec::new(),
+                clean: draft.clean.clone(),
+                disable_excluded_mods: false,
+            }
+        };
+        stack.pop();
+
+        let mut exclude = parent.exclude;
+        exclude.extend(v.exclude.iter().cloned());
+        let mut overlays = parent.overlays;
+        overlays.extend(v.overlays.iter().cloned());
+        let clean = v.clean.clone().unwrap_or(parent.clean);
+
+        let r = ResolvedDraftVariant {
+            exclude,
+            overlays,
+            clean,
+            disable_excluded_mods: v.disable_excluded_mods,
+        };
+        out.insert(vn.to_string(), r.clone());
+        Ok(r)
+    }
+
+    let mut resolved_variants = BTreeMap::new();
+    for vn in raw_variants.keys() {
+        let mut stack = Vec::new();
+        let r = resolve_one(vn, &mut stack, &raw_variants, draft, &mut resolved)?;
+        resolved_variants.insert(vn.clone(), r);
+    }
+    Ok(resolved_variants)
+}
+
+fn build_draft_variant_files(
+    draft: &DraftPack,
+    vn: &str,
+    rv: &ResolvedDraftVariant,
+    warnings: &mut Vec<String>,
+) -> Result<BTreeMap<String, (DraftFile, bool)>, String> {
+    let mut files_map: BTreeMap<String, (DraftFile, bool)> = draft
+        .files
+        .iter()
+        .map(|f| (f.path.to_ascii_lowercase(), (f.clone(), false)))
+        .collect();
+
+    for g in &rv.exclude {
+        let rx = glob_to_regex(g)?;
+        let hits: Vec<String> = files_map
+            .iter()
+            .filter(|(_, (f, dis))| !*dis && rx.is_match(&f.path))
+            .map(|(k, _)| k.clone())
+            .collect();
+        if hits.is_empty() {
+            let matched_disabled = files_map
+                .values()
+                .any(|(f, dis)| *dis && rx.is_match(&f.path));
+            if !matched_disabled {
+                warnings.push(format!("[{vn}] exclude '{g}' matches nothing"));
+            }
+        }
+        for k in hits {
+            if rv.disable_excluded_mods
+                && let Some((f, dis)) = files_map.get_mut(&k)
+                && crate::validate::is_mod_jar(&f.path)
+            {
+                *dis = true;
+            } else {
+                files_map.remove(&k);
+            }
+        }
+    }
+
+    for ov in &rv.overlays {
+        files_map.insert(ov.path.to_ascii_lowercase(), (ov.clone(), ov.disabled));
+    }
+
+    Ok(files_map)
+}
+
 fn validate_draft_basic(draft: &DraftPack, insecure_dev: bool) -> Result<(), String> {
     if !is_valid_pack_name(&draft.name) {
         return Err(format!("Invalid pack name '{}'", draft.name));
@@ -324,26 +442,20 @@ fn validate_draft_basic(draft: &DraftPack, insecure_dev: bool) -> Result<(), Str
             v.overlays.iter().map(|o| (o.path.as_str(), o.disabled)),
         )
         .map_err(|e| format!("[{vn}] invalid overlay: {e}"))?;
-        let disabled_ov_paths: Vec<String> = v
-            .overlays
-            .iter()
-            .filter(|o| o.disabled)
-            .map(|o| format!("{}.disabled", o.path))
-            .collect();
-        crate::validate::check_path_prefix_collisions(
-            draft
-                .files
-                .iter()
-                .map(|f| f.path.as_str())
-                .chain(v.overlays.iter().map(|o| o.path.as_str()))
-                .chain(disabled_ov_paths.iter().map(String::as_str)),
-        )
-        .map_err(|e| format!("[{vn}] {e}"))?;
         if let Some(ref vc) = v.clean {
             for c in vc {
                 check_path(c).map_err(|e| format!("[{vn}] invalid clean folder '{c}': {e}"))?;
             }
         }
+    }
+    let resolved_variants = resolve_draft_variants(draft)?;
+    let mut dummy_warnings = Vec::new();
+    for (vn, rv) in &resolved_variants {
+        let files_map = build_draft_variant_files(draft, vn, rv, &mut dummy_warnings)?;
+        crate::validate::check_manifest_entry_paths(
+            files_map.values().map(|(f, dis)| (f.path.as_str(), *dis)),
+        )
+        .map_err(|e| format!("[{vn}] {e}"))?;
     }
     Ok(())
 }
@@ -1057,6 +1169,21 @@ where
     let mut variants = BTreeMap::new();
     variants.insert("full".to_string(), DraftVariant::default());
 
+    let existing_min_client_revision = read_existing_index(&data_dir.join("packs/index.json"))
+        .and_then(|idx| idx.packs.into_iter().find(|p| p.name == pack_name))
+        .and_then(|pinfo| {
+            pinfo
+                .variants
+                .keys()
+                .filter_map(|vn| {
+                    read_existing_manifest(
+                        &data_dir.join("packs").join(&pack_name).join(vn).join("manifest.json"),
+                    )
+                    .and_then(|m| m.min_client_revision.filter(|&v| v >= 1))
+                })
+                .max()
+        });
+
     let draft = DraftPack {
         name: pack_name,
         minecraft,
@@ -1064,7 +1191,7 @@ where
         description,
         clean: vec!["mods".to_string()],
         expires_days: None,
-        min_client_revision: None,
+        min_client_revision: existing_min_client_revision,
         files: files_map.into_values().collect(),
         variants,
     };
@@ -1647,72 +1774,8 @@ pub fn export_unsigned_from_draft_with_mode(
     let draft_blobs_dir = data_dir.join(DRAFT_BLOBS_DIR);
     let packs_dir = data_dir.join("packs");
 
-    let mut raw_variants = draft.variants.clone();
-    if raw_variants.is_empty() {
-        raw_variants.insert("full".to_string(), DraftVariant::default());
-    }
-
     // Resolve variant extends DAG (detect cycles & unknown parents)
-    #[derive(Clone)]
-    struct ResolvedDraftVariant {
-        exclude: Vec<String>,
-        overlays: Vec<DraftFile>,
-        clean: Vec<String>,
-        disable_excluded_mods: bool,
-    }
-    let mut resolved: HashMap<String, ResolvedDraftVariant> = HashMap::new();
-    fn resolve_one(
-        vn: &str,
-        stack: &mut Vec<String>,
-        raw: &BTreeMap<String, DraftVariant>,
-        draft: &DraftPack,
-        out: &mut HashMap<String, ResolvedDraftVariant>,
-    ) -> Result<ResolvedDraftVariant, String> {
-        if let Some(r) = out.get(vn) {
-            return Ok(r.clone());
-        }
-        if stack.iter().any(|s| s == vn) {
-            stack.push(vn.to_string());
-            return Err(format!("extends cycle: {}", stack.join(" -> ")));
-        }
-        let v = raw
-            .get(vn)
-            .ok_or_else(|| format!("variant extends unknown variant '{vn}'"))?;
-        stack.push(vn.to_string());
-        let parent = if let Some(ref p) = v.extends {
-            resolve_one(p, stack, raw, draft, out)?
-        } else {
-            ResolvedDraftVariant {
-                exclude: Vec::new(),
-                overlays: Vec::new(),
-                clean: draft.clean.clone(),
-                disable_excluded_mods: false,
-            }
-        };
-        stack.pop();
-
-        let mut exclude = parent.exclude;
-        exclude.extend(v.exclude.iter().cloned());
-        let mut overlays = parent.overlays;
-        overlays.extend(v.overlays.iter().cloned());
-        let clean = v.clean.clone().unwrap_or(parent.clean);
-
-        let r = ResolvedDraftVariant {
-            exclude,
-            overlays,
-            clean,
-            disable_excluded_mods: v.disable_excluded_mods,
-        };
-        out.insert(vn.to_string(), r.clone());
-        Ok(r)
-    }
-
-    let mut resolved_variants = BTreeMap::new();
-    for vn in raw_variants.keys() {
-        let mut stack = Vec::new();
-        let r = resolve_one(vn, &mut stack, &raw_variants, draft, &mut resolved)?;
-        resolved_variants.insert(vn.clone(), r);
-    }
+    let resolved_variants = resolve_draft_variants(draft)?;
 
     let old_index = read_existing_index(&packs_dir.join("index.json"));
     let old_pack_same_env = old_index
@@ -1726,42 +1789,7 @@ pub fn export_unsigned_from_draft_with_mode(
     let mut var_infos = BTreeMap::new();
 
     for (vn, rv) in &resolved_variants {
-        let mut files_map: BTreeMap<String, (DraftFile, bool)> = draft
-            .files
-            .iter()
-            .map(|f| (f.path.to_ascii_lowercase(), (f.clone(), false)))
-            .collect();
-
-        for g in &rv.exclude {
-            let rx = glob_to_regex(g)?;
-            let hits: Vec<String> = files_map
-                .iter()
-                .filter(|(_, (f, dis))| !*dis && rx.is_match(&f.path))
-                .map(|(k, _)| k.clone())
-                .collect();
-            if hits.is_empty() {
-                let matched_disabled = files_map
-                    .values()
-                    .any(|(f, dis)| *dis && rx.is_match(&f.path));
-                if !matched_disabled {
-                    warnings.push(format!("[{vn}] exclude '{g}' matches nothing"));
-                }
-            }
-            for k in hits {
-                if rv.disable_excluded_mods
-                    && let Some((f, dis)) = files_map.get_mut(&k)
-                    && crate::validate::is_mod_jar(&f.path)
-                {
-                    *dis = true;
-                } else {
-                    files_map.remove(&k);
-                }
-            }
-        }
-
-        for ov in &rv.overlays {
-            files_map.insert(ov.path.to_ascii_lowercase(), (ov.clone(), ov.disabled));
-        }
+        let files_map = build_draft_variant_files(draft, vn, rv, &mut warnings)?;
 
         // Check excluded or disabled-by-default non-client-only JARs after overlays have been applied
         let mut base_keys: HashSet<String> = HashSet::with_capacity(draft.files.len());
@@ -1856,7 +1884,21 @@ pub fn export_unsigned_from_draft_with_mode(
         let next_rev = old_mf.as_ref().map(|m| m.revision + 1).unwrap_or(1);
         let total_bytes: u64 = entries.iter().map(|e| e.size).sum();
 
+        let old_min_client_rev = old_mf
+            .as_ref()
+            .and_then(|m| m.min_client_revision)
+            .filter(|&v| v >= 1);
         let min_client_revision = draft.min_client_revision.filter(|&v| v >= 1);
+        if let Some(prev_min) = old_min_client_rev
+            && min_client_revision.is_none_or(|cur| cur < prev_min)
+        {
+            let new_disp = min_client_revision
+                .map(|v| v.to_string())
+                .unwrap_or_else(|| "(none)".to_string());
+            warnings.push(format!(
+                "[{vn}] min_client_revision is being lowered/removed ({prev_min} -> {new_disp}); older clients may be allowed to sync this variant"
+            ));
+        }
         if entries.iter().any(|e| e.disabled) && min_client_revision.is_none() {
             warnings.push(format!(
                 "[{vn}] variant contains disabled-by-default mods (requires packsync-core v2.3.0+); older clients will install them enabled unless min_client_revision is set or clients self-update first"
@@ -2171,6 +2213,11 @@ pub fn run_sign_proposal(opts: SignProposalOptions<'_>) -> Result<(), String> {
             }
             let _ = validate_public_base_url(&f.url, opts.insecure_dev)?;
         }
+        crate::publish::validate_min_revisions(
+            m.payload.min_keys_revision,
+            m.payload.min_client_revision,
+        )
+        .map_err(|e| format!("{}/{}: {e}", m.pack, m.variant))?;
         crate::validate::check_manifest_entry_paths(
             m.payload.files.iter().map(|f| (f.path.as_str(), f.disabled)),
         )
@@ -2787,20 +2834,59 @@ pub fn run_sign_proposal(opts: SignProposalOptions<'_>) -> Result<(), String> {
             }
         );
         let clean_display: Vec<String> = m.payload.clean.iter().map(|c| sanitize_terminal_str(c)).collect();
+        let mut pin_bits = Vec::new();
+        if let Some(mk) = m.payload.min_keys_revision {
+            pin_bits.push(format!("Min Keys Rev: {mk}"));
+        }
+        if let Some(mc) = m.payload.min_client_revision {
+            pin_bits.push(format!("Min Client Rev: {mc}"));
+        }
+        let pin_suffix = if pin_bits.is_empty() {
+            String::new()
+        } else {
+            format!(" | {}", pin_bits.join(" | "))
+        };
         println!(
-            "    Clean: [{}] | Expires: {}",
+            "    Clean: [{}] | Expires: {}{}",
             clean_display.join(", "),
-            sanitize_terminal_str(m.payload.expires.as_deref().unwrap_or("(none)"))
+            sanitize_terminal_str(m.payload.expires.as_deref().unwrap_or("(none)")),
+            pin_suffix
         );
-        if let Some(ref prev) = old_mf
-            && prev.clean != m.payload.clean
-        {
-            let old_clean: Vec<String> = prev.clean.iter().map(|c| sanitize_terminal_str(c)).collect();
-            println!(
-                "    CLEAN FOLDERS CHANGED: [{}] -> [{}]",
-                old_clean.join(", "),
-                clean_display.join(", ")
-            );
+        if let Some(ref prev) = old_mf {
+            if prev.clean != m.payload.clean {
+                let old_clean: Vec<String> = prev.clean.iter().map(|c| sanitize_terminal_str(c)).collect();
+                println!(
+                    "    CLEAN FOLDERS CHANGED: [{}] -> [{}]",
+                    old_clean.join(", "),
+                    clean_display.join(", ")
+                );
+            }
+            if prev.min_keys_revision != m.payload.min_keys_revision {
+                let old_disp = prev.min_keys_revision.map_or_else(|| "(none)".to_string(), |v| v.to_string());
+                let new_disp = m.payload.min_keys_revision.map_or_else(|| "(none)".to_string(), |v| v.to_string());
+                println!("    MIN KEYS REVISION CHANGED: {old_disp} -> {new_disp}");
+                if let Some(old_v) = prev.min_keys_revision
+                    && m.payload.min_keys_revision.is_none_or(|new_v| new_v < old_v)
+                {
+                    sensitive_index_change = true;
+                    mf_warnings.push(format!(
+                        "MIN KEYS REVISION LOWERED/REMOVED ({old_v} -> {new_disp}) — freeze-defense pin weakened!"
+                    ));
+                }
+            }
+            if prev.min_client_revision != m.payload.min_client_revision {
+                let old_disp = prev.min_client_revision.map_or_else(|| "(none)".to_string(), |v| v.to_string());
+                let new_disp = m.payload.min_client_revision.map_or_else(|| "(none)".to_string(), |v| v.to_string());
+                println!("    MIN CLIENT REVISION CHANGED: {old_disp} -> {new_disp}");
+                if let Some(old_v) = prev.min_client_revision
+                    && m.payload.min_client_revision.is_none_or(|new_v| new_v < old_v)
+                {
+                    sensitive_index_change = true;
+                    mf_warnings.push(format!(
+                        "MIN CLIENT REVISION LOWERED/REMOVED ({old_v} -> {new_disp}) — freeze-defense pin weakened!"
+                    ));
+                }
+            }
         }
         if m.payload.files.iter().any(|f| f.disabled) && m.payload.min_client_revision.is_none() {
             mf_warnings.push(
@@ -4290,5 +4376,251 @@ mod tests {
             .find(|m| m.variant == "lite")
             .unwrap();
         assert_eq!(lite.payload.min_client_revision, Some(2));
+    }
+
+    #[test]
+    fn validate_draft_basic_checks_effective_variant_disabled_collisions_accurately() {
+        let sha_a = "a".repeat(64);
+        let sha_b = "b".repeat(64);
+        let mk_file = |path: &str, sha: &str, disabled: bool| DraftFile {
+            path: path.into(),
+            sha256: sha.into(),
+            size: 10,
+            url: None,
+            source: "blob".into(),
+            title: None,
+            modrinth_project_id: None,
+            modrinth_version_id: None,
+            environment: None,
+            disabled,
+        };
+
+        // 1. Base file `mods/iris.jar.disabled` colliding with disabled overlay `mods/iris.jar` is rejected
+        let mut v_base_sib = BTreeMap::new();
+        v_base_sib.insert(
+            "lite".into(),
+            DraftVariant {
+                overlays: vec![mk_file("mods/iris.jar", &sha_a, true)],
+                ..Default::default()
+            },
+        );
+        let bad_base_sib = DraftPack {
+            name: "demo".into(),
+            minecraft: Some("1.21.1".into()),
+            loader: Some("fabric 0.16.10".into()),
+            description: None,
+            clean: vec!["mods".into()],
+            expires_days: None,
+            min_client_revision: None,
+            files: vec![mk_file("mods/iris.jar.disabled", &sha_b, false)],
+            variants: v_base_sib,
+        };
+        let err1 = validate_draft_basic(&bad_base_sib, false).unwrap_err();
+        assert!(err1.contains("collides"), "expected collision error, got: {err1}");
+
+        // 2. Base files `mods/iris.jar` + `mods/iris.jar.disabled` with disable_excluded_mods=true is rejected
+        let mut v_dis_ex = BTreeMap::new();
+        v_dis_ex.insert(
+            "lite".into(),
+            DraftVariant {
+                exclude: vec!["mods/iris.jar".into()],
+                disable_excluded_mods: true,
+                ..Default::default()
+            },
+        );
+        let bad_dis_ex = DraftPack {
+            files: vec![
+                mk_file("mods/iris.jar", &sha_a, false),
+                mk_file("mods/iris.jar.disabled", &sha_b, false),
+            ],
+            variants: v_dis_ex,
+            ..bad_base_sib.clone()
+        };
+        let err2 = validate_draft_basic(&bad_dis_ex, false).unwrap_err();
+        assert!(err2.contains("collides"), "expected collision error, got: {err2}");
+
+        // 3. Base file `mods/iris.jar.disabled/nested.txt` EXCLUDED by variant + disabled overlay `mods/iris.jar` is ACCEPTED
+        let mut v_excl_ok = BTreeMap::new();
+        v_excl_ok.insert("full".into(), DraftVariant::default());
+        v_excl_ok.insert(
+            "lite".into(),
+            DraftVariant {
+                exclude: vec!["mods/iris.jar.disabled/nested.txt".into()],
+                overlays: vec![mk_file("mods/iris.jar", &sha_a, true)],
+                ..Default::default()
+            },
+        );
+        let good_excl = DraftPack {
+            files: vec![
+                mk_file("mods/core.jar", &sha_a, false),
+                mk_file("mods/iris.jar.disabled/nested.txt", &sha_b, false),
+            ],
+            variants: v_excl_ok,
+            ..bad_base_sib
+        };
+        validate_draft_basic(&good_excl, false)
+            .expect("excluded base prefix should not false-positive against disabled overlay");
+    }
+
+    #[test]
+    fn run_sign_proposal_rejects_zero_min_revisions() {
+        let dir = tempfile::tempdir().unwrap();
+        let kp = HybridKeyPair::generate(Some("offline-signer".into())).unwrap();
+        let base_url = "https://packs.example.com";
+        let sha_a = "a".repeat(64);
+        let files = vec![ManifestFileEntry {
+            path: "mods/core.jar".into(),
+            sha256: sha_a.clone(),
+            size: 10,
+            url: format!("{base_url}/files/{sha_a}"),
+            disabled: false,
+        }];
+        for (label, min_keys, min_client, expected) in [
+            ("zero-min-client", None, Some(0), "min_client_revision"),
+            ("zero-min-keys", Some(0), None, "min_keys_revision"),
+        ] {
+            let payload = ManifestPayload {
+                schema: 2,
+                pack: "demo".into(),
+                variant: "full".into(),
+                revision: 1,
+                generated: "2026-01-01T00:00:00Z".into(),
+                expires: None,
+                files: files.clone(),
+                clean: vec!["mods".into()],
+                min_keys_revision: min_keys,
+                min_client_revision: min_client,
+            };
+            let pbytes = serde_json::to_vec_pretty(&payload).unwrap();
+            let mut variants = BTreeMap::new();
+            variants.insert(
+                "full".into(),
+                IndexVariantInfo {
+                    url: format!("{base_url}/packs/demo/full/manifest.json"),
+                    files: 1,
+                    bytes: 10,
+                    revision: Some(1),
+                    manifest_sha256: Some(hex::encode(Sha256::digest(&pbytes))),
+                    mrpack: None,
+                    mrpack_sha256: None,
+                    prism: None,
+                    prism_sha256: None,
+                },
+            );
+            let prop = UnsignedReleaseProposal {
+                format: UNSIGNED_FORMAT.into(),
+                action: "publish".into(),
+                base_url: base_url.into(),
+                created_by: "attacker".into(),
+                created_at: "2026-01-01T00:00:00Z".into(),
+                index_payload: IndexPayload {
+                    schema: 2,
+                    revision: 1,
+                    generated: "2026-01-01T00:00:00Z".into(),
+                    expires: None,
+                    installer: None,
+                    installer_sha256: None,
+                    packs: vec![IndexPackInfo {
+                        name: "demo".into(),
+                        minecraft: Some("1.21.1".into()),
+                        loader: Some("fabric 0.16.10".into()),
+                        description: None,
+                        variants,
+                    }],
+                },
+                manifests: vec![UnsignedManifestProposal {
+                    pack: "demo".into(),
+                    variant: "full".into(),
+                    payload,
+                }],
+                removed_variants: vec![],
+                removed_packs: vec![],
+            };
+            let prop_path = dir.path().join(format!("{label}.psunsigned"));
+            fs::write(&prop_path, serde_json::to_vec_pretty(&prop).unwrap()).unwrap();
+            let err = run_sign_proposal(SignProposalOptions {
+                input: prop_path,
+                out_bundle: Some(dir.path().join(format!("{label}.psbundle"))),
+                push: false,
+                server_override: None,
+                token: None,
+                signers: vec![&kp],
+                trusted_policy: None,
+                client_jar: None,
+                yes: true,
+                allow_index_changes: true,
+                insecure_dev: false,
+            })
+            .unwrap_err();
+            assert!(err.contains(expected), "case '{label}': expected '{expected}', got: {err}");
+        }
+    }
+
+    #[test]
+    fn draft_export_warns_when_lowering_or_removing_live_min_client_revision() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path();
+        let blobs_dir = data_dir.join("blobs");
+        let vdir = data_dir.join("packs/demo/full");
+        fs::create_dir_all(&blobs_dir).unwrap();
+        fs::create_dir_all(&vdir).unwrap();
+
+        let kp = HybridKeyPair::generate(Some("live".into())).unwrap();
+        let base_url = "https://packs.example.com";
+        let content = b"core-jar";
+        let sha = hex::encode(Sha256::digest(content));
+        fs::write(blobs_dir.join(&sha), content).unwrap();
+
+        let live_mf = ManifestPayload {
+            schema: 2,
+            pack: "demo".into(),
+            variant: "full".into(),
+            revision: 1,
+            generated: "2026-01-01T00:00:00Z".into(),
+            expires: None,
+            files: vec![ManifestFileEntry {
+                path: "mods/core.jar".into(),
+                sha256: sha.clone(),
+                size: content.len() as u64,
+                url: format!("{base_url}/files/{sha}"),
+                disabled: false,
+            }],
+            clean: vec!["mods".into()],
+            min_keys_revision: None,
+            min_client_revision: Some(3),
+        };
+        let env = sign_envelope(&serde_json::to_vec_pretty(&live_mf).unwrap(), CTX_MANIFEST, &[&kp]).unwrap();
+        fs::write(vdir.join("manifest.json"), serde_json::to_vec_pretty(&env).unwrap()).unwrap();
+
+        let mut variants = BTreeMap::new();
+        variants.insert("full".into(), DraftVariant::default());
+        let draft = DraftPack {
+            name: "demo".into(),
+            minecraft: Some("1.21.1".into()),
+            loader: Some("fabric 0.16.10".into()),
+            description: None,
+            clean: vec!["mods".into()],
+            expires_days: None,
+            min_client_revision: None,
+            files: vec![DraftFile {
+                path: "mods/core.jar".into(),
+                sha256: sha,
+                size: content.len() as u64,
+                url: None,
+                source: "blob".into(),
+                title: None,
+                modrinth_project_id: None,
+                modrinth_version_id: None,
+                environment: None,
+                disabled: false,
+            }],
+            variants,
+        };
+        let res = export_unsigned_from_draft_with_mode(&draft, data_dir, base_url, "alice", false).unwrap();
+        assert!(
+            res.warnings.iter().any(|w| w.contains("min_client_revision is being lowered/removed (3 -> (none))")),
+            "expected downgrade warning, got: {:?}",
+            res.warnings
+        );
     }
 }

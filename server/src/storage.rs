@@ -737,10 +737,36 @@ pub fn verify_data_report_with_root(
                         _ => {}
                     }
                 }
+                let mut min_keys_rev = None;
+                if let Some(v) = val.get("min_keys_revision")
+                    && !v.is_null()
+                {
+                    match v.as_u64() {
+                        Some(n) => min_keys_rev = Some(n),
+                        None => errors.push(format!(
+                            "{pack}/{variant} has non-integer min_keys_revision"
+                        )),
+                    }
+                }
+                let mut min_client_rev = None;
+                if let Some(v) = val.get("min_client_revision")
+                    && !v.is_null()
+                {
+                    match v.as_u64() {
+                        Some(n) => min_client_rev = Some(n),
+                        None => errors.push(format!(
+                            "{pack}/{variant} has non-integer min_client_revision"
+                        )),
+                    }
+                }
+                if let Err(e) = crate::publish::validate_min_revisions(min_keys_rev, min_client_rev) {
+                    errors.push(format!("{pack}/{variant} {e}"));
+                }
                 let mut file_count = 0usize;
                 let mut total_bytes = 0u64;
                 if let Some(files) = val.get("files").and_then(Value::as_array) {
                     file_count = files.len();
+                    let mut entry_paths: Vec<(&str, bool)> = Vec::with_capacity(files.len());
                     for item in files {
                         let sha = item.get("sha256").and_then(Value::as_str).unwrap_or("");
                         let url = item.get("url").and_then(Value::as_str).unwrap_or("");
@@ -750,6 +776,26 @@ pub fn verify_data_report_with_root(
                                 "{pack}/{variant} references missing or corrupt local blob {sha}"
                             ));
                         }
+                        let path_opt = item.get("path").and_then(Value::as_str);
+                        let dis_val = match item.get("disabled") {
+                            None | Some(Value::Null) => Some(false),
+                            Some(Value::Bool(b)) => Some(*b),
+                            Some(_) => {
+                                errors.push(format!(
+                                    "{pack}/{variant} has non-boolean 'disabled' field for '{}'",
+                                    path_opt.unwrap_or("<missing>")
+                                ));
+                                None
+                            }
+                        };
+                        match (path_opt, dis_val) {
+                            (Some(path), Some(dis)) => entry_paths.push((path, dis)),
+                            (None, _) => errors.push(format!("{pack}/{variant} has file entry missing string 'path'")),
+                            _ => {}
+                        }
+                    }
+                    if let Err(e) = crate::validate::check_manifest_entry_paths(entry_paths) {
+                        errors.push(format!("{pack}/{variant} invalid file paths: {e}"));
                     }
                 }
                 let rev = val.get("revision").and_then(Value::as_u64).unwrap_or(0);
@@ -1284,5 +1330,57 @@ mod tests {
         assert_eq!(parent_dir_or_dot(Path::new("./key.pub.json")).unwrap(), Path::new("."));
         assert_eq!(parent_dir_or_dot(Path::new("dir/key.pub.json")).unwrap(), Path::new("dir"));
         assert!(parent_dir_or_dot(Path::new("/")).is_err());
+    }
+
+    #[test]
+    fn verify_detects_disabled_collision_and_zero_min_client_revision() {
+        let dir = tempfile::tempdir().unwrap();
+        let kp = crate::crypto::HybridKeyPair::generate(Some("t".into())).unwrap();
+        let base_url = "https://packs.example.com";
+        let blob_bytes = b"mod-jar";
+        let sha = hex::encode(Sha256::digest(blob_bytes));
+        fs::create_dir_all(dir.path().join("blobs")).unwrap();
+        fs::write(dir.path().join("blobs").join(&sha), blob_bytes).unwrap();
+
+        let bad_mf = serde_json::json!({
+            "schema": 2,
+            "pack": "demo",
+            "variant": "lite",
+            "revision": 1,
+            "generated": "2026-01-01T00:00:00Z",
+            "files": [
+                {
+                    "path": "mods/iris.jar",
+                    "sha256": sha,
+                    "size": blob_bytes.len(),
+                    "url": format!("{base_url}/files/{sha}"),
+                    "disabled": true
+                },
+                {
+                    "path": "mods/iris.jar.disabled",
+                    "sha256": sha,
+                    "size": blob_bytes.len(),
+                    "url": format!("{base_url}/files/{sha}")
+                }
+            ],
+            "clean": ["mods"],
+            "min_client_revision": 0
+        });
+        let mf_bytes = serde_json::to_vec_pretty(&bad_mf).unwrap();
+        let mf_env = crate::crypto::sign_envelope(&mf_bytes, crate::crypto::CTX_MANIFEST, &[&kp]).unwrap();
+        atomic_write_json(&dir.path().join("packs/demo/lite/manifest.json"), &mf_env).unwrap();
+
+        let rep = verify_data_report_with_root(dir.path(), None, None, true).unwrap();
+        assert!(!rep.ok, "expected verify to fail");
+        assert!(
+            rep.errors.iter().any(|e| e.contains("min_client_revision")),
+            "expected min_client_revision error, got: {:?}",
+            rep.errors
+        );
+        assert!(
+            rep.errors.iter().any(|e| e.contains("invalid file paths") && e.contains("collides")),
+            "expected disabled collision error, got: {:?}",
+            rep.errors
+        );
     }
 }

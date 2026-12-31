@@ -222,6 +222,47 @@ pub(crate) fn diff_files(
     (added, updated, removed)
 }
 
+/// Computes default-state annotations keyed by manifest file path:
+/// `"disabled"`, `"enabled->disabled"`, `"disabled->enabled"`, or `"was-disabled"`.
+pub(crate) fn compute_preview_disabled_states(
+    old: Option<&ManifestPayload>,
+    new_files: &[ManifestFileEntry],
+    added: &[String],
+    updated: &[String],
+    removed: &[String],
+) -> BTreeMap<String, String> {
+    let old_dis: HashMap<&str, bool> = old
+        .map(|m| m.files.iter().map(|e| (e.path.as_str(), e.disabled)).collect())
+        .unwrap_or_default();
+    let new_dis: HashMap<&str, bool> = new_files
+        .iter()
+        .map(|e| (e.path.as_str(), e.disabled))
+        .collect();
+    let mut out = BTreeMap::new();
+    for p in added {
+        if new_dis.get(p.as_str()).copied().unwrap_or(false) {
+            out.insert(p.clone(), "disabled".to_string());
+        }
+    }
+    for p in updated {
+        let was = old_dis.get(p.as_str()).copied().unwrap_or(false);
+        let now = new_dis.get(p.as_str()).copied().unwrap_or(false);
+        if !was && now {
+            out.insert(p.clone(), "enabled->disabled".to_string());
+        } else if was && !now {
+            out.insert(p.clone(), "disabled->enabled".to_string());
+        } else if now {
+            out.insert(p.clone(), "disabled".to_string());
+        }
+    }
+    for p in removed {
+        if old_dis.get(p.as_str()).copied().unwrap_or(false) {
+            out.insert(p.clone(), "was-disabled".to_string());
+        }
+    }
+    out
+}
+
 pub const MAX_EXPIRES_DAYS: u64 = 3650; // 10 years
 
 pub fn validate_expires_days(days: Option<u64>) -> Result<(), String> {
@@ -432,6 +473,8 @@ pub fn run_publish(opts: PublishOptions<'_>) -> Result<(), String> {
             let old = read_verified_existing_manifest(&mf_path, name, vn, &verify_keys)?;
             let next_rev = old.as_ref().map(|m| m.revision + 1).unwrap_or(1);
             let (added, updated, removed) = diff_files(old.as_ref(), &entries);
+            let disabled_states =
+                compute_preview_disabled_states(old.as_ref(), &entries, &added, &updated, &removed);
 
             if entries.iter().any(|e| e.disabled) && plan.pack.min_client_revision.is_none() {
                 eprintln!(
@@ -468,10 +511,20 @@ pub fn run_publish(opts: PublishOptions<'_>) -> Result<(), String> {
                 if opts.dry_run { " [DRY RUN]" } else { "" }
             );
             for p in &added {
-                println!("      + {p}");
+                let tag = match disabled_states.get(p.as_str()).map(String::as_str) {
+                    Some("disabled") => "  [disabled by default]",
+                    _ => "",
+                };
+                println!("      + {p}{tag}");
             }
             for p in &updated {
-                println!("      ~ {p}");
+                let tag = match disabled_states.get(p.as_str()).map(String::as_str) {
+                    Some("enabled->disabled") => "  [DEFAULT STATE CHANGED: enabled -> disabled]",
+                    Some("disabled->enabled") => "  [DEFAULT STATE CHANGED: disabled -> enabled]",
+                    Some("disabled") => "  [disabled by default]",
+                    _ => "",
+                };
+                println!("      ~ {p}{tag}");
             }
             for p in &removed {
                 println!("      - {p}");
@@ -527,16 +580,16 @@ pub fn run_publish(opts: PublishOptions<'_>) -> Result<(), String> {
             }
 
             var_infos.insert(vn.clone(), vinfo);
-            audit_variants.insert(
-                vn.clone(),
-                json!({
-                    "revision": next_rev,
-                    "files": payload.files.len(),
-                    "added": added,
-                    "updated": updated,
-                    "removed": removed,
-                }),
-            );
+            let mut audit_v = serde_json::Map::new();
+            audit_v.insert("revision".into(), json!(next_rev));
+            audit_v.insert("files".into(), json!(payload.files.len()));
+            audit_v.insert("added".into(), json!(added));
+            audit_v.insert("updated".into(), json!(updated));
+            audit_v.insert("removed".into(), json!(removed));
+            if !disabled_states.is_empty() {
+                audit_v.insert("disabled_states".into(), json!(disabled_states));
+            }
+            audit_variants.insert(vn.clone(), serde_json::Value::Object(audit_v));
         }
 
         // Delete removed variants so their URLs start returning 404

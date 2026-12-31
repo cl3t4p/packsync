@@ -8,8 +8,9 @@ use crate::packages::{
     mrpack_dependencies, write_index_html, write_installer_jar, write_mrpack, write_prism_zip,
 };
 use crate::publish::{
-    IndexPackInfo, IndexPayload, IndexVariantInfo, ManifestFileEntry, ManifestPayload, diff_files,
-    iso_now_plus_days, read_existing_index, read_existing_manifest,
+    IndexPackInfo, IndexPayload, IndexVariantInfo, ManifestFileEntry, ManifestPayload,
+    compute_preview_disabled_states, diff_files, iso_now_plus_days, read_existing_index,
+    read_existing_manifest,
 };
 use crate::storage::{
     AuditLogEntry, DRAFT_BLOBS_DIR, PublishLock, append_audit_log, atomic_write_json,
@@ -85,45 +86,6 @@ pub struct VariantPreview {
     /// `"disabled"`, `"enabled->disabled"`, `"disabled->enabled"`, or `"was-disabled"`.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub disabled_states: BTreeMap<String, String>,
-}
-
-fn compute_preview_disabled_states(
-    old: Option<&ManifestPayload>,
-    new_files: &[ManifestFileEntry],
-    added: &[String],
-    updated: &[String],
-    removed: &[String],
-) -> BTreeMap<String, String> {
-    let old_dis: HashMap<&str, bool> = old
-        .map(|m| m.files.iter().map(|e| (e.path.as_str(), e.disabled)).collect())
-        .unwrap_or_default();
-    let new_dis: HashMap<&str, bool> = new_files
-        .iter()
-        .map(|e| (e.path.as_str(), e.disabled))
-        .collect();
-    let mut out = BTreeMap::new();
-    for p in added {
-        if new_dis.get(p.as_str()).copied().unwrap_or(false) {
-            out.insert(p.clone(), "disabled".to_string());
-        }
-    }
-    for p in updated {
-        let was = old_dis.get(p.as_str()).copied().unwrap_or(false);
-        let now = new_dis.get(p.as_str()).copied().unwrap_or(false);
-        if !was && now {
-            out.insert(p.clone(), "enabled->disabled".to_string());
-        } else if was && !now {
-            out.insert(p.clone(), "disabled->enabled".to_string());
-        } else if now {
-            out.insert(p.clone(), "disabled".to_string());
-        }
-    }
-    for p in removed {
-        if old_dis.get(p.as_str()).copied().unwrap_or(false) {
-            out.insert(p.clone(), "was-disabled".to_string());
-        }
-    }
-    out
 }
 
 #[derive(Debug, Clone, Serialize)]
