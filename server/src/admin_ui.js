@@ -988,8 +988,25 @@ function classifyVariantDiff(addedList, updatedList, removedList) {
   const addMeta = added.map((p, i) => ({ idx: i, ...splitFilePath(p), matched: false }));
   const replaced = [];
 
+  // Pass 0: pair exact case-only path renames first (matching computeFileListDiff and Rust
+  // compute_preview_url_changes) so simultaneous same-stem updates cannot steal them.
+  const addByLower = new Map();
+  for (const a of addMeta) {
+    const kl = a.path.toLowerCase();
+    if (!addByLower.has(kl)) addByLower.set(kl, a);
+  }
+  for (const r of remMeta) {
+    const a = addByLower.get(r.path.toLowerCase());
+    if (a && !a.matched) {
+      r.matched = true;
+      a.matched = true;
+      replaced.push({ from: r.path, to: a.path });
+    }
+  }
+
   // Pass 1: match by same directory, same extension, and normalized stem
   for (const r of remMeta) {
+    if (r.matched) continue;
     let best = null;
     let bestScore = -1;
     for (const a of addMeta) {
@@ -1106,6 +1123,12 @@ function renderVariantWarningsAlert(v) {
   if (!v || !Array.isArray(v.warnings) || !v.warnings.length) return '';
   const hasDowngrade = v.warnings.some(w => /lowered\/removed|weakened/i.test(String(w)));
   return `<div class="alert ${hasDowngrade ? 'err' : 'warn'}" style="margin:0.45rem 0"><b>Warnings:</b><ul style="margin:0.25rem 0 0 1.1rem">${v.warnings.map(w => `<li>${esc(w)}</li>`).join('')}</ul></div>`;
+}
+
+function renderExportWarningsAlert(warnings) {
+  if (!Array.isArray(warnings) || !warnings.length) return '';
+  const hasSevere = warnings.some(w => /lowered\/removed|weakened|is not client-only|depends on /i.test(String(w)));
+  return `<div class="alert ${hasSevere ? 'err' : 'warn'}"><b>Warnings:</b><ul style="margin:0.25rem 0 0 1.1rem">${warnings.map(w => `<li>${esc(w)}</li>`).join('')}</ul></div>`;
 }
 
 function formatDisabledStateBadge(tag) {
@@ -3768,7 +3791,7 @@ async function exportUnsigned() {
           <button class="btn sm primary" data-action="activate-tab" data-tab="publish">Go to Publish Release &rarr;</button>
         </div>
       </div>
-      ${(res.warnings || []).length ? `<div class="alert err"><b>Warnings:</b><ul>${res.warnings.map(w => `<li>${esc(w)}</li>`).join('')}</ul></div>` : ''}
+      ${renderExportWarningsAlert(res.warnings)}
     `;
     toast(`Exported ${res.filename}`, 'ok');
   } catch (err) {

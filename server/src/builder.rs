@@ -21,7 +21,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256, Sha512};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::path::Path;
@@ -1834,21 +1834,8 @@ pub fn export_unsigned_from_draft_with_mode(
         .and_then(|oi| oi.packs.iter().find(|p| p.name == draft.name));
     let old_pack_same_env =
         old_pack_live.filter(|op| op.minecraft == draft.minecraft && op.loader == draft.loader);
-    let (pack_live_min_keys_rev, pack_live_min_client_rev) = old_pack_live.map_or((None, None), |op| {
-        let mut max_keys: Option<u64> = None;
-        let mut max_client: Option<u64> = None;
-        for v in op.variants.keys() {
-            if let Some(m) = read_existing_manifest(&packs_dir.join(&draft.name).join(v).join("manifest.json")) {
-                if let Some(rk) = m.min_keys_revision.filter(|&r| r >= 1) {
-                    max_keys = Some(max_keys.map_or(rk, |cur| cur.max(rk)));
-                }
-                if let Some(rc) = m.min_client_revision.filter(|&r| r >= 1) {
-                    max_client = Some(max_client.map_or(rc, |cur| cur.max(rc)));
-                }
-            }
-        }
-        (max_keys, max_client)
-    });
+    let (pack_live_min_keys_rev, pack_live_min_client_rev) =
+        crate::publish::pack_live_pins_from_disk(data_dir, old_index.as_ref(), &draft.name);
 
     let (generated, expires) = iso_now_plus_days(draft.expires_days)?;
     let mut warnings = Vec::new();
@@ -2195,9 +2182,30 @@ pub fn sanitize_terminal_str(s: &str) -> String {
         .collect()
 }
 
+/// Classifies manifest file entries into `(modrinth_count, local_blob_count, other_hosts)` using
+/// normalized `is_local_blob_url` matching against `base_url`.
+fn classify_manifest_file_hosts(
+    files: &[ManifestFileEntry],
+    base_url: &str,
+) -> (usize, usize, BTreeSet<String>) {
+    let mut modrinth_cnt = 0usize;
+    let mut local_cnt = 0usize;
+    let mut other_hosts = BTreeSet::new();
+    for f in files {
+        if is_modrinth_cdn_url(&f.url) {
+            modrinth_cnt += 1;
+        } else if crate::publish::is_local_blob_url(&f.url, &f.sha256, Some(base_url)) {
+            local_cnt += 1;
+        } else if let Ok(u) = url::Url::parse(&f.url) {
+            other_hosts.insert(sanitize_terminal_str(u.host_str().unwrap_or("?")));
+        }
+    }
+    (modrinth_cnt, local_cnt, other_hosts)
+}
+
 /// Formats per-file diff lines (`+`, `~`, `-`) for `run_sign_proposal` so each updated file
-/// renders on a single line with all applicable tags (disabled state and same-SHA URL changes),
-/// and returns any same-SHA size-mismatch security warnings.
+/// renders on a single line with all applicable tags (disabled state and same-SHA / cross-origin
+/// URL changes), and returns any same-SHA size-mismatch security warnings.
 fn format_sign_proposal_file_diffs(
     old_mf: Option<&ManifestPayload>,
     new_files: &[ManifestFileEntry],
@@ -2262,26 +2270,37 @@ fn format_sign_proposal_file_diffs(
         let prev = old_meta.get(p.as_str()).copied();
         let sha_changed = prev.map(|(old_sha, _, _, _)| old_sha != f.sha256).unwrap_or(true);
         let state_changed = prev.map(|(_, _, _, old_dis)| old_dis != f.disabled).unwrap_or(false);
-        let url_changed = prev.map(|(_, old_url, _, _)| old_url != f.url).unwrap_or(false);
+        let url_change = url_changes.get(p.as_str());
         if sha_changed {
-            let dis_tag = if state_changed {
+            let mut extra = Vec::new();
+            if state_changed {
                 let old_dis = prev.unwrap().3;
-                format!(
-                    " | DEFAULT STATE CHANGED: {} -> {}",
+                extra.push(format!(
+                    "DEFAULT STATE CHANGED: {} -> {}",
                     if old_dis { "disabled" } else { "enabled" },
                     if f.disabled { "disabled" } else { "enabled" },
-                )
+                ));
             } else if f.disabled {
-                " | disabled by default".to_string()
-            } else {
+                extra.push("disabled by default".to_string());
+            }
+            if let Some([ou, nu]) = url_change {
+                extra.push(format!(
+                    "URL CHANGED: {} -> {}",
+                    sanitize_terminal_str(ou),
+                    sanitize_terminal_str(nu),
+                ));
+            }
+            let extra_suffix = if extra.is_empty() {
                 String::new()
+            } else {
+                format!(" | {}", extra.join(" | "))
             };
             lines.push(format!(
                 "      ~ {}  [{} | sha256:{}…{}]",
                 sanitize_terminal_str(p),
                 sanitize_terminal_str(&host),
                 &f.sha256[..12],
-                dis_tag
+                extra_suffix
             ));
         } else {
             let mut parts = Vec::new();
@@ -2295,12 +2314,11 @@ fn format_sign_proposal_file_diffs(
             } else if f.disabled {
                 parts.push("disabled by default".to_string());
             }
-            if url_changed {
-                let old_url = prev.unwrap().1;
+            if let Some([ou, nu]) = url_change {
                 parts.push(format!(
                     "URL CHANGED: {} -> {}",
-                    sanitize_terminal_str(old_url),
-                    sanitize_terminal_str(&f.url),
+                    sanitize_terminal_str(ou),
+                    sanitize_terminal_str(nu),
                 ));
             }
             lines.push(format!(
@@ -2976,18 +2994,8 @@ pub fn run_sign_proposal(opts: SignProposalOptions<'_>) -> Result<(), String> {
     let mut pack_live_pins_cache: HashMap<String, (Option<u64>, Option<u64>, bool)> = HashMap::new();
 
     for m in &prop.manifests {
-        let mut modrinth_cnt = 0usize;
-        let mut local_cnt = 0usize;
-        let mut other_hosts = HashSet::new();
-        for f in &m.payload.files {
-            if is_modrinth_cdn_url(&f.url) {
-                modrinth_cnt += 1;
-            } else if f.url.starts_with(&format!("{base_url}/files/")) {
-                local_cnt += 1;
-            } else if let Ok(u) = url::Url::parse(&f.url) {
-                other_hosts.insert(sanitize_terminal_str(u.host_str().unwrap_or("?")));
-            }
-        }
+        let (modrinth_cnt, local_cnt, other_hosts) =
+            classify_manifest_file_hosts(&m.payload.files, &base_url);
         // Fetch existing live manifest from explicit --server and VERIFY its Ed25519+ML-DSA-87 signature,
         // workstation anti-rollback high-water mark, and consistency with live packs/index.json before diffing.
         let live_idx_variant = live_index
@@ -6723,5 +6731,196 @@ Connection: close
 
         stop.store(true, std::sync::atomic::Ordering::Release);
         let _ = srv_handle.join();
+    }
+
+    #[test]
+    fn format_sign_proposal_file_diffs_surfaces_cross_origin_url_changes_on_sha_updates_only() {
+        let sha_old = "a".repeat(64);
+        let sha_new = "b".repeat(64);
+        let old_local = format!("https://packs.example.com/files/{sha_old}");
+        let new_local = format!("https://packs.example.com/files/{sha_new}");
+        let old_cdn = "https://cdn.modrinth.com/data/abc/versions/1/mod.jar".to_string();
+        let new_cdn = "https://cdn.modrinth.com/data/abc/versions/2/mod.jar".to_string();
+        let evil_url = "https://evil.example.com/mods/hijacked.jar".to_string();
+
+        let mk = |path: &str, sha: &str, url: &str, disabled: bool| ManifestFileEntry {
+            path: path.into(),
+            sha256: sha.into(),
+            size: 100,
+            url: url.into(),
+            disabled,
+        };
+        let old = ManifestPayload {
+            schema: 2,
+            pack: "demo".into(),
+            variant: "lite".into(),
+            revision: 1,
+            generated: "2026-01-01T00:00:00Z".into(),
+            expires: None,
+            files: vec![
+                mk("config/local.json", &sha_old, &old_local, false),
+                mk("mods/cdn-bump.jar", &sha_old, &old_cdn, false),
+                mk("mods/origin-hijack.jar", &sha_old, &old_cdn, false),
+                mk("mods/local-to-cdn.jar", &sha_old, &old_local, true),
+            ],
+            clean: vec!["mods".into()],
+            min_keys_revision: None,
+            min_client_revision: None,
+        };
+        let new_files = vec![
+            mk("config/local.json", &sha_new, &new_local, false),
+            mk("mods/cdn-bump.jar", &sha_new, &new_cdn, false),
+            mk("mods/origin-hijack.jar", &sha_new, &evil_url, true),
+            mk("mods/local-to-cdn.jar", &sha_new, &new_cdn, true),
+        ];
+
+        let (lines, size_warns) = format_sign_proposal_file_diffs(Some(&old), &new_files);
+        assert!(size_warns.is_empty(), "unexpected size warnings: {size_warns:?}");
+
+        let local_line = lines.iter().find(|l| l.contains("config/local.json")).unwrap();
+        assert!(
+            !local_line.contains("URL CHANGED:"),
+            "routine same-origin local blob update must not emit URL CHANGED: {local_line}"
+        );
+        let cdn_line = lines.iter().find(|l| l.contains("mods/cdn-bump.jar")).unwrap();
+        assert!(
+            !cdn_line.contains("URL CHANGED:"),
+            "routine same-CDN version update must not emit URL CHANGED: {cdn_line}"
+        );
+
+        let hijack_line = lines.iter().find(|l| l.contains("mods/origin-hijack.jar")).unwrap();
+        assert!(
+            hijack_line.contains("DEFAULT STATE CHANGED: enabled -> disabled")
+                && hijack_line.contains(&format!("URL CHANGED: {old_cdn} -> {evil_url}")),
+            "cross-origin SHA update must surface both state and URL CHANGED on one line: {hijack_line}"
+        );
+
+        let switch_line = lines.iter().find(|l| l.contains("mods/local-to-cdn.jar")).unwrap();
+        assert!(
+            switch_line.contains("disabled by default")
+                && switch_line.contains(&format!("URL CHANGED: {old_local} -> {new_cdn}")),
+            "local-to-CDN SHA update must surface disabled and URL CHANGED on one line: {switch_line}"
+        );
+    }
+
+    #[test]
+    fn classify_manifest_file_hosts_normalizes_local_blob_url_and_flags_mismatched_sha() {
+        let sha_a = "a".repeat(64);
+        let sha_b = "b".repeat(64);
+        let mk = |path: &str, sha: &str, url: String| ManifestFileEntry {
+            path: path.into(),
+            sha256: sha.into(),
+            size: 10,
+            url,
+            disabled: false,
+        };
+        let files = vec![
+            mk("mods/modrinth.jar", &sha_a, "https://cdn.modrinth.com/data/x/versions/1/a.jar".into()),
+            mk("mods/local-upper-port.jar", &sha_a, format!("https://PACKS.EXAMPLE.COM:443/files/{sha_a}")),
+            mk("mods/local-wrong-sha.jar", &sha_a, format!("https://packs.example.com/files/{sha_b}")),
+            mk("mods/mirror-files.jar", &sha_a, format!("https://mirror.example.com/files/{sha_a}")),
+        ];
+        let (mr_cnt, local_cnt, other_hosts) =
+            classify_manifest_file_hosts(&files, "https://packs.example.com");
+        assert_eq!(mr_cnt, 1);
+        assert_eq!(
+            local_cnt, 1,
+            "uppercase host + :443 local URL should count as local, wrong-sha and mirror should not"
+        );
+        assert!(
+            other_hosts.contains("packs.example.com"),
+            "mismatched /files/<wrong_sha> on base_url must not count as local: {other_hosts:?}"
+        );
+        assert!(
+            other_hosts.contains("mirror.example.com"),
+            "external /files/<sha> mirror must appear in other_hosts: {other_hosts:?}"
+        );
+    }
+
+    #[test]
+    fn export_unsigned_preserves_live_pins_via_disk_scan_when_index_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path();
+        let kp = crate::crypto::HybridKeyPair::generate(Some("t".into())).unwrap();
+
+        let jar_bytes = b"dummy-jar-bytes";
+        let jar_sha = hex::encode(Sha256::digest(jar_bytes));
+        fs::create_dir_all(data_dir.join("blobs")).unwrap();
+        fs::write(data_dir.join("blobs").join(&jar_sha), jar_bytes).unwrap();
+
+        // Publish a live variant `lite` with pins on disk, but intentionally omit packs/index.json
+        let live_mf = ManifestPayload {
+            schema: 2,
+            pack: "demo".into(),
+            variant: "lite".into(),
+            revision: 2,
+            generated: "2026-01-01T00:00:00Z".into(),
+            expires: None,
+            files: vec![ManifestFileEntry {
+                path: "mods/core.jar".into(),
+                sha256: jar_sha.clone(),
+                size: jar_bytes.len() as u64,
+                url: format!("https://packs.example.com/files/{jar_sha}"),
+                disabled: false,
+            }],
+            clean: vec!["mods".into()],
+            min_keys_revision: Some(5),
+            min_client_revision: Some(4),
+        };
+        let env = crate::crypto::sign_envelope(
+            &serde_json::to_vec_pretty(&live_mf).unwrap(),
+            crate::crypto::CTX_MANIFEST,
+            &[&kp],
+        )
+        .unwrap();
+        crate::storage::atomic_write_json(&data_dir.join("packs/demo/lite/manifest.json"), &env).unwrap();
+
+        // Draft renames variant `lite` -> `lite2` and drops min_client_revision
+        let mut variants = BTreeMap::new();
+        variants.insert("lite2".into(), DraftVariant::default());
+        let draft = DraftPack {
+            name: "demo".into(),
+            minecraft: Some("1.21.1".into()),
+            loader: Some("fabric 0.16.10".into()),
+            description: None,
+            clean: vec!["mods".into()],
+            expires_days: None,
+            min_client_revision: None,
+            files: vec![DraftFile {
+                path: "mods/core.jar".into(),
+                sha256: jar_sha,
+                size: jar_bytes.len() as u64,
+                url: None,
+                source: "blob".into(),
+                title: None,
+                modrinth_project_id: None,
+                modrinth_version_id: None,
+                environment: Some("*".into()),
+                disabled: false,
+            }],
+            variants,
+        };
+
+        let resp = export_unsigned_from_draft_with_mode(
+            &draft,
+            data_dir,
+            "https://packs.example.com",
+            "tester",
+            false,
+        )
+        .unwrap();
+        assert_eq!(resp.proposal.manifests.len(), 1);
+        assert_eq!(
+            resp.proposal.manifests[0].payload.min_keys_revision,
+            Some(5),
+            "expected min_keys_revision to be preserved via disk scan even when index.json is missing"
+        );
+        assert!(
+            resp.warnings
+                .iter()
+                .any(|w| w.contains("min_client_revision is being lowered/removed (4 -> (none))")),
+            "expected min_client_revision downgrade warning via disk scan, got: {:?}",
+            resp.warnings
+        );
     }
 }
