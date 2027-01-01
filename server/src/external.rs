@@ -210,7 +210,7 @@ pub fn resolve_external_urls(
     }
 
     for (path, raw_url) in &pack.urls {
-        let key = path.to_ascii_lowercase();
+        let key = path.to_lowercase();
         let matching_files: HashSet<PathBuf> = variant_files
             .values()
             .filter_map(|vf| vf.get(&key).map(|bf| bf.disk_path.clone()))

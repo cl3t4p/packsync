@@ -162,18 +162,14 @@ where
     let mut lower_set: HashSet<String> = HashSet::new();
     for p in paths {
         all_paths.push(p);
-        lower_set.insert(p.to_ascii_lowercase());
+        lower_set.insert(p.to_lowercase());
     }
     for p in all_paths {
-        let lower = p.to_ascii_lowercase();
-        let bytes = lower.as_bytes();
-        let mut i = bytes.len();
-        while i > 0 {
-            i -= 1;
-            if bytes[i] == b'/' && i > 0 && lower_set.contains(&lower[..i]) {
+        for (idx, _) in p.rmatch_indices('/') {
+            if idx > 0 && lower_set.contains(&p[..idx].to_lowercase()) {
                 return Err(format!(
                     "'{}' is both a file and a parent folder (collides with '{p}')",
-                    &p[..i]
+                    &p[..idx]
                 ));
             }
         }
@@ -193,7 +189,7 @@ where
     let mut effective_paths: Vec<String> = Vec::new();
     for (p, disabled) in entries {
         check_path(p).map_err(|e| format!("bad path '{p}': {e}"))?;
-        let lower = p.to_ascii_lowercase();
+        let lower = p.to_lowercase();
         if let Some((prev, prev_is_dis)) = seen_ci.get(&lower) {
             if *prev_is_dis {
                 return Err(format!(
@@ -212,7 +208,7 @@ where
             }
             let dis_path = format!("{p}.disabled");
             check_path(&dis_path).map_err(|e| format!("bad disabled path '{dis_path}': {e}"))?;
-            let dis_lower = dis_path.to_ascii_lowercase();
+            let dis_lower = dis_path.to_lowercase();
             if let Some((prev, _)) = seen_ci.get(&dis_lower) {
                 return Err(format!(
                     "disabled path '{dis_path}' collides with another entry ('{prev}')"
@@ -428,7 +424,7 @@ fn insert_file(
         .map(|c| c.as_os_str().to_string_lossy().into_owned())
         .collect::<Vec<_>>()
         .join("/");
-    let key = rel_posix.to_ascii_lowercase();
+    let key = rel_posix.to_lowercase();
     if let Some((existing, _)) = out.get(&key)
         && existing != &rel_posix
     {
@@ -587,6 +583,9 @@ pub fn validate_https_only_url(raw: &str, insecure_dev: bool) -> Result<url::Url
     let parsed = url::Url::parse(raw).map_err(|e| format!("invalid URL '{raw}': {e}"))?;
     if parsed.host_str().is_none() {
         return Err(format!("URL '{raw}' has no host"));
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(format!("URL '{raw}' must not contain userinfo"));
     }
     match parsed.scheme() {
         "https" => Ok(parsed),
@@ -867,5 +866,33 @@ mod tests {
         ])
         .unwrap_err();
         assert!(err3.contains("collides"), "got: {err3}");
+    }
+
+    #[test]
+    fn unicode_case_collisions_and_userinfo_urls_rejected() {
+        // Unicode case-folding must align with Java Sync.java toLowerCase(Locale.ROOT)
+        let err_dup = check_manifest_entry_paths([
+            ("mods/Änderung.jar", false),
+            ("mods/änderung.jar", false),
+        ])
+        .unwrap_err();
+        assert!(err_dup.contains("duplicate"), "got: {err_dup}");
+
+        let err_dis = check_manifest_entry_paths([
+            ("mods/Änderung.jar", true),
+            ("mods/änderung.jar.disabled", false),
+        ])
+        .unwrap_err();
+        assert!(err_dis.contains("collides"), "got: {err_dis}");
+
+        // Byte-length-changing Unicode fold (İ U+0130 -> "i\u{0307}") must detect prefix collision without panicking
+        let err_pref = check_path_prefix_collisions(["mods/İ", "mods/i\u{0307}/sub.jar"]).unwrap_err();
+        assert!(err_pref.contains("both a file and a parent folder"), "got: {err_pref}");
+
+        // validate_https_only_url must reject embedded userinfo
+        let err_u1 = validate_https_only_url("https://user@packs.example.com/files/a", false).unwrap_err();
+        assert!(err_u1.contains("userinfo"), "got: {err_u1}");
+        let err_u2 = validate_https_only_url("https://user:pass@packs.example.com/files/a", true).unwrap_err();
+        assert!(err_u2.contains("userinfo"), "got: {err_u2}");
     }
 }

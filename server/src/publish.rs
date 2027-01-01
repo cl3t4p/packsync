@@ -303,6 +303,7 @@ pub(crate) fn infer_base_url_from_index(
 /// when `base_url` is unknown), returns `<hash>` (even if query parameters or fragments are
 /// present) so callers can detect mismatched or non-canonical local blob URLs rather than
 /// treating them as external URLs.
+#[cfg(test)]
 pub(crate) fn extract_local_blob_url_sha(
     url: &str,
     base_url: Option<&str>,
@@ -336,36 +337,135 @@ pub(crate) fn extract_local_blob_url_sha(
     None
 }
 
+fn normalize_url_path_for_blob_check(raw_path: &str) -> String {
+    let bytes = raw_path.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let h1 = (bytes[i + 1] as char).to_digit(16);
+            let h2 = (bytes[i + 2] as char).to_digit(16);
+            if let (Some(a), Some(b)) = (h1, h2) {
+                decoded.push(((a << 4) | b) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        decoded.push(bytes[i]);
+        i += 1;
+    }
+    let text = String::from_utf8_lossy(&decoded);
+    let mut collapsed = String::with_capacity(text.len());
+    let mut prev_slash = false;
+    for ch in text.chars() {
+        if ch == '/' {
+            if !prev_slash {
+                collapsed.push('/');
+                prev_slash = true;
+            }
+        } else {
+            collapsed.push(ch);
+            prev_slash = false;
+        }
+    }
+    collapsed
+}
+
 /// Validates whether `url` targets a local `/files/<sha256>` blob on this server.
 ///
 /// Returns:
 /// - `Ok(true)` if `url` is a canonical local blob URL matching `expected_sha` (or ends with
 ///   `/files/<expected_sha>` when neither `base_url` nor `expected_origin` is known).
 /// - `Ok(false)` if `url` is an external URL.
-/// - `Err(reason)` if `url` targets this server's `/files/` endpoint but references a mismatched
-///   SHA-256 or carries non-canonical query parameters / fragments.
+/// - `Err(reason)` if `url` targets this server's `/files/` endpoint with a mismatched SHA-256,
+///   userinfo, query parameters/fragments, or non-canonical path forms (`//files/`, `/%66iles/`,
+///   trailing slash, extra segments, or empty hash).
 pub(crate) fn check_local_blob_url(
     url: &str,
     expected_sha: &str,
     base_url: Option<&str>,
     expected_origin: Option<&str>,
 ) -> Result<bool, String> {
-    if let Some(url_sha) = extract_local_blob_url_sha(url, base_url, expected_origin) {
-        if url_sha != expected_sha {
-            return Err(format!(
-                "references sha256 '{url_sha}' instead of '{expected_sha}'"
-            ));
-        }
-        if let Ok(u) = url::Url::parse(url)
-            && (u.query().is_some() || u.fragment().is_some())
-        {
-            return Err("must not contain query parameters or fragments".to_string());
-        }
-        return Ok(true);
-    }
-    let has_base = base_url
+    let trimmed_base = base_url
         .map(|b| b.trim().trim_end_matches('/'))
-        .is_some_and(|b| !b.is_empty());
+        .filter(|b| !b.is_empty());
+
+    if let (Ok(u), Some(u_orig)) = (url::Url::parse(url), crate::storage::canonical_origin_key(url)) {
+        let u_norm = normalize_url_path_for_blob_check(u.path());
+
+        if let Some(base) = trimmed_base
+            && let (Ok(b), Some(b_orig)) =
+                (url::Url::parse(base), crate::storage::canonical_origin_key(base))
+        {
+            if u_orig == b_orig {
+                let b_norm_path = normalize_url_path_for_blob_check(b.path());
+                let b_norm_prefix = b_norm_path.trim_end_matches('/');
+                let files_base = format!("{b_norm_prefix}/files");
+                let files_slash = format!("{files_base}/");
+                if u_norm == files_base || u_norm.starts_with(&files_slash) {
+                    if u.username() != b.username() || u.password() != b.password() {
+                        return Err("must not contain userinfo".to_string());
+                    }
+                    let raw_prefix = format!("{}/files/", b.path().trim_end_matches('/'));
+                    if let Some(raw_rest) = u.path().strip_prefix(&raw_prefix)
+                        && !raw_rest.is_empty()
+                        && !raw_rest.contains('/')
+                        && u_norm == u.path()
+                    {
+                        if raw_rest != expected_sha {
+                            return Err(format!(
+                                "references sha256 '{raw_rest}' instead of '{expected_sha}'"
+                            ));
+                        }
+                        if u.query().is_some() || u.fragment().is_some() {
+                            return Err("must not contain query parameters or fragments".to_string());
+                        }
+                        return Ok(true);
+                    }
+                    return Err(format!(
+                        "has non-canonical local blob path '{}' (expected '{raw_prefix}{expected_sha}')",
+                        u.path()
+                    ));
+                }
+            }
+            return Ok(false);
+        }
+
+        if let Some(exp_orig) = expected_origin.and_then(crate::storage::canonical_origin_key) {
+            if u_orig == exp_orig
+                && (u_norm == "/files"
+                    || u_norm.ends_with("/files")
+                    || u_norm.contains("/files/"))
+            {
+                if !u.username().is_empty() || u.password().is_some() {
+                    return Err("must not contain userinfo".to_string());
+                }
+                if let Some((raw_prefix, raw_rest)) = u.path().rsplit_once("/files/")
+                    && !raw_rest.is_empty()
+                    && !raw_rest.contains('/')
+                    && !raw_prefix.ends_with('/')
+                    && u_norm == u.path()
+                {
+                    if raw_rest != expected_sha {
+                        return Err(format!(
+                            "references sha256 '{raw_rest}' instead of '{expected_sha}'"
+                        ));
+                    }
+                    if u.query().is_some() || u.fragment().is_some() {
+                        return Err("must not contain query parameters or fragments".to_string());
+                    }
+                    return Ok(true);
+                }
+                return Err(format!(
+                    "has non-canonical local blob path '{}'",
+                    u.path()
+                ));
+            }
+            return Ok(false);
+        }
+    }
+
+    let has_base = trimmed_base.is_some();
     let has_origin = expected_origin
         .and_then(crate::storage::canonical_origin_key)
         .is_some();
@@ -472,7 +572,7 @@ fn split_manifest_path(entry: &ManifestFileEntry) -> PathParts<'_> {
         Some(dot) if dot > 0 => (&name[..dot], &name[dot..]),
         _ => (name, ""),
     };
-    let base_lower = base.to_ascii_lowercase();
+    let base_lower = base.to_lowercase();
     let stripped = STEM_SUFFIX_RE.replace(&base_lower, "");
     let trimmed = stripped.trim_end_matches(|c: char| matches!(c, '-' | '_' | '+' | '.') || c.is_whitespace());
     let stem = if trimmed.is_empty() {
@@ -482,9 +582,9 @@ fn split_manifest_path(entry: &ManifestFileEntry) -> PathParts<'_> {
     };
     PathParts {
         entry,
-        dir_lower: dir.to_ascii_lowercase(),
+        dir_lower: dir.to_lowercase(),
         base_lower,
-        ext_lower: ext.to_ascii_lowercase(),
+        ext_lower: ext.to_lowercase(),
         stem,
         matched: false,
         case_only: false,
@@ -547,10 +647,10 @@ pub(crate) fn compute_preview_url_changes(
     // Pass 0: exact case-only path renames first
     let mut add_by_lower: HashMap<String, usize> = HashMap::with_capacity(add_meta.len());
     for (ai, a) in add_meta.iter().enumerate() {
-        add_by_lower.entry(a.entry.path.to_ascii_lowercase()).or_insert(ai);
+        add_by_lower.entry(a.entry.path.to_lowercase()).or_insert(ai);
     }
     for r in &mut rem_meta {
-        if let Some(&ai) = add_by_lower.get(&r.entry.path.to_ascii_lowercase())
+        if let Some(&ai) = add_by_lower.get(&r.entry.path.to_lowercase())
             && !add_meta[ai].matched
         {
             r.matched = true;
@@ -1913,6 +2013,51 @@ mod tests {
         )
         .unwrap_err();
         assert!(m_err.contains("references sha256") && m_err.contains(&sha_b), "got: {m_err}");
+
+        // Non-canonical same-origin /files/ variants must be rejected rather than treated as external
+        for bad_url in [
+            format!("https://packs.example.com//files/{sha_a}"),
+            format!("https://packs.example.com/%66iles/{sha_a}"),
+            format!("https://packs.example.com/files%2F{sha_a}"),
+            format!("https://packs.example.com/files/{sha_a}/"),
+            format!("https://packs.example.com/files/{sha_a}/extra"),
+            "https://packs.example.com/files/".to_string(),
+            "https://packs.example.com/files".to_string(),
+            format!("https://user@packs.example.com/files/{sha_a}"),
+        ] {
+            let err_base = check_local_blob_url(
+                &bad_url,
+                &sha_a,
+                Some("https://packs.example.com"),
+                None,
+            )
+            .expect_err(&format!("expected base_url rejection for {bad_url}"));
+            assert!(
+                err_base.contains("non-canonical") || err_base.contains("userinfo"),
+                "unexpected err for {bad_url}: {err_base}"
+            );
+            let err_orig = check_local_blob_url(
+                &bad_url,
+                &sha_a,
+                None,
+                Some("https://packs.example.com"),
+            )
+            .expect_err(&format!("expected expected_origin rejection for {bad_url}"));
+            assert!(
+                err_orig.contains("non-canonical") || err_orig.contains("userinfo"),
+                "unexpected origin err for {bad_url}: {err_orig}"
+            );
+        }
+        // Same-origin URLs whose path merely starts with /files-mirror must remain external Ok(false)
+        assert_eq!(
+            check_local_blob_url(
+                &format!("https://packs.example.com/files-mirror/{sha_a}"),
+                &sha_a,
+                Some("https://packs.example.com"),
+                None,
+            ),
+            Ok(false)
+        );
     }
 
     #[test]

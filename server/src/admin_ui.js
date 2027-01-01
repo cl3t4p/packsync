@@ -2992,13 +2992,21 @@ function renderDraftVariants() {
           <div class="row-inline">
             <span class="muted"><b>Variant Overlays:</b></span>
             <input id="ovpath-${esc(vn)}" class="input-flex" type="text" placeholder="overlay path (e.g. config/sodium-options.json)" style="max-width:320px">
+            <label class="variant-opt-check" title="Install uploaded overlay as .disabled by default">
+              <input id="ovdis-${esc(vn)}" type="checkbox">
+              <span>Disabled by default</span>
+            </label>
             <input id="ovfile-${esc(vn)}" type="file" style="display:none" data-change="upload-variant-overlay" data-variant="${esc(vn)}">
             <button class="btn sm" data-action="trigger-click" data-target="ovfile-${esc(vn)}">Upload Overlay File</button>
           </div>
           <div id="ovprog-${esc(vn)}" style="margin-top:0.5rem"></div>
-          ${(v.overlays || []).length ? `<div class="chip-wrap" style="margin-top:0.45rem">${v.overlays.map((ov, oi) =>
-            `<span class="pill ${ov.disabled ? 'warn' : 'accent'}">${esc(ov.path)}${ov.disabled ? '.disabled (disabled by default)' : ''} (${fmtBytes(ov.size)}) <button type="button" class="pill-x" data-action="remove-variant-overlay" data-variant="${esc(vn)}" data-idx="${oi}">&times;</button></span>`
-          ).join('')}</div>` : ''}
+          ${(v.overlays || []).length ? `<div class="chip-wrap" style="margin-top:0.45rem">${v.overlays.map((ov, oi) => {
+            const canToggleDis = !String(ov.path || '').toLowerCase().endsWith('.disabled');
+            const toggleBtn = canToggleDis
+              ? `<button type="button" class="pill-act" data-action="toggle-variant-overlay-disabled" data-variant="${esc(vn)}" data-idx="${oi}" title="${ov.disabled ? 'Switch overlay to enabled by default' : 'Switch overlay to disabled by default (.disabled)'}">${ov.disabled ? 'Enable' : 'Disable'}</button>`
+              : '';
+            return `<span class="pill ${ov.disabled ? 'warn' : 'accent'}">${esc(ov.path)}${ov.disabled ? '.disabled (disabled by default)' : ''} (${fmtBytes(ov.size)})${toggleBtn} <button type="button" class="pill-x" data-action="remove-variant-overlay" data-variant="${esc(vn)}" data-idx="${oi}">&times;</button></span>`;
+          }).join('')}</div>` : ''}
         </div>
       </div>
     `;
@@ -3111,6 +3119,19 @@ function removeVariantOverlay(vn, idx) {
   renderDraftDiff();
 }
 
+function toggleVariantOverlayDisabled(vn, idx) {
+  const v = DRAFT && DRAFT.variants && DRAFT.variants[vn];
+  const ov = v && Array.isArray(v.overlays) ? v.overlays[idx] : null;
+  if (!ov) return;
+  if (!ov.disabled && String(ov.path || '').toLowerCase().endsWith('.disabled')) {
+    toast('Paths already ending with .disabled cannot also be marked disabled by default', 'err');
+    return;
+  }
+  ov.disabled = !ov.disabled;
+  renderDraftVariants();
+  renderDraftDiff();
+}
+
 async function uploadVariantOverlay(vn, input) {
   const file = input.files && input.files[0];
   if (!file) return;
@@ -3150,11 +3171,19 @@ async function uploadVariantOverlay(vn, input) {
         );
       },
     });
+    const ovDisEl = document.getElementById('ovdis-' + vn);
+    const wantDisabled = Boolean(ovDisEl && ovDisEl.checked);
+    if (wantDisabled && String(df.path || '').toLowerCase().endsWith('.disabled')) {
+      toast('Paths already ending with .disabled cannot also be marked disabled by default; uploaded as enabled', 'warn');
+    } else if (wantDisabled) {
+      df.disabled = true;
+    }
     const ovs = DRAFT.variants[vn].overlays || (DRAFT.variants[vn].overlays = []);
     const i = ovs.findIndex(x => x.path.toLowerCase() === df.path.toLowerCase());
     if (i >= 0) ovs[i] = df; else ovs.push(df);
     input.value = '';
     document.getElementById('ovpath-' + vn).value = '';
+    if (ovDisEl) ovDisEl.checked = false;
     renderDraftVariants();
     renderDraftDiff();
     toast(`Uploaded overlay ${df.path} for ${vn}`, 'ok');
@@ -4240,6 +4269,7 @@ document.addEventListener('click', (e) => {
     case 'add-variant-glob': addVariantGlob(el.dataset.variant); break;
     case 'remove-variant-glob': removeVariantGlob(el.dataset.variant, el.dataset.glob); break;
     case 'remove-variant-overlay': removeVariantOverlay(el.dataset.variant, parseInt(el.dataset.idx, 10)); break;
+    case 'toggle-variant-overlay-disabled': toggleVariantOverlayDisabled(el.dataset.variant, parseInt(el.dataset.idx, 10)); break;
     case 'open-modrinth-modal': openModrinthModal(el.dataset.projectId, el.dataset.title || '', el.dataset.author || ''); break;
     case 'add-modrinth-from-modal': addModrinthFromModal(); break;
     case 'set-diff-mode':

@@ -196,7 +196,18 @@ fn validate_index_payload(idx: &IndexPayload, insecure_dev: bool) -> Result<(), 
                     p.name, vn
                 ));
             }
-            check_http_url(&vi.url, &format!("packs/index.json {}/{vn} url", p.name), insecure_dev)?;
+            let parsed_vi = validate_https_only_url(&vi.url, insecure_dev)
+                .map_err(|e| format!("packs/index.json {}/{vn} url: {e}", p.name))?;
+            let expected_suffix = format!("/packs/{}/{vn}/manifest.json", p.name);
+            if parsed_vi.query().is_some()
+                || parsed_vi.fragment().is_some()
+                || !parsed_vi.path().ends_with(&expected_suffix)
+            {
+                return Err(format!(
+                    "packs/index.json {}/{vn} url '{}' must end with '{expected_suffix}' with no query or fragment",
+                    p.name, vi.url
+                ));
+            }
             if let Some(rev) = vi.revision
                 && rev < 1
             {
@@ -860,7 +871,8 @@ fn verify_bundle_reader<R: Read + Seek>(
         }
 
         // Check every local blob referenced by this manifest exists in bundle OR data/blobs/ with matching size
-        let inferred_base = infer_base_url_from_index(&index_payload, &pack, &variant);
+        let inferred_base = infer_base_url_from_index(&index_payload, &pack, &variant)
+            .or_else(|| old_index.as_ref().and_then(|idx| infer_base_url_from_index(idx, &pack, &variant)));
         for f in &payload.files {
             let is_local = check_local_blob_url(&f.url, &f.sha256, inferred_base.as_deref(), None)
                 .map_err(|e| format!("{pack}/{variant}: local blob URL for '{}' {e}", f.path))?;
@@ -1619,7 +1631,8 @@ pub fn apply_commit_request_with_policy(
             }
         }
 
-        let inferred_base = infer_base_url_from_index(&index_payload, &m.pack, &m.variant);
+        let inferred_base = infer_base_url_from_index(&index_payload, &m.pack, &m.variant)
+            .or_else(|| old_index.as_ref().and_then(|idx| infer_base_url_from_index(idx, &m.pack, &m.variant)));
         for f in &payload.files {
             let is_local = check_local_blob_url(&f.url, &f.sha256, inferred_base.as_deref(), None)
                 .map_err(|e| format!("{}/{}: local blob URL for '{}' {e}", m.pack, m.variant, f.path))?;
@@ -3818,6 +3831,171 @@ mod tests {
             assert!(
                 err_commit.contains("query parameters or fragments"),
                 "case {label}: expected commit rejection, got: {err_commit}"
+            );
+        }
+    }
+
+    #[test]
+    fn bundle_and_commit_reject_non_canonical_variant_url_and_local_blob_path_tricks() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path();
+        let kp = HybridKeyPair::generate(Some("op".into())).unwrap();
+        let pk = kp.to_public().unwrap();
+        let policy = TrustPolicy::Static(std::slice::from_ref(&pk));
+        let base_url = "https://packs.example.com";
+
+        let bytes = b"mod-payload";
+        let sha = hex::encode(Sha256::digest(bytes));
+        fs::create_dir_all(data_dir.join("blobs")).unwrap();
+        fs::write(data_dir.join("blobs").join(&sha), bytes).unwrap();
+
+        // 1) Non-canonical index variant URL with query param must be rejected
+        let good_mf = ManifestPayload {
+            schema: 2,
+            pack: "demo".into(),
+            variant: "lite".into(),
+            revision: 1,
+            generated: Utc::now().to_rfc3339(),
+            expires: None,
+            files: vec![ManifestFileEntry {
+                path: "mods/opt.jar".into(),
+                sha256: sha.clone(),
+                size: bytes.len() as u64,
+                url: format!("{base_url}/files/{sha}"),
+                disabled: true,
+            }],
+            clean: vec!["mods".into()],
+            min_keys_revision: None,
+            min_client_revision: None,
+        };
+        let good_mf_bytes = serde_json::to_vec_pretty(&good_mf).unwrap();
+        let good_mf_sha = hex::encode(Sha256::digest(&good_mf_bytes));
+        let good_mf_env = sign_envelope(&good_mf_bytes, CTX_MANIFEST, &[&kp]).unwrap();
+        let mut bad_idx_vars = BTreeMap::new();
+        bad_idx_vars.insert(
+            "lite".into(),
+            IndexVariantInfo {
+                url: format!("{base_url}/packs/demo/lite/manifest.json?v=1"),
+                files: 1,
+                bytes: bytes.len() as u64,
+                revision: Some(1),
+                manifest_sha256: Some(good_mf_sha),
+                mrpack: None,
+                mrpack_sha256: None,
+                prism: None,
+                prism_sha256: None,
+            },
+        );
+        let bad_idx = IndexPayload {
+            schema: 2,
+            revision: 1,
+            generated: Utc::now().to_rfc3339(),
+            expires: None,
+            installer: None,
+            installer_sha256: None,
+            packs: vec![IndexPackInfo {
+                name: "demo".into(),
+                minecraft: Some("1.21.1".into()),
+                loader: Some("fabric 0.16.10".into()),
+                description: None,
+                variants: bad_idx_vars,
+            }],
+        };
+        let bad_idx_env = sign_envelope(&serde_json::to_vec_pretty(&bad_idx).unwrap(), CTX_INDEX, &[&kp]).unwrap();
+        let err_idx = apply_commit_request_with_policy(
+            PublishCommitRequest {
+                action: "publish".into(),
+                index_envelope: bad_idx_env,
+                manifests: vec![SignedManifestCommit {
+                    pack: "demo".into(),
+                    variant: "lite".into(),
+                    envelope: good_mf_env,
+                }],
+                removed_variants: vec![],
+                removed_packs: vec![],
+            },
+            data_dir,
+            &policy,
+            None,
+            "alice",
+            "test",
+            false,
+        )
+        .unwrap_err();
+        assert!(
+            err_idx.contains("must end with '/packs/demo/lite/manifest.json'"),
+            "expected canonical variant URL error, got: {err_idx}"
+        );
+
+        // 2) Non-canonical same-origin /files/ paths (double slash, percent-encoded, trailing slash, userinfo)
+        for bad_blob_url in [
+            format!("{base_url}//files/{sha}"),
+            format!("{base_url}/%66iles/{sha}"),
+            format!("{base_url}/files/{sha}/"),
+            format!("https://user@packs.example.com/files/{sha}"),
+        ] {
+            let mf = ManifestPayload {
+                files: vec![ManifestFileEntry {
+                    path: "mods/opt.jar".into(),
+                    sha256: sha.clone(),
+                    size: bytes.len() as u64,
+                    url: bad_blob_url.clone(),
+                    disabled: true,
+                }],
+                ..good_mf.clone()
+            };
+            let mf_bytes = serde_json::to_vec_pretty(&mf).unwrap();
+            let mf_sha = hex::encode(Sha256::digest(&mf_bytes));
+            let mf_env = sign_envelope(&mf_bytes, CTX_MANIFEST, &[&kp]).unwrap();
+            let mut vars = BTreeMap::new();
+            vars.insert(
+                "lite".into(),
+                IndexVariantInfo {
+                    url: format!("{base_url}/packs/demo/lite/manifest.json"),
+                    files: 1,
+                    bytes: bytes.len() as u64,
+                    revision: Some(1),
+                    manifest_sha256: Some(mf_sha),
+                    mrpack: None,
+                    mrpack_sha256: None,
+                    prism: None,
+                    prism_sha256: None,
+                },
+            );
+            let idx = IndexPayload {
+                packs: vec![IndexPackInfo {
+                    name: "demo".into(),
+                    minecraft: Some("1.21.1".into()),
+                    loader: Some("fabric 0.16.10".into()),
+                    description: None,
+                    variants: vars,
+                }],
+                ..bad_idx.clone()
+            };
+            let idx_env = sign_envelope(&serde_json::to_vec_pretty(&idx).unwrap(), CTX_INDEX, &[&kp]).unwrap();
+            let err = apply_commit_request_with_policy(
+                PublishCommitRequest {
+                    action: "publish".into(),
+                    index_envelope: idx_env,
+                    manifests: vec![SignedManifestCommit {
+                        pack: "demo".into(),
+                        variant: "lite".into(),
+                        envelope: mf_env,
+                    }],
+                    removed_variants: vec![],
+                    removed_packs: vec![],
+                },
+                data_dir,
+                &policy,
+                None,
+                "alice",
+                "test",
+                false,
+            )
+            .expect_err(&format!("expected rejection for {bad_blob_url}"));
+            assert!(
+                err.contains("non-canonical") || err.contains("userinfo"),
+                "unexpected error for {bad_blob_url}: {err}"
             );
         }
     }

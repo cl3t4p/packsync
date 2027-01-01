@@ -379,7 +379,19 @@ pub fn check_mods(
                     .entry(bf.disk_path.clone())
                     .or_insert_with(|| read_mod_metadata(&bf.disk_path))
                     .as_ref(),
-                Some(_) => meta_map.get(k),
+                Some(_) => {
+                    let own_meta = meta_map.get(k);
+                    if own_meta.is_some_and(|m| !m.environment.eq_ignore_ascii_case("client")) {
+                        own_meta
+                    } else if omitted_meta_map
+                        .get(k)
+                        .is_some_and(|m| !m.environment.eq_ignore_ascii_case("client"))
+                    {
+                        omitted_meta_map.get(k)
+                    } else {
+                        own_meta
+                    }
+                }
                 None => omitted_meta_map.get(k),
             };
             let display_path = disabled_bf.map_or(p.as_str(), |bf| bf.path.as_str());
@@ -907,6 +919,41 @@ mod tests {
         assert!(
             warns.iter().any(|w| w.contains("[stripped] mods/Shared.jar is not client-only")),
             "expected all-enabled `standard` variant to win tie over disabled-heavy `alpha`, got: {warns:?}"
+        );
+    }
+
+    #[test]
+    fn check_mods_disabled_client_base_warns_when_sibling_enables_non_client_overlay() {
+        let dir = tempfile::tempdir().unwrap();
+        let client_base = dir.path().join("foo-client.jar");
+        let shared_overlay = dir.path().join("foo-shared.jar");
+        write_fabric_jar(&client_base, "foo", "client", &[]);
+        write_fabric_jar(&shared_overlay, "foo", "*", &[]);
+
+        let mut full = BTreeMap::new();
+        full.insert(
+            "mods/foo.jar".into(),
+            BuiltFile { path: "mods/foo.jar".into(), disk_path: client_base.clone(), disabled: false },
+        );
+        let mut server_req = BTreeMap::new();
+        server_req.insert(
+            "mods/foo.jar".into(),
+            BuiltFile { path: "mods/foo.jar".into(), disk_path: shared_overlay, disabled: false },
+        );
+        let mut lite = BTreeMap::new();
+        lite.insert(
+            "mods/foo.jar".into(),
+            BuiltFile { path: "mods/foo.jar".into(), disk_path: client_base, disabled: true },
+        );
+        let mut all = BTreeMap::new();
+        all.insert("full".into(), full);
+        all.insert("server_req".into(), server_req);
+        all.insert("lite".into(), lite);
+
+        let warns = check_mods(&all);
+        assert!(
+            warns.iter().any(|w| w.contains("[lite] mods/foo.jar is not client-only")),
+            "expected non-client-only warning when lite disables client base copy overlaid with '*' in sibling variant, got: {warns:?}"
         );
     }
 }
