@@ -300,17 +300,15 @@ pub(crate) fn infer_base_url_from_index(
 }
 
 /// If `url` points to a `/files/<hash>` path on this server (`base_url`, or `expected_origin`
-/// when `base_url` is unknown), returns `<hash>` so callers can detect mismatched
-/// `/files/<wrong_sha>` URLs rather than treating them as external URLs.
+/// when `base_url` is unknown), returns `<hash>` (even if query parameters or fragments are
+/// present) so callers can detect mismatched or non-canonical local blob URLs rather than
+/// treating them as external URLs.
 pub(crate) fn extract_local_blob_url_sha(
     url: &str,
     base_url: Option<&str>,
     expected_origin: Option<&str>,
 ) -> Option<String> {
     let u = url::Url::parse(url).ok()?;
-    if u.query().is_some() || u.fragment().is_some() {
-        return None;
-    }
     let u_orig = crate::storage::canonical_origin_key(url)?;
     if let Some(base) = base_url.map(|b| b.trim().trim_end_matches('/')).filter(|b| !b.is_empty()) {
         let b = url::Url::parse(base).ok()?;
@@ -336,6 +334,45 @@ pub(crate) fn extract_local_blob_url_sha(
         }
     }
     None
+}
+
+/// Validates whether `url` targets a local `/files/<sha256>` blob on this server.
+///
+/// Returns:
+/// - `Ok(true)` if `url` is a canonical local blob URL matching `expected_sha` (or ends with
+///   `/files/<expected_sha>` when neither `base_url` nor `expected_origin` is known).
+/// - `Ok(false)` if `url` is an external URL.
+/// - `Err(reason)` if `url` targets this server's `/files/` endpoint but references a mismatched
+///   SHA-256 or carries non-canonical query parameters / fragments.
+pub(crate) fn check_local_blob_url(
+    url: &str,
+    expected_sha: &str,
+    base_url: Option<&str>,
+    expected_origin: Option<&str>,
+) -> Result<bool, String> {
+    if let Some(url_sha) = extract_local_blob_url_sha(url, base_url, expected_origin) {
+        if url_sha != expected_sha {
+            return Err(format!(
+                "references sha256 '{url_sha}' instead of '{expected_sha}'"
+            ));
+        }
+        if let Ok(u) = url::Url::parse(url)
+            && (u.query().is_some() || u.fragment().is_some())
+        {
+            return Err("must not contain query parameters or fragments".to_string());
+        }
+        return Ok(true);
+    }
+    let has_base = base_url
+        .map(|b| b.trim().trim_end_matches('/'))
+        .is_some_and(|b| !b.is_empty());
+    let has_origin = expected_origin
+        .and_then(crate::storage::canonical_origin_key)
+        .is_some();
+    if !has_base && !has_origin && is_local_blob_url(url, expected_sha, None) {
+        return Ok(true);
+    }
+    Ok(false)
 }
 
 /// Returns true if `url` points to a local blob served by this server (`/files/<sha256>`).
@@ -1805,7 +1842,7 @@ mod tests {
                 None,
                 Some("https://packs.example.com"),
             ),
-            Some(sha_b)
+            Some(sha_b.clone())
         );
         assert_eq!(
             extract_local_blob_url_sha(
@@ -1815,6 +1852,67 @@ mod tests {
             ),
             None
         );
+        // Query parameters and fragments on local /files/<sha> URLs must still be detected
+        assert_eq!(
+            extract_local_blob_url_sha(
+                &format!("https://packs.example.com/files/{sha_a}?v=1"),
+                Some("https://packs.example.com"),
+                None,
+            ),
+            Some(sha_a.clone())
+        );
+        assert_eq!(
+            extract_local_blob_url_sha(
+                &format!("https://packs.example.com/files/{sha_a}#frag"),
+                None,
+                Some("https://packs.example.com"),
+            ),
+            Some(sha_a.clone())
+        );
+
+        // check_local_blob_url rejects query/fragment and mismatched SHA, allows canonical local & external URLs
+        assert_eq!(
+            check_local_blob_url(
+                &format!("https://PACKS.EXAMPLE.COM:443/files/{sha_a}"),
+                &sha_a,
+                Some("https://packs.example.com"),
+                None,
+            ),
+            Ok(true)
+        );
+        assert_eq!(
+            check_local_blob_url(
+                &format!("https://mirror.example.com/files/{sha_a}?v=1"),
+                &sha_a,
+                Some("https://packs.example.com"),
+                None,
+            ),
+            Ok(false)
+        );
+        let q_err = check_local_blob_url(
+            &format!("https://packs.example.com/files/{sha_a}?v=1"),
+            &sha_a,
+            Some("https://packs.example.com"),
+            None,
+        )
+        .unwrap_err();
+        assert!(q_err.contains("query parameters or fragments"), "got: {q_err}");
+        let f_err = check_local_blob_url(
+            &format!("https://packs.example.com/files/{sha_a}#frag"),
+            &sha_a,
+            None,
+            Some("https://packs.example.com"),
+        )
+        .unwrap_err();
+        assert!(f_err.contains("query parameters or fragments"), "got: {f_err}");
+        let m_err = check_local_blob_url(
+            &format!("https://packs.example.com/files/{sha_b}?v=1"),
+            &sha_a,
+            Some("https://packs.example.com"),
+            None,
+        )
+        .unwrap_err();
+        assert!(m_err.contains("references sha256") && m_err.contains(&sha_b), "got: {m_err}");
     }
 
     #[test]

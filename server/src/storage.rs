@@ -765,7 +765,6 @@ pub fn verify_data_report_with_root(
                 let inferred_base = parsed_index
                     .as_ref()
                     .and_then(|idx| crate::publish::infer_base_url_from_index(idx, pack, variant));
-                let expected_orig_norm = expected_origin.and_then(canonical_origin_key);
                 let mut file_count = 0usize;
                 let mut total_bytes = 0u64;
                 if let Some(files) = val.get("files").and_then(Value::as_array) {
@@ -775,30 +774,26 @@ pub fn verify_data_report_with_root(
                         let sha = item.get("sha256").and_then(Value::as_str).unwrap_or("");
                         let url = item.get("url").and_then(Value::as_str).unwrap_or("");
                         total_bytes = total_bytes.saturating_add(item.get("size").and_then(Value::as_u64).unwrap_or(0));
-                        let local_url_sha = crate::publish::extract_local_blob_url_sha(
+                        match crate::publish::check_local_blob_url(
                             url,
+                            sha,
                             inferred_base.as_deref(),
                             expected_origin,
-                        );
-                        if let Some(ref url_sha) = local_url_sha {
-                            if url_sha != sha {
+                        ) {
+                            Err(e) => {
                                 errors.push(format!(
-                                    "{pack}/{variant} local blob URL for '{}' references sha256 '{url_sha}' instead of '{sha}'",
+                                    "{pack}/{variant} local blob URL for '{}' {e}",
                                     item.get("path").and_then(Value::as_str).unwrap_or("<missing>")
                                 ));
-                            } else if !verified_blobs.contains(sha) {
-                                errors.push(format!(
-                                    "{pack}/{variant} references missing or corrupt local blob {sha}"
-                                ));
                             }
-                        } else if inferred_base.is_none()
-                            && expected_orig_norm.is_none()
-                            && crate::publish::is_local_blob_url(url, sha, None)
-                            && !verified_blobs.contains(sha)
-                        {
-                            errors.push(format!(
-                                "{pack}/{variant} references missing or corrupt local blob {sha}"
-                            ));
+                            Ok(true) => {
+                                if !verified_blobs.contains(sha) {
+                                    errors.push(format!(
+                                        "{pack}/{variant} references missing or corrupt local blob {sha}"
+                                    ));
+                                }
+                            }
+                            Ok(false) => {}
                         }
                         let path_opt = item.get("path").and_then(Value::as_str);
                         let dis_val = match item.get("disabled") {
@@ -1666,6 +1661,112 @@ mod tests {
             rep_with_idx.errors.iter().any(|e| e.contains("references sha256") && e.contains(&sha_b) && e.contains(&sha_a)),
             "expected mismatched local blob URL sha error via index.json, got: {:?}",
             rep_with_idx.errors
+        );
+    }
+
+    #[test]
+    fn verify_rejects_local_blob_url_with_query_or_fragment() {
+        let dir = tempfile::tempdir().unwrap();
+        let kp = crate::crypto::HybridKeyPair::generate(Some("op".into())).unwrap();
+        let base_url = "https://packs.example.com";
+        let bytes_a = b"mod-a";
+        let sha_a = hex::encode(Sha256::digest(bytes_a));
+        let ext_sha = "e".repeat(64);
+        fs::create_dir_all(dir.path().join("blobs")).unwrap();
+        fs::write(dir.path().join("blobs").join(&sha_a), bytes_a).unwrap();
+
+        let mf = serde_json::json!({
+            "schema": 2,
+            "pack": "demo",
+            "variant": "lite",
+            "revision": 1,
+            "generated": "2026-01-01T00:00:00Z",
+            "files": [
+                {
+                    "path": "mods/query.jar",
+                    "sha256": sha_a,
+                    "size": bytes_a.len(),
+                    "url": format!("{base_url}/files/{sha_a}?v=1"),
+                    "disabled": true
+                },
+                {
+                    "path": "mods/frag.jar",
+                    "sha256": sha_a,
+                    "size": bytes_a.len(),
+                    "url": format!("{base_url}/files/{sha_a}#frag"),
+                    "disabled": false
+                },
+                {
+                    "path": "mods/ext.jar",
+                    "sha256": ext_sha,
+                    "size": 10,
+                    "url": format!("https://mirror.example.org/files/{ext_sha}?token=ok"),
+                    "disabled": false
+                }
+            ],
+            "clean": ["mods"]
+        });
+        let mf_bytes = serde_json::to_vec_pretty(&mf).unwrap();
+        let mf_sha = hex::encode(Sha256::digest(&mf_bytes));
+        let mf_env = crate::crypto::sign_envelope(&mf_bytes, crate::crypto::CTX_MANIFEST, &[&kp]).unwrap();
+        atomic_write_json(&dir.path().join("packs/demo/lite/manifest.json"), &mf_env).unwrap();
+
+        // Without index.json (via expected_origin fallback)
+        let rep_origin = verify_data_report_with_root(dir.path(), None, Some(base_url), true).unwrap();
+        assert!(!rep_origin.ok);
+        assert!(
+            rep_origin.errors.iter().any(|e| e.contains("mods/query.jar") && e.contains("query parameters or fragments")),
+            "expected query rejection via expected_origin, got: {:?}",
+            rep_origin.errors
+        );
+        assert!(
+            rep_origin.errors.iter().any(|e| e.contains("mods/frag.jar") && e.contains("query parameters or fragments")),
+            "expected fragment rejection via expected_origin, got: {:?}",
+            rep_origin.errors
+        );
+        assert!(
+            !rep_origin.errors.iter().any(|e| e.contains("mods/ext.jar")),
+            "external mirror URL with query param must remain allowed: {:?}",
+            rep_origin.errors
+        );
+
+        // With index.json present
+        let idx = serde_json::json!({
+            "schema": 2,
+            "revision": 1,
+            "generated": "2026-01-01T00:00:00Z",
+            "packs": [{
+                "name": "demo",
+                "variants": {
+                    "lite": {
+                        "url": format!("{base_url}/packs/demo/lite/manifest.json"),
+                        "files": 3,
+                        "bytes": bytes_a.len() * 2 + 10,
+                        "revision": 1,
+                        "manifest_sha256": mf_sha
+                    }
+                }
+            }]
+        });
+        let idx_env = crate::crypto::sign_envelope(&serde_json::to_vec_pretty(&idx).unwrap(), crate::crypto::CTX_INDEX, &[&kp]).unwrap();
+        atomic_write_json(&dir.path().join("packs/index.json"), &idx_env).unwrap();
+
+        let rep_idx = verify_data_report_with_root(dir.path(), None, None, true).unwrap();
+        assert!(!rep_idx.ok);
+        assert!(
+            rep_idx.errors.iter().any(|e| e.contains("mods/query.jar") && e.contains("query parameters or fragments")),
+            "expected query rejection via index.json, got: {:?}",
+            rep_idx.errors
+        );
+        assert!(
+            rep_idx.errors.iter().any(|e| e.contains("mods/frag.jar") && e.contains("query parameters or fragments")),
+            "expected fragment rejection via index.json, got: {:?}",
+            rep_idx.errors
+        );
+        assert!(
+            !rep_idx.errors.iter().any(|e| e.contains("mods/ext.jar")),
+            "external mirror URL with query param must remain allowed: {:?}",
+            rep_idx.errors
         );
     }
 }

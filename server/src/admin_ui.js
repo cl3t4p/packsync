@@ -2071,8 +2071,10 @@ function getCurrentFileDiffStatusMap() {
     kind: 'updated',
     label: 'UPDATED',
     cls: 'warn',
-    title: !x.shaChanged && x.urlChanged
-      ? `Source URL: ${x.oldUrl || 'local blob'} → ${x.newUrl || 'local blob'}`
+    title: x.urlChanged
+      ? (!x.shaChanged
+        ? `Source URL: ${x.oldUrl || 'local blob'} → ${x.newUrl || 'local blob'}`
+        : `${fmtBytes(x.oldSize)} → ${fmtBytes(x.newSize)} (Source URL: ${x.oldUrl || 'local blob'} → ${x.newUrl || 'local blob'})`)
       : `${fmtBytes(x.oldSize)} → ${fmtBytes(x.newSize)}`,
   });
   for (const r of diff.replaced) out.set(r.to.toLowerCase(), {

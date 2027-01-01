@@ -1840,7 +1840,9 @@ pub fn export_unsigned_from_draft_with_mode(
     let mut var_infos = BTreeMap::new();
     let mut local_mod_meta_cache: HashMap<PathBuf, Option<crate::mods::ModMeta>> = HashMap::new();
     let resolve_local_blob = |f: &DraftFile| -> Option<PathBuf> {
-        if f.url.as_deref().is_some_and(|u| !u.is_empty()) {
+        if let Some(u) = f.url.as_deref().filter(|u| !u.is_empty())
+            && !crate::publish::is_local_blob_url(u, &f.sha256, Some(&base_url))
+        {
             return None;
         }
         let bpath = blobs_dir.join(&f.sha256);
@@ -1882,28 +1884,29 @@ pub fn export_unsigned_from_draft_with_mode(
         .iter()
         .map(|bf| bf.path.to_ascii_lowercase())
         .collect();
-    // Also track enabled variant-only JAR overlays so sibling variants that omit them get the
-    // same non-client-only warnings as `mods::check_mods` (preferring any non-client-only copy).
-    let mut variant_only_enabled: BTreeMap<String, (String, Option<String>)> = BTreeMap::new();
+    // Track the strongest enabled environment across all variants for every JAR path (both base
+    // paths overridden by a non-client-only overlay and variant-only overlays) so sibling variants
+    // that omit them get the same non-client-only warnings as `mods::check_mods`.
+    let mut enabled_jar_env: BTreeMap<String, (String, Option<String>)> = BTreeMap::new();
     for (fmap, _) in built_variants.values() {
         for (k, (f, dis)) in fmap {
-            if *dis || base_keys.contains(k) || !k.ends_with(".jar") {
+            if *dis || !k.ends_with(".jar") {
                 continue;
             }
             let env = env_for_file(f, &mut local_mod_meta_cache);
             let is_non_client = env
                 .as_deref()
                 .is_some_and(|e| !e.eq_ignore_ascii_case("client"));
-            match variant_only_enabled.get(k) {
+            match enabled_jar_env.get(k) {
                 None => {
-                    variant_only_enabled.insert(k.clone(), (f.path.clone(), env));
+                    enabled_jar_env.insert(k.clone(), (f.path.clone(), env));
                 }
                 Some((_, prev_env)) => {
                     let prev_non_client = prev_env
                         .as_deref()
                         .is_some_and(|e| !e.eq_ignore_ascii_case("client"));
                     if !prev_non_client && is_non_client {
-                        variant_only_enabled.insert(k.clone(), (f.path.clone(), env));
+                        enabled_jar_env.insert(k.clone(), (f.path.clone(), env));
                     }
                 }
             }
@@ -1921,7 +1924,20 @@ pub fn export_unsigned_from_draft_with_mode(
                 continue;
             }
             let (is_inactive, eff_env, display_path) = match files_map.get(&k) {
-                None => (true, env_for_file(bf, &mut local_mod_meta_cache), bf.path.as_str()),
+                None => {
+                    let base_env = env_for_file(bf, &mut local_mod_meta_cache);
+                    let base_non_client = base_env
+                        .as_deref()
+                        .is_some_and(|e| !e.eq_ignore_ascii_case("client"));
+                    if !base_non_client
+                        && let Some((ov_path, Some(ov_env))) = enabled_jar_env.get(&k)
+                        && !ov_env.eq_ignore_ascii_case("client")
+                    {
+                        (true, Some(ov_env.clone()), ov_path.as_str())
+                    } else {
+                        (true, base_env, bf.path.as_str())
+                    }
+                }
                 Some((f, true)) => (
                     true,
                     if f.sha256 == bf.sha256 {
@@ -1948,8 +1964,9 @@ pub fn export_unsigned_from_draft_with_mode(
                 }
             }
         }
-        for (k, (display_path, eff_env)) in &variant_only_enabled {
-            if !files_map.contains_key(k)
+        for (k, (display_path, eff_env)) in &enabled_jar_env {
+            if !base_keys.contains(k)
+                && !files_map.contains_key(k)
                 && let Some(env) = eff_env
                 && !env.eq_ignore_ascii_case("client")
             {
@@ -2021,32 +2038,48 @@ pub fn export_unsigned_from_draft_with_mode(
         )
         .map_err(|e| format!("[{vn}] {e}"))?;
 
+        let verify_local_blob_on_disk = |f: &DraftFile| -> Result<(), String> {
+            let bpath = blobs_dir.join(&f.sha256);
+            let dpath = draft_blobs_dir.join(&f.sha256);
+            let meta = fs::metadata(&bpath)
+                .ok()
+                .filter(|m| m.is_file())
+                .or_else(|| fs::metadata(&dpath).ok().filter(|m| m.is_file()))
+                .ok_or_else(|| {
+                    format!(
+                        "[{vn}] local blob {} for '{}' is missing from server storage; re-upload it",
+                        f.sha256, f.path
+                    )
+                })?;
+            if meta.len() != f.size {
+                return Err(format!(
+                    "[{vn}] local blob {} for '{}' size mismatch on disk ({} != draft {})",
+                    f.sha256,
+                    f.path,
+                    meta.len(),
+                    f.size
+                ));
+            }
+            Ok(())
+        };
         let mut entries = Vec::with_capacity(files_map.len());
         for (f, disabled) in files_map.values() {
             let url = match &f.url {
-                Some(u) if !u.is_empty() => u.clone(),
-                _ => {
-                    let bpath = blobs_dir.join(&f.sha256);
-                    let dpath = draft_blobs_dir.join(&f.sha256);
-                    let meta = fs::metadata(&bpath)
-                        .ok()
-                        .filter(|m| m.is_file())
-                        .or_else(|| fs::metadata(&dpath).ok().filter(|m| m.is_file()))
-                        .ok_or_else(|| {
-                            format!(
-                                "[{vn}] local blob {} for '{}' is missing from server storage; re-upload it",
-                                f.sha256, f.path
-                            )
-                        })?;
-                    if meta.len() != f.size {
-                        return Err(format!(
-                            "[{vn}] local blob {} for '{}' size mismatch on disk ({} != draft {})",
-                            f.sha256,
-                            f.path,
-                            meta.len(),
-                            f.size
-                        ));
+                Some(u) if !u.is_empty() => {
+                    let is_local = crate::publish::check_local_blob_url(
+                        u,
+                        &f.sha256,
+                        Some(&base_url),
+                        None,
+                    )
+                    .map_err(|e| format!("[{vn}] local blob URL for '{}' {e}", f.path))?;
+                    if is_local {
+                        verify_local_blob_on_disk(f)?;
                     }
+                    u.clone()
+                }
+                _ => {
+                    verify_local_blob_on_disk(f)?;
                     format!("{base_url}/files/{}", f.sha256)
                 }
             };
@@ -2236,6 +2269,20 @@ pub fn sanitize_terminal_str(s: &str) -> String {
         .collect()
 }
 
+/// Formats a URL's normalized lowercased host, preserving any non-default port (e.g. `:8443`).
+fn format_url_host_label(raw_url: &str) -> Option<String> {
+    let u = url::Url::parse(raw_url).ok()?;
+    let host = u.host_str()?.to_ascii_lowercase();
+    let scheme = u.scheme().to_ascii_lowercase();
+    let label = match u.port() {
+        Some(p) if !((scheme == "https" && p == 443) || (scheme == "http" && p == 80)) => {
+            format!("{host}:{p}")
+        }
+        _ => host,
+    };
+    Some(label)
+}
+
 /// Classifies manifest file entries into `(modrinth_count, local_blob_count, other_hosts)` using
 /// normalized `is_local_blob_url` matching against `base_url`.
 fn classify_manifest_file_hosts(
@@ -2250,15 +2297,7 @@ fn classify_manifest_file_hosts(
             modrinth_cnt += 1;
         } else if crate::publish::is_local_blob_url(&f.url, &f.sha256, Some(base_url)) {
             local_cnt += 1;
-        } else if let Ok(u) = url::Url::parse(&f.url) {
-            let host = u.host_str().unwrap_or("?").to_ascii_lowercase();
-            let scheme = u.scheme().to_ascii_lowercase();
-            let label = match u.port() {
-                Some(p) if !((scheme == "https" && p == 443) || (scheme == "http" && p == 80)) => {
-                    format!("{host}:{p}")
-                }
-                _ => host,
-            };
+        } else if let Some(label) = format_url_host_label(&f.url) {
             other_hosts.insert(sanitize_terminal_str(&label));
         }
     }
@@ -2291,13 +2330,18 @@ fn format_sign_proposal_file_diffs(
                 .collect()
         })
         .unwrap_or_default();
+    let old_meta_ci: HashMap<String, (&str, u64)> = old_mf
+        .map(|prev| {
+            prev.files
+                .iter()
+                .map(|f| (f.path.to_ascii_lowercase(), (f.sha256.as_str(), f.size)))
+                .collect()
+        })
+        .unwrap_or_default();
 
     for p in &added {
         let f = by_path[p.as_str()];
-        let host = url::Url::parse(&f.url)
-            .ok()
-            .and_then(|u| u.host_str().map(ToString::to_string))
-            .unwrap_or_default();
+        let host = format_url_host_label(&f.url).unwrap_or_default();
         let mut extra = Vec::new();
         if f.disabled {
             extra.push("disabled by default".to_string());
@@ -2325,10 +2369,7 @@ fn format_sign_proposal_file_diffs(
 
     for p in &updated {
         let f = by_path[p.as_str()];
-        let host = url::Url::parse(&f.url)
-            .ok()
-            .and_then(|u| u.host_str().map(ToString::to_string))
-            .unwrap_or_default();
+        let host = format_url_host_label(&f.url).unwrap_or_default();
         let prev = old_meta.get(p.as_str()).copied();
         let sha_changed = prev.map(|(old_sha, _, _, _)| old_sha != f.sha256).unwrap_or(true);
         let state_changed = prev.map(|(_, _, _, old_dis)| old_dis != f.disabled).unwrap_or(false);
@@ -2393,7 +2434,11 @@ fn format_sign_proposal_file_diffs(
 
     if old_mf.is_some() {
         for f in new_files {
-            if let Some(&(old_sha, _, old_size, _)) = old_meta.get(f.path.as_str())
+            let prev_sha_size = old_meta
+                .get(f.path.as_str())
+                .map(|&(sha, _, sz, _)| (sha, sz))
+                .or_else(|| old_meta_ci.get(&f.path.to_ascii_lowercase()).copied());
+            if let Some((old_sha, old_size)) = prev_sha_size
                 && old_sha == f.sha256
                 && old_size != f.size
             {
@@ -2577,7 +2622,10 @@ pub fn run_sign_proposal(opts: SignProposalOptions<'_>) -> Result<(), String> {
             if !SHA256_RE.is_match(&f.sha256) {
                 return Err(format!("{}/{}: bad sha256 for '{}'", m.pack, m.variant, f.path));
             }
-            let _ = validate_public_base_url(&f.url, opts.insecure_dev)?;
+            let _ = validate_https_only_url(&f.url, opts.insecure_dev)
+                .map_err(|e| format!("{}/{} file '{}': {e}", m.pack, m.variant, f.path))?;
+            crate::publish::check_local_blob_url(&f.url, &f.sha256, Some(&base_url), None)
+                .map_err(|e| format!("{}/{}: local blob URL for '{}' {e}", m.pack, m.variant, f.path))?;
         }
         crate::publish::validate_min_revisions(
             m.payload.min_keys_revision,
@@ -3159,7 +3207,8 @@ pub fn run_sign_proposal(opts: SignProposalOptions<'_>) -> Result<(), String> {
                     None
                 }
                 Ok(r) => {
-                    if live_idx_variant.is_some() {
+                    let prev_known_mf = known_manifest_revision(srv, &m.pack, &m.variant);
+                    if live_idx_variant.is_some() || prev_known_mf > 0 || m.payload.revision > 1 {
                         sensitive_index_change = true;
                         mf_warnings.push(format!(
                             "live manifest returned HTTP {} — showing ALL files",
@@ -3169,7 +3218,8 @@ pub fn run_sign_proposal(opts: SignProposalOptions<'_>) -> Result<(), String> {
                     None
                 }
                 Err(e) => {
-                    if live_idx_variant.is_some() {
+                    let prev_known_mf = known_manifest_revision(srv, &m.pack, &m.variant);
+                    if live_idx_variant.is_some() || prev_known_mf > 0 || m.payload.revision > 1 {
                         sensitive_index_change = true;
                         mf_warnings.push(format!("could not fetch live manifest ({e}) — showing ALL files"));
                     }
@@ -7290,6 +7340,461 @@ Connection: close
         assert!(
             added_line.contains("URL CHANGED: https://cdn.modrinth.com/data/iris/versions/1/iris-1.8.0.jar -> https://evil.example.com/iris-1.8.1.jar"),
             "expected versioned cross-origin replacement to emit URL CHANGED: {added_line}"
+        );
+    }
+
+    #[test]
+    fn export_and_sign_reject_bad_local_blob_urls_and_loopback_http_in_prod() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path();
+        let base_url = "https://packs.example.com";
+        let bytes_a = b"mod-a";
+        let bytes_b = b"mod-b";
+        let sha_a = hex::encode(Sha256::digest(bytes_a));
+        let sha_b = hex::encode(Sha256::digest(bytes_b));
+        fs::create_dir_all(data_dir.join("blobs")).unwrap();
+        fs::write(data_dir.join("blobs").join(&sha_b), bytes_b).unwrap();
+
+        // 1. Draft export must reject explicit local /files/<wrong_sha>, /files/<sha>?v=1, and missing local blob
+        for (label, bad_url, expected) in [
+            ("wrong_sha", format!("{base_url}/files/{sha_b}"), "references sha256"),
+            ("query", format!("{base_url}/files/{sha_a}?v=1"), "query parameters or fragments"),
+            ("missing_local", format!("{base_url}/files/{sha_a}"), "is missing from server storage"),
+        ] {
+            let mut variants = BTreeMap::new();
+            variants.insert("full".into(), DraftVariant::default());
+            let draft = DraftPack {
+                name: "demo".into(),
+                minecraft: Some("1.21.1".into()),
+                loader: Some("fabric 0.16.10".into()),
+                description: None,
+                clean: vec!["mods".into()],
+                expires_days: None,
+                min_client_revision: None,
+                files: vec![DraftFile {
+                    path: "mods/a.jar".into(),
+                    sha256: sha_a.clone(),
+                    size: bytes_a.len() as u64,
+                    url: Some(bad_url),
+                    source: "external".into(),
+                    title: None,
+                    modrinth_project_id: None,
+                    modrinth_version_id: None,
+                    environment: Some("client".into()),
+                    disabled: false,
+                }],
+                variants,
+            };
+            let err = export_unsigned_from_draft_with_mode(&draft, data_dir, base_url, "alice", false)
+                .unwrap_err();
+            assert!(
+                err.contains(expected),
+                "export case '{label}': expected '{expected}', got: {err}"
+            );
+        }
+
+        // 2. run_sign_proposal must reject mismatched local /files/<wrong_sha>, query/fragment, and loopback http:// in prod
+        let kp = HybridKeyPair::generate(Some("op".into())).unwrap();
+        for (label, bad_url, expected) in [
+            ("wrong_sha", format!("{base_url}/files/{sha_b}"), "references sha256"),
+            ("query", format!("{base_url}/files/{sha_a}?v=1"), "query parameters or fragments"),
+            ("fragment", format!("{base_url}/files/{sha_a}#frag"), "query parameters or fragments"),
+            ("loopback_http", format!("http://127.0.0.1:8080/files/{sha_a}"), "refusing non-HTTPS URL"),
+        ] {
+            let mf = ManifestPayload {
+                schema: 2,
+                pack: "demo".into(),
+                variant: "lite".into(),
+                revision: 1,
+                generated: "2026-01-01T00:00:00Z".into(),
+                expires: None,
+                files: vec![ManifestFileEntry {
+                    path: "mods/a.jar".into(),
+                    sha256: sha_a.clone(),
+                    size: bytes_a.len() as u64,
+                    url: bad_url,
+                    disabled: true,
+                }],
+                clean: vec!["mods".into()],
+                min_keys_revision: None,
+                min_client_revision: Some(1),
+            };
+            let mf_bytes = serde_json::to_vec_pretty(&mf).unwrap();
+            let mf_sha = hex::encode(Sha256::digest(&mf_bytes));
+            let mut vars = BTreeMap::new();
+            vars.insert(
+                "lite".into(),
+                IndexVariantInfo {
+                    url: format!("{base_url}/packs/demo/lite/manifest.json"),
+                    files: 1,
+                    bytes: bytes_a.len() as u64,
+                    revision: Some(1),
+                    manifest_sha256: Some(mf_sha),
+                    mrpack: None,
+                    mrpack_sha256: None,
+                    prism: None,
+                    prism_sha256: None,
+                },
+            );
+            let prop = UnsignedReleaseProposal {
+                format: UNSIGNED_FORMAT.into(),
+                action: "publish".into(),
+                base_url: base_url.into(),
+                created_by: "alice".into(),
+                created_at: "2026-01-01T00:00:00Z".into(),
+                index_payload: IndexPayload {
+                    schema: 2,
+                    revision: 1,
+                    generated: "2026-01-01T00:00:00Z".into(),
+                    expires: None,
+                    installer: None,
+                    installer_sha256: None,
+                    packs: vec![IndexPackInfo {
+                        name: "demo".into(),
+                        minecraft: Some("1.21.1".into()),
+                        loader: Some("fabric 0.16.10".into()),
+                        description: None,
+                        variants: vars,
+                    }],
+                },
+                manifests: vec![UnsignedManifestProposal {
+                    pack: "demo".into(),
+                    variant: "lite".into(),
+                    payload: mf,
+                }],
+                removed_variants: vec![],
+                removed_packs: vec![],
+            };
+            let prop_path = dir.path().join(format!("sign-bad-{label}.psunsigned"));
+            fs::write(&prop_path, serde_json::to_vec_pretty(&prop).unwrap()).unwrap();
+            let err = run_sign_proposal(SignProposalOptions {
+                input: prop_path,
+                out_bundle: Some(dir.path().join(format!("sign-bad-{label}.psbundle"))),
+                push: false,
+                server_override: None,
+                token: None,
+                signers: vec![&kp],
+                trusted_policy: None,
+                client_jar: None,
+                yes: true,
+                allow_index_changes: true,
+                insecure_dev: false,
+            })
+            .unwrap_err();
+            assert!(
+                err.contains(expected),
+                "sign case '{label}': expected '{expected}', got: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn export_unsigned_warns_omitted_base_mod_when_sibling_variant_overlays_non_client_jar() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path();
+        let sha_stub = "a".repeat(64);
+        let sha_shared = "b".repeat(64);
+        let sha_core = "c".repeat(64);
+
+        let mut variants = BTreeMap::new();
+        // `full` overrides the client-only base stub at `mods/foo.jar` with a non-client-only JAR
+        variants.insert(
+            "full".into(),
+            DraftVariant {
+                extends: None,
+                exclude: vec![],
+                overlays: vec![DraftFile {
+                    path: "mods/foo.jar".into(),
+                    sha256: sha_shared.clone(),
+                    size: 20,
+                    url: Some("https://cdn.modrinth.com/data/foo/versions/2/foo-shared.jar".into()),
+                    source: "modrinth".into(),
+                    title: None,
+                    modrinth_project_id: None,
+                    modrinth_version_id: None,
+                    environment: Some("*".into()),
+                    disabled: false,
+                }],
+                clean: None,
+                disable_excluded_mods: false,
+            },
+        );
+        // `lite` omits `mods/foo.jar`
+        variants.insert(
+            "lite".into(),
+            DraftVariant {
+                extends: None,
+                exclude: vec!["mods/foo.jar".into()],
+                overlays: vec![],
+                clean: None,
+                disable_excluded_mods: false,
+            },
+        );
+
+        let draft = DraftPack {
+            name: "demo".into(),
+            minecraft: Some("1.21.1".into()),
+            loader: Some("fabric 0.16.10".into()),
+            description: None,
+            clean: vec!["mods".into()],
+            expires_days: None,
+            min_client_revision: None,
+            files: vec![
+                DraftFile {
+                    path: "mods/core.jar".into(),
+                    sha256: sha_core,
+                    size: 10,
+                    url: Some("https://cdn.modrinth.com/data/core/versions/1/core.jar".into()),
+                    source: "modrinth".into(),
+                    title: None,
+                    modrinth_project_id: None,
+                    modrinth_version_id: None,
+                    environment: Some("*".into()),
+                    disabled: false,
+                },
+                DraftFile {
+                    path: "mods/foo.jar".into(),
+                    sha256: sha_stub,
+                    size: 10,
+                    url: Some("https://cdn.modrinth.com/data/foo/versions/1/foo-stub.jar".into()),
+                    source: "modrinth".into(),
+                    title: None,
+                    modrinth_project_id: None,
+                    modrinth_version_id: None,
+                    environment: Some("client".into()),
+                    disabled: false,
+                },
+            ],
+            variants,
+        };
+
+        let resp = export_unsigned_from_draft_with_mode(
+            &draft,
+            data_dir,
+            "https://packs.example.com",
+            "alice",
+            false,
+        )
+        .unwrap();
+        assert!(
+            resp.warnings.iter().any(|w| w.contains("[lite] mods/foo.jar is not client-only")),
+            "omitting a base path overlaid with a non-client-only JAR in another variant must warn: {:?}",
+            resp.warnings
+        );
+    }
+
+    #[test]
+    fn format_sign_proposal_file_diffs_catches_case_rename_size_tamper_and_preserves_port() {
+        let sha_a = "a".repeat(64);
+        let sha_b = "b".repeat(64);
+        let old = ManifestPayload {
+            schema: 2,
+            pack: "demo".into(),
+            variant: "lite".into(),
+            revision: 1,
+            generated: "2026-01-01T00:00:00Z".into(),
+            expires: None,
+            files: vec![
+                ManifestFileEntry {
+                    path: "mods/iris.jar".into(),
+                    sha256: sha_a.clone(),
+                    size: 100,
+                    url: format!("https://packs.example.com/files/{sha_a}"),
+                    disabled: true,
+                },
+                ManifestFileEntry {
+                    path: "mods/upd.jar".into(),
+                    sha256: sha_a.clone(),
+                    size: 50,
+                    url: format!("https://packs.example.com/files/{sha_a}"),
+                    disabled: false,
+                },
+            ],
+            clean: vec!["mods".into()],
+            min_keys_revision: None,
+            min_client_revision: None,
+        };
+        let new_files = vec![
+            // Case-only rename with identical SHA-256 but tampered size (100 -> 999) + non-default port
+            ManifestFileEntry {
+                path: "mods/Iris.jar".into(),
+                sha256: sha_a.clone(),
+                size: 999,
+                url: format!("https://MIRROR.EXAMPLE.COM:8443/files/{sha_a}"),
+                disabled: true,
+            },
+            // Updated file on non-default port
+            ManifestFileEntry {
+                path: "mods/upd.jar".into(),
+                sha256: sha_b.clone(),
+                size: 60,
+                url: format!("https://CDN.EXAMPLE.COM:9443/files/{sha_b}"),
+                disabled: false,
+            },
+        ];
+
+        let (lines, size_warnings) = format_sign_proposal_file_diffs(Some(&old), &new_files);
+        assert!(
+            size_warnings.iter().any(|w| w.contains("mods/Iris.jar") && w.contains("100 -> 999")),
+            "expected case-only rename same-SHA size tamper warning, got: {size_warnings:?}"
+        );
+        assert!(
+            lines.iter().any(|l| l.contains("mods/Iris.jar") && l.contains("[mirror.example.com:8443 |")),
+            "expected non-default port on added diff line, got: {lines:?}"
+        );
+        assert!(
+            lines.iter().any(|l| l.contains("mods/upd.jar") && l.contains("[cdn.example.com:9443 |")),
+            "expected non-default port on updated diff line, got: {lines:?}"
+        );
+    }
+
+    #[test]
+    fn run_sign_proposal_blocks_auto_sign_on_non_404_error_for_unlisted_high_rev_variant() {
+        use std::io::{Read as _, Write as _};
+        use std::net::TcpListener;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let dir = tempfile::tempdir().unwrap();
+        let kp = HybridKeyPair::generate(Some("op".into())).unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base_url = format!("http://127.0.0.1:{}", addr.port());
+
+        // Live index is valid (rev 1) without `demo`, while `demo/lite` returns HTTP 500
+        let live_idx = IndexPayload {
+            schema: 2,
+            revision: 1,
+            generated: "2026-01-01T00:00:00Z".into(),
+            expires: None,
+            installer: None,
+            installer_sha256: None,
+            packs: vec![],
+        };
+        let live_idx_json = serde_json::to_string(
+            &sign_envelope(&serde_json::to_vec_pretty(&live_idx).unwrap(), CTX_INDEX, &[&kp]).unwrap(),
+        )
+        .unwrap();
+
+        listener.set_nonblocking(true).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let bg = std::thread::spawn(move || {
+            while !stop_bg.load(Ordering::Acquire) {
+                match listener.accept() {
+                    Ok((mut sock, _)) => {
+                        let _ = sock.set_nonblocking(false);
+                        let mut buf = [0u8; 2048];
+                        let n = sock.read(&mut buf).unwrap_or(0);
+                        let req = String::from_utf8_lossy(&buf[..n]);
+                        let path = req.split_whitespace().nth(1).unwrap_or("/");
+                        let (status, body) = if path == "/packs/index.json" {
+                            ("200 OK", live_idx_json.as_str())
+                        } else {
+                            ("500 Internal Server Error", "boom")
+                        };
+                        let resp = format!(
+                            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = sock.write_all(resp.as_bytes());
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let sha_a = "a".repeat(64);
+        let mf = ManifestPayload {
+            schema: 2,
+            pack: "demo".into(),
+            variant: "lite".into(),
+            revision: 3, // > 1 while absent from live_index and server returns HTTP 500
+            generated: "2026-01-01T00:00:00Z".into(),
+            expires: None,
+            files: vec![ManifestFileEntry {
+                path: "mods/a.jar".into(),
+                sha256: sha_a.clone(),
+                size: 10,
+                url: format!("{base_url}/files/{sha_a}"),
+                disabled: true,
+            }],
+            clean: vec!["mods".into()],
+            min_keys_revision: None,
+            min_client_revision: Some(1),
+        };
+        let mf_bytes = serde_json::to_vec_pretty(&mf).unwrap();
+        let mf_sha = hex::encode(Sha256::digest(&mf_bytes));
+        let mut vars = BTreeMap::new();
+        vars.insert(
+            "lite".into(),
+            IndexVariantInfo {
+                url: format!("{base_url}/packs/demo/lite/manifest.json"),
+                files: 1,
+                bytes: 10,
+                revision: Some(3),
+                manifest_sha256: Some(mf_sha),
+                mrpack: None,
+                mrpack_sha256: None,
+                prism: None,
+                prism_sha256: None,
+            },
+        );
+        let prop = UnsignedReleaseProposal {
+            format: UNSIGNED_FORMAT.into(),
+            action: "publish".into(),
+            base_url: base_url.clone(),
+            created_by: "alice".into(),
+            created_at: "2026-01-01T00:00:00Z".into(),
+            index_payload: IndexPayload {
+                schema: 2,
+                revision: 2,
+                generated: "2026-01-01T00:00:00Z".into(),
+                expires: None,
+                installer: None,
+                installer_sha256: None,
+                packs: vec![IndexPackInfo {
+                    name: "demo".into(),
+                    minecraft: Some("1.21.1".into()),
+                    loader: Some("fabric 0.16.10".into()),
+                    description: None,
+                    variants: vars,
+                }],
+            },
+            manifests: vec![UnsignedManifestProposal {
+                pack: "demo".into(),
+                variant: "lite".into(),
+                payload: mf,
+            }],
+            removed_variants: vec![],
+            removed_packs: vec![],
+        };
+        let prop_path = dir.path().join("http500-rev3.psunsigned");
+        fs::write(&prop_path, serde_json::to_vec_pretty(&prop).unwrap()).unwrap();
+
+        let err = run_sign_proposal(SignProposalOptions {
+            input: prop_path,
+            out_bundle: Some(dir.path().join("out.psbundle")),
+            push: false,
+            server_override: Some(base_url),
+            token: None,
+            signers: vec![&kp],
+            trusted_policy: None,
+            client_jar: None,
+            yes: true,
+            allow_index_changes: false,
+            insecure_dev: true,
+        })
+        .unwrap_err();
+        stop.store(true, Ordering::Release);
+        let _ = bg.join();
+        assert!(
+            err.contains("refusing to auto-sign (--yes)"),
+            "expected --yes auto-sign to be blocked on HTTP 500 for rev > 1 variant, got: {err}"
         );
     }
 }
